@@ -289,10 +289,43 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
     return '';
   }
 
+  function parseBoxShadowOutwardExtent(bs) {
+    if (!bs || bs === 'none') return 0;
+    let maxExt = 0;
+    // Split shadows outside parentheses
+    const parts = [];
+    let depth = 0, cur = '';
+    for (let i = 0; i < bs.length; i++) {
+      const ch = bs[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
+      cur += ch;
+    }
+    if (cur) parts.push(cur);
+    for (const p of parts) {
+      if (/\binset\b/i.test(p)) continue;
+      // Extract px lengths outside color functions
+      const cleaned = p.replace(/rgba?\([^)]*\)|hsla?\([^)]*\)|oklch\([^)]*\)/gi, '');
+      const nums = cleaned.match(/-?[\d.]+px/gi);
+      if (!nums || nums.length < 2) continue;
+      const blur = nums.length >= 3 ? Math.max(0, parseFloat(nums[2]) || 0) : 0;
+      const spread = nums.length >= 4 ? (parseFloat(nums[3]) || 0) : 0;
+      const ext = spread + blur * 0.5;
+      if (ext > maxExt) maxExt = ext;
+    }
+    return maxExt;
+  }
+
   const contrastSamples = [];
   const clippedFocus = [];
   const missingNames = [];
   const smallTargets = [];
+
+  const prevActive = document.activeElement;
+  const prevSX = window.scrollX || 0;
+  const prevSY = window.scrollY || 0;
+  let focusProbesDone = 0;
 
   const all = document.querySelectorAll('body *');
   const interactiveTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
@@ -343,44 +376,75 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
     const isFocusable = !disabled && (isInter || (tabIdxAttr !== null && parseInt(tabIdxAttr, 10) >= 0));
     const isCb = isCheckboxOrRadio(el);
 
-    // 2. Clipped :focus-visible outline: focusable element inside overflow:hidden/clip ancestor with < 2px clearance
+    // 2. Clipped focus outline/ring: programmatically .focus({preventScroll:true}) visible [role="tab"] and
+    // interactive controls inside overflow:hidden/clip/auto/scroll ancestors, measure computed focus outline + box-shadow,
+    // and flag when the focus ring extends outside the clipping ancestor!
     if (isFocusable && !isCb && clippedFocus.length < 100) {
-      const outOff = parseFloat(cs.outlineOffset) || 0;
-      const hasInsetOutline = outOff <= -2;
-      if (!hasInsetOutline) {
-        let anc = el.parentElement;
-        while (anc && anc.nodeType === 1 && anc !== document.body && anc !== document.documentElement) {
-          const acs = getComputedStyle(anc);
-          const cx = acs.overflowX === 'hidden' || acs.overflowX === 'clip';
-          const cy = acs.overflowY === 'hidden' || acs.overflowY === 'clip';
-          if (cx || cy) {
-            const ar = anc.getBoundingClientRect();
-            const bl = parseFloat(acs.borderLeftWidth) || 0;
-            const br = parseFloat(acs.borderRightWidth) || 0;
-            const bt = parseFloat(acs.borderTopWidth) || 0;
-            const bb = parseFloat(acs.borderBottomWidth) || 0;
-            const cLeft = r.left - (ar.left + bl);
-            const cRight = (ar.right - br) - r.right;
-            const cTop = r.top - (ar.top + bt);
-            const cBot = (ar.bottom - bb) - r.bottom;
+      let clipAncs = [];
+      let anc = el.parentElement;
+      while (anc && anc.nodeType === 1 && anc !== document.body && anc !== document.documentElement) {
+        const acs = getComputedStyle(anc);
+        const cxHard = acs.overflowX === 'hidden' || acs.overflowX === 'clip';
+        const cyHard = acs.overflowY === 'hidden' || acs.overflowY === 'clip';
+        const cxScroll = acs.overflowX === 'auto' || acs.overflowX === 'scroll';
+        const cyScroll = acs.overflowY === 'auto' || acs.overflowY === 'scroll';
+        if (cxHard || cyHard || cxScroll || cyScroll) {
+          clipAncs.push({ anc: anc, acs: acs, cx: cxHard || cxScroll, cy: cyHard || cyScroll, hard: cxHard || cyHard });
+        }
+        anc = anc.parentElement;
+      }
+      if (clipAncs.length > 0) {
+        let ringExtent = 0;
+        let outOff = parseFloat(cs.outlineOffset) || 0;
+        if (focusProbesDone < 60 && typeof el.focus === 'function') {
+          focusProbesDone++;
+          const savedScrolls = clipAncs.map(ca => [ca.anc, ca.anc.scrollLeft, ca.anc.scrollTop]);
+          try {
+            el.focus({ preventScroll: true });
+            const fcs = getComputedStyle(el);
+            const fow = (fcs.outlineStyle && fcs.outlineStyle !== 'none') ? (parseFloat(fcs.outlineWidth) || 0) : 0;
+            const foo = parseFloat(fcs.outlineOffset) || 0;
+            outOff = foo;
+            const outExt = fow > 0 ? Math.max(0, fow + foo) : 0;
+            const shExt = parseBoxShadowOutwardExtent(fcs.boxShadow);
+            ringExtent = Math.max(outExt, shExt);
+          } catch (_) {}
+          for (const sv of savedScrolls) {
+            if (sv[0].scrollLeft !== sv[1]) sv[0].scrollLeft = sv[1];
+            if (sv[0].scrollTop !== sv[2]) sv[0].scrollTop = sv[2];
+          }
+        }
+        const hasInsetOutline = outOff <= -2 && ringExtent <= 0.5;
+        if (!hasInsetOutline) {
+          const rNow = el.getBoundingClientRect();
+          for (const ca of clipAncs) {
+            const ar = ca.anc.getBoundingClientRect();
+            const bl = parseFloat(ca.acs.borderLeftWidth) || 0;
+            const br = parseFloat(ca.acs.borderRightWidth) || 0;
+            const bt = parseFloat(ca.acs.borderTopWidth) || 0;
+            const bb = parseFloat(ca.acs.borderBottomWidth) || 0;
+            const cLeft = rNow.left - (ar.left + bl);
+            const cRight = (ar.right - br) - rNow.right;
+            const cTop = rNow.top - (ar.top + bt);
+            const cBot = (ar.bottom - bb) - rNow.bottom;
             let minClr = 9999;
-            if (cx) minClr = Math.min(minClr, cLeft, cRight);
-            if (cy) minClr = Math.min(minClr, cTop, cBot);
-            if (minClr < 2.0 && minClr > -4.0) {
+            if (ca.cx) minClr = Math.min(minClr, cLeft, cRight);
+            if (ca.cy) minClr = Math.min(minClr, cTop, cBot);
+            const needed = ringExtent > 0.5 ? ringExtent : (ca.hard ? 2.0 : 0.0);
+            if (needed > 0.5 && minClr < needed - 0.2 && minClr > -8.0) {
               clippedFocus.push({
                 selector: cssPath(el),
                 label: (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50),
-                clip_ancestor: cssPath(anc),
+                clip_ancestor: cssPath(ca.anc),
                 min_clearance_px: Math.round(minClr * 10) / 10,
-                x: Math.round(r.left * 10) / 10,
-                y: Math.round(r.top * 10) / 10,
-                w: Math.round(r.width * 10) / 10,
-                h: Math.round(r.height * 10) / 10
+                x: Math.round(rNow.left * 10) / 10,
+                y: Math.round(rNow.top * 10) / 10,
+                w: Math.round(rNow.width * 10) / 10,
+                h: Math.round(rNow.height * 10) / 10
               });
               break;
             }
           }
-          anc = anc.parentElement;
         }
       }
     }
@@ -418,6 +482,18 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
       }
     }
   }
+
+  // Restore prior focus & scroll position cleanly
+  try {
+    if (prevActive && prevActive !== document.body && typeof prevActive.focus === 'function') {
+      prevActive.focus({ preventScroll: true });
+    } else if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur();
+    }
+    if ((window.scrollX || 0) !== prevSX || (window.scrollY || 0) !== prevSY) {
+      window.scrollTo(prevSX, prevSY);
+    }
+  } catch (_) {}
 
   return JSON.stringify({
     contrast_samples: contrastSamples,

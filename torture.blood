@@ -691,6 +691,31 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
     } else if target == "/s5-role-dash" {
         let admin_btn = if req_str.contains("s5_role=admin") { "<button>Delete Tenant</button>" } else { "" }
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Dashboard</title></head><body><h1>Dashboard</h1><button>View Metrics</button>${admin_btn}</body></html>" })
+    } else if target == "/s51-auth-login" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "Set-Cookie: s51_auth=valid_tok_51; Path=/\r\n", body: "<!doctype html><html><head><title>Signed In</title></head><body><h1>Signed In</h1></body></html>" })
+    } else if target == "/s51-auth-secret" || target == "/s51-auth-secret-2" {
+        if req_str.contains("s51_auth=valid_tok_51") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Protected Workspace</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}</style></head><body><h1>Protected Workspace</h1><p>Authenticated data loaded cleanly.</p></body></html>" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /login\r\n", body: "" })
+        }
+    } else if target == "/login" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Sign In</title></head><body><h1>Sign In</h1><form><input type='email' name='email'><input type='password' id='login-pw' name='password'><button type='submit'>Sign in</button></form></body></html>" })
+    } else if target.starts_with("/s51-slow-page") {
+        std.time.sleep(std.time.millis(350i64))
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Slow Page</title></head><body><h1>Slow Page</h1><p>Loaded.</p></body></html>" })
+    } else if target == "/s51-tab-guard" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Tab Guard</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}button,a{margin-right:12px;padding:8px 14px;display:inline-block}</style></head><body><div role='tablist'><button id='tab-review-publish' role='tab' aria-selected='false' type='button' onclick='window.__tabClicked=1'>Review &amp; Publish</button></div><nav><a id='nav-publish-link' href='#publish' onclick='window.__linkClicked=1'>Publish Queue</a></nav><main><button id='btn-publish-now' type='button' onclick='window.__btnClicked=1'>Publish Now</button></main></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s51-precision-clean" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Precision Clean</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.bg-bar{display:flex;gap:16px;margin-bottom:24px}.bg-bar button{padding:8px 16px;height:36px;border:1px solid #334155;background:#fff;color:#111}.dd-menu{position:fixed;top:20px;left:24px;z-index:50;width:200px;background:#fff;border:1px solid #334155;padding:6px}.dd-opt{display:block;width:100%;height:32px;text-align:left;border:none;background:#fff;color:#111;margin-bottom:4px}.tile-grid{display:grid;grid-template-columns:repeat(3,180px);gap:14px;margin-bottom:24px}.tile{height:80px;border:1px solid #cbd5e1;background:#f8fafc;padding:12px}.switch-list{width:400px;border:1px solid #e4e4e7}.sw-row{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid #e4e4e7;width:100%}.sw-row:last-child{border-bottom:none}</style></head><body><div class='bg-bar'><button id='bg-a' type='button'>Filter A</button><button id='bg-b' type='button'>Filter B</button></div><div role='listbox' class='dd-menu'><button role='option' type='button' class='dd-opt'>Option One</button><button role='option' type='button' class='dd-opt'>Option Two</button></div><div class='tile-grid'><div class='tile'>Tile 1</div><div class='tile'>Tile 2</div><div class='tile'>Tile 3</div><div class='tile'>Tile 4</div><div class='tile'>Tile 5</div></div><div class='switch-list' role='table'><div class='sw-row' role='row'><span>Alerts</span><button role='switch' aria-checked='true' type='button'>On</button></div><div class='sw-row' role='row'><span>Digest</span><button role='switch' aria-checked='false' type='button'>Off</button></div></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s51-precision-bugs" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Precision Real Bugs</title><style>*{box-sizing:border-box}body{margin:0;padding:32px;font-family:sans-serif;background:#fff;color:#111}.tab-clip{display:flex;gap:8px;overflow:hidden;padding:0;height:32px;margin-bottom:24px}.tab-clip [role='tab']{height:32px;padding:0 14px;border:1px solid #334155;background:#fff;color:#111}.tab-clip [role='tab']:focus{outline:3px solid #2563eb;outline-offset:2px}.card-touch-wrap{margin-bottom:24px}#btn-touch-card{display:block;height:34px;padding:0 14px;margin:0;border:1px solid #334155;background:#fff;color:#111}#adj-card{width:280px;height:72px;padding:12px;margin:0;background:#f4f4f5;border:1px solid #d4d4d8}.thumb-grid{display:flex;gap:12px}.thumb-card{width:120px;height:96px;border:1px solid #d4d4d8;background:#fafafa;padding:8px}</style></head><body><div class='tab-clip' role='tablist'><button id='tab-focus-clip' role='tab' type='button'>Overview</button><button id='tab-focus-2' role='tab' type='button'>Details</button></div><div class='card-touch-wrap'><button id='btn-touch-card' type='button'>Export CSV</button><div id='adj-card'>Summary Card Content</div></div><div class='thumb-grid'><div class='thumb-card'>Untagged</div><div class='thumb-card'>Untagged</div><div class='thumb-card'>Untagged</div></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s51-settle-cap" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Settle Cap</title></head><body><h1>Dashboard</h1><div class='spinner'>Loading...</div><script>setTimeout(()=>{const s=document.querySelector('.spinner');if(s)s.remove();},2500);</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -2617,7 +2642,7 @@ fn check_13_delayed_load_settle_and_stuck_spinner(
     }
     let stuck_ms = t2.elapsed_ms()
     let stuck_ok = match move stuck_res {
-        .Ok(rep) => !rep.ok && !rep.ready && rep.status == "not_ready" && rep.summary.stuck_loading >= 1u64 && stuck_ms >= 750u64,
+        .Ok(rep) => !rep.ok && !rep.ready && rep.status == "SETTLE_CAPPED" && rep.summary.stuck_loading >= 1u64 && stuck_ms >= 750u64,
         .Err(_) => false,
     }
 
@@ -3393,7 +3418,7 @@ fn check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(
             && !ar.grouped_bugs.is_empty()
             && ar.settle_capped
             && !ar.ready
-            && ar.status == "not_ready"
+            && ar.status == "SETTLE_CAPPED"
 
         // Verify 0600 sidecar exists and decodes to full ungrouped bugs[]
         if !ar.raw_bugs_path.is_empty() {
@@ -4378,7 +4403,7 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
         }
     }
 
-    // 3. Zero-CDN offline HTML report generation
+    // 3. Compact default HTML report (<150KB, relative paths, lightbox, zero-CDN) + --portable-html JPEG mode
     let html_path = std.path.join(tmp_dir, "offline-report.html")
     let (_, aud_out, _) = run_bview_cli(
         self_bin,
@@ -4390,7 +4415,9 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
         let html_txt_opt: Option<str> = try { std.sys.Fs.read_text(html_path)? }
         if html_txt_opt is .Some(htxt) {
             html_ok = ar.html_report_path == html_path
-                && htxt.contains("data:image/png;base64,")
+                && htxt.len() < 153600u64
+                && !htxt.contains("data:image/png;base64,")
+                && htxt.contains("openLightbox(")
                 && htxt.contains("setShotMode('clean')")
                 && htxt.contains("filterSev(")
                 && htxt.contains("filterVp(")
@@ -4399,6 +4426,18 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
                 && !htxt.contains("cdn.")
         }
     }
+    let portable_path = std.path.join(tmp_dir, "portable-report.html")
+    let (_, _, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-power-qa", "--annotate", "auto", "--html-report", portable_path.clone(), "--portable-html", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let portable_opt: Option<str> = try { std.sys.Fs.read_text(portable_path)? }
+    let portable_ok = match portable_opt {
+        .Some(ptxt) => ptxt.contains("data:image/jpeg;base64,") && !ptxt.contains("<script src="),
+        .None => false,
+    }
+    html_ok = html_ok && portable_ok
 
     let elapsed = t.elapsed_ms()
     let passed = detectors_ok && runs3_ok && role_diff_ok && html_ok
@@ -4408,6 +4447,450 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
         "detectors=${detectors_ok}(${det_dbg}) runs3=${runs3_ok} role_diff=${role_diff_ok} html=${html_ok}"
     }
     TortureCaseResult { name: "a11y_spacing_dupe_labels_runs3_role_diff_and_html_report", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 27: Async audit preserves session_id, catches login-redirect auth_lost loudly, creates missing parent dirs for report.html, joins base_url + relative urls (rejects bad URLs as invalid_url), cancels active async job immediately, and doctor shows daemon/chrome PIDs
+fn check_27_slice51_async_auth_cancel_and_urls(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s51-c27")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice51_async_auth_cancel_and_urls", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice51_async_auth_cancel_and_urls", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    // 1. Sign in via session s51-auth, then launch async audit with --session s51-auth, --base-url + relative paths, and nested non-existent --html-report parent dirs!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s51-auth-login", "--session", "s51-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let nested_html = std.path.join(tmp_dir, "deep/nested/reports/audit.html")
+    let (_, async_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "/s51-auth-secret,/s51-auth-secret-2", "--base-url", base_url.clone(), "--session", "s51-auth", "--html-report", nested_html.clone(), "--settle-ms", "200", "--async", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let async_auth_ok = false
+    let nested_dir_ok = false
+    if try { std.json.decode<AuditJobStatus>(async_out.trim())? } is .Ok(init_j) {
+        let poll_i: u64 = 0u64
+        while poll_i < 80u64 {
+            let (_, st_out, _) = run_bview_cli(self_bin, ["audit-status", init_j.audit_job_id.clone(), "--json"], env_list)
+            if try { std.json.decode<AuditJobStatus>(st_out.trim())? } is .Ok(cur_j) {
+                if cur_j.status == "done" {
+                    if cur_j.report is .Some(rep) {
+                        async_auth_ok = rep.ok && rep.status == "pass" && rep.pages_checked == 2u64
+                            && rep.html_report_path == nested_html
+                    }
+                    nested_dir_ok = fs_exists_ok(nested_html)
+                    break
+                } else if cur_j.status == "auth_lost" || cur_j.status == "error" {
+                    break
+                }
+            }
+            std.time.sleep(std.time.millis(50i64))
+            poll_i = poll_i + 1u64
+        }
+    }
+
+    // 2. Unauthenticated session auditing protected route with --require-auth MUST trip login-redirect auth_lost loudly and abort remaining pages!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/audit-p1", "--session", "s51-unauth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, al_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "/s51-auth-secret,/s51-auth-secret-2,/audit-p1", "--base-url", base_url.clone(), "--session", "s51-unauth", "--require-auth", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let auth_lost_ok = false
+    if try { std.json.decode<AuditReport>(al_out.trim())? } is .Ok(al_rep) {
+        auth_lost_ok = !al_rep.ok && al_rep.status == "auth_lost" && al_rep.pages_checked == 1u64
+    }
+
+    // 3. Upfront invalid URL validation -> status="invalid_url" (never network_error!)
+    let (_, bad_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "/relative-without-base", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let (_, bad_out2, _) = run_bview_cli(
+        self_bin,
+        ["audit", "ftp://invalid.local/test", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let invalid_url_ok = bad_out.contains("\"status\":\"invalid_url\"")
+        && !bad_out.contains("network_error")
+        && bad_out2.contains("\"status\":\"invalid_url\"")
+
+    // 4. `bview audit-cancel` stops a running async audit immediately!
+    let slow_urls = "${base_url}/s51-slow-page?i=1,/s51-slow-page?i=2,/s51-slow-page?i=3,/s51-slow-page?i=4,/s51-slow-page?i=5,/s51-slow-page?i=6"
+    let (_, sl_init, _) = run_bview_cli(
+        self_bin,
+        ["audit", slow_urls, "--settle-ms", "200", "--async", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let cancel_ok = false
+    let cancel_ms: u64 = 0u64
+    if try { std.json.decode<AuditJobStatus>(sl_init.trim())? } is .Ok(sj) {
+        std.time.sleep(std.time.millis(60i64))
+        let ct = std.time.Timer.start()
+        let (_, can_out, _) = run_bview_cli(self_bin, ["audit-cancel", sj.audit_job_id.clone(), "--json"], env_list)
+        cancel_ms = ct.elapsed_ms()
+        if try { std.json.decode<AuditCancelReport>(can_out.trim())? } is .Ok(cr) {
+            let (_, post_st, _) = run_bview_cli(self_bin, ["audit-status", sj.audit_job_id.clone(), "--json"], env_list)
+            cancel_ok = cr.ok && cr.status == "cancelled" && post_st.contains("\"status\":\"cancelled\"")
+        }
+    }
+
+    // 5. `bview doctor --json` exposes live daemon PID, port, uptime, and Chrome child PIDs & count!
+    let (_, doc_out, _) = run_bview_cli(self_bin, ["doctor", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let doctor_ok = false
+    if try { std.json.decode<DoctorReport>(doc_out.trim())? } is .Ok(dr) {
+        doctor_ok = dr.daemon_running && dr.daemon_pid > 0u32 && dr.daemon_port > 0u16 && dr.chrome_pid > 0u32 && dr.chrome_process_count >= 1u64
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = async_auth_ok && nested_dir_ok && auth_lost_ok && invalid_url_ok && cancel_ok && doctor_ok
+    let detail = if passed {
+        "async preserved session_id + base_url/relative join + mkdir -p report.html OK, login redirect tripped auth_lost (aborted at 1/3), bad URLs -> invalid_url, audit-cancel (${cancel_ms}ms) OK, doctor PIDs visible"
+    } else {
+        "async_auth=${async_auth_ok} nested_dir=${nested_dir_ok} auth_lost=${auth_lost_ok} invalid_url=${invalid_url_ok} cancel=${cancel_ok}(${cancel_ms}ms) doctor=${doctor_ok}"
+    }
+    TortureCaseResult { name: "slice51_async_auth_cancel_and_urls", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 28: bview discover skips test files & extracts Python @ui_route/@api_route GET vs POST in <5ms, and read-only guard allows nav tabs/links while blocking mutating buttons
+fn check_28_slice51_discover_custom_decorators_and_tab_guard(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s51-c28")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice51_discover_custom_decorators_and_tab_guard", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let repo_dir = std.path.join(tmp_dir, "sample-app")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice51_discover_custom_decorators_and_tab_guard", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+
+    // 1. Build repo with test files + custom Python @ui_route / @api_route decorators
+    let setup_ok = match try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src/router"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src/__tests__"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "api"))?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/router/index.ts"),
+            "import { createRouter } from 'vue-router'\nexport const routes = [{ path: '/overview' }, { path: '/review' }]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/router/index.test.ts"),
+            "export const fakeRoutes = [{ path: '/should-skip-test' }]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/__tests__/app.spec.tsx"),
+            "<Route path='/should-skip-spec' />\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "api/test_routes.py"),
+            "@ui_route('/api/fake/test-only')\ndef fake(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "api/routes.py"),
+            "@ui_route('/api/ui/auth/me')\ndef auth_me(): pass\n@api_route('/api/ui/products/publish', methods=['POST'])\ndef publish_prod(): pass\n@custom_route('/api/ui/metrics', methods=['GET'])\ndef metrics(): pass\n",
+        )?
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+
+    let disc_ok = false
+    let disc_ms: u64 = 999u64
+    if setup_ok {
+        if try { discover_codebase_routes(DiscoverOptions { dir: repo_dir.clone(), include_mutating: true, crawl: false, base_url: "", params: Map.new() })? } is .Ok(dr) {
+            disc_ms = dr.elapsed_ms
+            disc_ok = dr.ok
+                && dr.elapsed_ms < 5u64
+                && dr.ui_static.contains("/overview")
+                && dr.ui_static.contains("/review")
+                && !dr.ui_static.contains("/should-skip-test")
+                && !dr.ui_static.contains("/should-skip-spec")
+                && !dr.api_get_safe.contains("/api/fake/test-only")
+                && dr.api_get_safe.contains("/api/ui/auth/me")
+                && dr.api_get_safe.contains("/api/ui/metrics")
+                && dr.api_mutating.contains("POST /api/ui/products/publish")
+        }
+    }
+
+    // 2. Read-only guard allows clicking role="tab" ("Review & Publish") & <a href> ("Publish Queue"), while blocking <button>Publish Now</button>!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s51-tab-guard", "--session", "ro-tab", "--read-only", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (rc_tab, tab_out, _) = run_bview_cli(self_bin, ["click", "#tab-review-publish", "--session", "ro-tab", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (rc_lnk, lnk_out, _) = run_bview_cli(self_bin, ["click", "#nav-publish-link", "--session", "ro-tab", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (rc_btn, btn_out, _) = run_bview_cli(self_bin, ["click", "#btn-publish-now", "--session", "ro-tab", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, ev_out, _) = run_bview_cli(self_bin, ["eval", "String(window.__tabClicked||0)+','+String(window.__linkClicked||0)+','+String(window.__btnClicked||0)", "--session", "ro-tab", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let guard_ok = rc_tab == 0u8 && tab_out.contains("\"clicked\":true")
+        && rc_lnk == 0u8 && lnk_out.contains("\"clicked\":true")
+        && rc_btn != 0u8 && btn_out.contains("read_only_blocked")
+        && ev_out.contains("1,1,0")
+
+    let elapsed = t.elapsed_ms()
+    let passed = disc_ok && guard_ok
+    let detail = if passed {
+        "discover skipped test/spec files & parsed @ui_route/@api_route GET+POST in ${disc_ms}ms (<5ms); read-only guard allowed tab 'Review & Publish' + nav link while blocking <button>Publish Now</button>"
+    } else {
+        "disc_ok=${disc_ok}(${disc_ms}ms) guard_ok=${guard_ok}(tab=${rc_tab},lnk=${rc_lnk},btn=${rc_btn})"
+    }
+    TortureCaseResult { name: "slice51_discover_custom_decorators_and_tab_guard", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 29: Open listbox dropdown -> 0 OVERLAP, uniform CSS grid + bordered switch rows -> 0 UNEVEN_SPACING/TOUCHING_CONTROLS; cut-off tab focus ring, button touching card (0px), and 3x "Untagged" cards ARE caught!
+fn check_29_slice51_precision_and_a11y_focus_ring(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let clean_res = try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s51-precision-clean",
+            [viewport_desktop()],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    }
+    let clean_dbg = ""
+    let clean_ok = match move clean_res {
+        .Ok(r) => {
+            clean_dbg = "ov=${r.summary.overlap},un=${r.summary.uneven_spacing},tc=${r.summary.touching_controls}"
+            r.summary.overlap == 0u64 && r.summary.uneven_spacing == 0u64 && r.summary.touching_controls == 0u64
+        },
+        .Err(e) => {
+            clean_dbg = e.message
+            false
+        },
+    }
+
+    let bugs_res = try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s51-precision-bugs",
+            [viewport_desktop()],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    }
+    let bugs_dbg = ""
+    let bugs_ok = match move bugs_res {
+        .Ok(r) => {
+            bugs_dbg = "fc=${r.summary.clipped_focus_outline},tc=${r.summary.touching_controls},dup_item=${r.summary.duplicate_item_label}"
+            r.summary.clipped_focus_outline >= 1u64
+                && r.summary.touching_controls >= 1u64
+                && r.summary.duplicate_item_label >= 1u64
+        },
+        .Err(e) => {
+            bugs_dbg = e.message
+            false
+        },
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = clean_ok && bugs_ok
+    let detail = if passed {
+        "0 false alarms on open listbox/CSS grid/bordered switch rows (${clean_dbg}); caught clipped tab focus ring + button-touching-card + 3x Untagged cards (${bugs_dbg})"
+    } else {
+        "clean_ok=${clean_ok}(${clean_dbg}) bugs_ok=${bugs_ok}(${bugs_dbg})"
+    }
+    TortureCaseResult { name: "slice51_precision_and_a11y_focus_ring", passed, elapsed_ms: elapsed, detail }
+}
+
+fn run_slow_tail_load_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    seq: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 25u64)? } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !ready { continue }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        match move conn_res {
+            .Ok(conn) => {
+                let rx = std.bytes.Bytes.with_capacity(256u64)
+                match try { poll_readable(conn, 100u64)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                match try { std.sys.Net.recv(conn, mut rx)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                let n = seq.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                // Make later requests take 280ms so in-flight tail outlasts duration_ms!
+                if n >= 2u64 {
+                    std.time.sleep(std.time.millis(280i64))
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                let b = std.bytes.Bytes.with_capacity(resp.len())
+                b.push_str(resp)
+                match try { std.sys.Net.send(conn, b.view_of())? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+// Check 30: Compact report.html (<150KB, relative paths, interactive lightbox 1/N + arrows + Clean/Annotated + human durations 1m 54s & >=Xs), grouped_bugs human label, settle_capped->ready=false, and Load 2.0 active_req_per_sec vs wall_req_per_sec + extended histogram buckets
+fn check_30_slice51_compact_report_lightbox_and_load_buckets(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s51-c30")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice51_compact_report_lightbox_and_load_buckets", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice51_compact_report_lightbox_and_load_buckets", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    let (_, aud_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-power-qa,/s51-settle-cap", "--viewports", "1280x800,1440x900", "--annotate", "auto", "--settle-ms", "250", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let report_ok = false
+    let report_bytes: u64 = 0u64
+    let label_ok = false
+    let settle_ok = false
+    let dur_fmt_ok = false
+    if try { std.json.decode<AuditReport>(aud_out.trim())? } is .Ok(ar) {
+        settle_ok = ar.settle_capped && !ar.ready && ar.status == "SETTLE_CAPPED"
+        for g in ar.grouped_bugs {
+            if !g.label.is_empty() {
+                label_ok = true
+                break
+            }
+        }
+        if !ar.html_report_path.is_empty() {
+            let htxt_opt: Option<str> = try { std.sys.Fs.read_text(ar.html_report_path)? }
+            if htxt_opt is .Some(htxt) {
+                report_bytes = htxt.len()
+                report_ok = report_bytes > 2000u64
+                    && report_bytes < 153600u64
+                    && !htxt.contains("data:image/png;base64,")
+                    && htxt.contains("./s5-power-qa-1280x800.png")
+                    && htxt.contains("./s5-power-qa-1280x800-clean.png")
+                    && htxt.contains("id=\"lightbox\"")
+                    && htxt.contains("id=\"lb-counter\"")
+                    && htxt.contains("←")
+                    && htxt.contains("→")
+                    && htxt.contains("toggleLightboxMode()")
+                    && htxt.contains("id=\"lb-vp-bar\"")
+                    && htxt.contains("toggleTheme()")
+                    && htxt.contains("≥ ")
+            }
+        }
+        // Verify human-readable duration formatting for >=60s (114370ms -> "1m 54s", NEVER "114370 ms"!)
+        let synth = ar.clone()
+        synth.elapsed_ms = 114370u64
+        let synth_html = std.path.join(tmp_dir, "synth-dur.html")
+        if try { generate_offline_html_report(synth, synth_html)? } is .Ok(_) {
+            let stxt_opt: Option<str> = try { std.sys.Fs.read_text(synth_html)? }
+            if stxt_opt is .Some(stxt) {
+                dur_fmt_ok = stxt.contains("1m 54s") && !stxt.contains("114370 ms")
+            }
+        }
+    }
+
+    // Verify Load 2.0 active_req_per_sec vs wall_req_per_sec separation + extended histogram buckets (<=50ms..>10s)
+    let load_ok = false
+    let load_dbg = ""
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(sl) {
+        let sport: u16 = match try { std.sys.Net.local_port(sl)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        let sstop = std.sync.Atomic.new(false)
+        let sseq = std.sync.Atomic.new(0u64)
+        scope {
+            let ssrv = fork { run_slow_tail_load_server(sl, sstop, sseq) }
+            let lres = try {
+                run_load_http(LoadOptions {
+                    url: "http://127.0.0.1:${sport}/tail",
+                    urls_csv: "",
+                    users: 2u64,
+                    duration_ms: 200u64,
+                    ramp_ms: 0i64,
+                    mode: "http",
+                    max_error_pct: 15u64,
+                    confirm_remote: false,
+                    timeout_ms: 5000u64,
+                    ignore_status: "401",
+                })?
+            }
+            if lres is .Ok(lr) {
+                let b_labels: Vec<str> = Vec.new()
+                for hb in lr.latency_histogram { b_labels.push(hb.label.clone()) }
+                let has_ext = b_labels.contains("<=50ms")
+                    && b_labels.contains("<=100ms")
+                    && b_labels.contains("<=250ms")
+                    && b_labels.contains("<=500ms")
+                    && b_labels.contains("<=1s")
+                    && b_labels.contains("<=2s")
+                    && b_labels.contains("<=5s")
+                    && b_labels.contains("<=10s")
+                    && b_labels.contains(">10s")
+                load_dbg = "active=${lr.active_req_per_sec},wall=${lr.wall_req_per_sec},el=${lr.elapsed_ms}ms,b=${b_labels.len()}"
+                load_ok = lr.ok && lr.active_req_per_sec > lr.wall_req_per_sec && has_ext
+            }
+            sstop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move ssrv)
+        }
+        std.sys.Net.close_quiet(move sl)
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = report_ok && dur_fmt_ok && label_ok && settle_ok && load_ok
+    let detail = if passed {
+        "compact report.html=${report_bytes}B (<150KB, relative PNGs, lightbox 1/N + arrows + Clean/Annotated + 1m 54s + ≥), grouped_bugs.label OK, settle_capped->ready=false, Load 2.0 (${load_dbg})"
+    } else {
+        "report=${report_ok}(${report_bytes}B) dur_fmt=${dur_fmt_ok} label=${label_ok} settle=${settle_ok} load=${load_ok}(${load_dbg})"
+    }
+    TortureCaseResult { name: "slice51_compact_report_lightbox_and_load_buckets", passed, elapsed_ms: elapsed, detail }
 }
 
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
@@ -4475,6 +4958,10 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_24_codebase_discover_ui_api_and_precheck_steps(base_url))
         cases.push(check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(base_url))
         cases.push(check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(base_url))
+        cases.push(check_27_slice51_async_auth_cancel_and_urls(base_url))
+        cases.push(check_28_slice51_discover_custom_decorators_and_tab_guard(base_url))
+        cases.push(check_29_slice51_precision_and_a11y_focus_ring(ws_url, base_url))
+        cases.push(check_30_slice51_compact_report_lightbox_and_load_buckets(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -4491,7 +4978,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 26u64,
+        ok: passed == total && total == 30u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

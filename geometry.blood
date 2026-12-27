@@ -59,7 +59,38 @@ pub struct SpacingRow {
     pub container_selector: str,
     pub is_button_group: bool = false,
     pub is_space_between: bool = false,
+    pub is_css_grid: bool = false,
+    pub has_uniform_css_gap: bool = false,
     pub items: Vec<RowItem>,
+}
+
+@derive(std.Json)
+pub struct CardTouchPair {
+    pub btn_selector: str,
+    pub btn_label: str,
+    pub card_selector: str,
+    pub gap_px: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct ItemLabelEntry {
+    pub selector: str,
+    pub label: str,
+    pub is_card_or_thumb: bool = false,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct ItemLabelGroup {
+    pub container_selector: str,
+    pub items: Vec<ItemLabelEntry>,
 }
 
 @derive(std.Json)
@@ -107,6 +138,10 @@ pub struct GeomElem {
     pub in_scroll_container: bool,
     pub in_modal: bool,
     pub is_modal_or_backdrop: bool,
+    pub in_floating_overlay: bool = false,
+    pub floating_layer_idx: i64 = -1i64,
+    pub eff_z_index: i64 = 0i64,
+    pub in_positioned_layer: bool = false,
     pub is_img: bool,
     pub img_complete: bool,
     pub img_natural_w: i64,
@@ -127,6 +162,7 @@ pub struct GeomElem {
     pub hit_top_idx: i64,
     pub hit_top_selector: str,
     pub hit_top_is_modal: bool,
+    pub hit_top_is_floating_overlay: bool = false,
     pub hit_top_is_related: bool,
 }
 
@@ -145,6 +181,8 @@ pub struct GeomSnapshot {
     pub row_groups: Vec<RowGroup> = [],
     pub spacing_rows: Vec<SpacingRow> = [],
     pub truncated_groups: Vec<TruncatedLabelGroup> = [],
+    pub item_label_groups: Vec<ItemLabelGroup> = [],
+    pub card_touches: Vec<CardTouchPair> = [],
     pub empty_placeholders: Vec<PlaceholderSlot> = [],
 }
 
@@ -414,9 +452,26 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return r.width >= vw * 0.9 && r.height >= vh * 0.9;
   }
 
+  function isFloatingOverlayNode(el) {
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const ariaModal = (el.getAttribute('aria-modal') || '').toLowerCase();
+    if (role === 'listbox' || role === 'menu' || role === 'dialog' || role === 'alertdialog' || ariaModal === 'true') return true;
+    if (el.hasAttribute('data-radix-popper-content-wrapper') || el.hasAttribute('data-floating-ui-portal') || el.hasAttribute('data-radix-menu-content') || el.hasAttribute('data-popper-placement')) return true;
+    const cs = getComputedStyle(el);
+    if (cs.position === 'fixed' || cs.position === 'absolute') {
+      const zi = parseInt(cs.zIndex, 10);
+      const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+      if (Number.isFinite(zi) && zi > 0 && (cls.includes('dropdown') || cls.includes('popover') || cls.includes('menu') || cls.includes('listbox') || cls.includes('popper') || cls.includes('floating') || cls.includes('portal'))) return true;
+    }
+    return false;
+  }
+
   const allNodes = Array.from(document.querySelectorAll('body *'));
   let hasOpenModal = false;
   const modalSet = new Set();
+  const floatingMap = new Map();
+  let nextFloatId = 1;
   const fullVpOverlays = [];
   for (const el of allNodes) {
     if (isHidden(el)) continue;
@@ -425,6 +480,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       modalSet.add(el);
     } else if (isFullViewportFixedOverlay(el)) {
       fullVpOverlays.push(el);
+    }
+    if (isFloatingOverlayNode(el)) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        floatingMap.set(el, nextFloatId++);
+      }
     }
   }
   for (const ov of fullVpOverlays) {
@@ -440,6 +501,33 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     }
   }
 
+  function floatingLayerOf(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (floatingMap.has(cur)) return floatingMap.get(cur);
+      cur = cur.parentElement;
+    }
+    return -1;
+  }
+
+  function effectiveLayerInfo(el) {
+    let bestZ = 0;
+    let inPos = false;
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (cs.position === 'fixed' || cs.position === 'absolute') {
+        const zi = parseInt(cs.zIndex, 10);
+        if (Number.isFinite(zi) && zi > 0) {
+          inPos = true;
+          if (zi > bestZ) bestZ = zi;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return { z: bestZ, inPos: inPos };
+  }
+
   function ancestorInModal(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
@@ -447,6 +535,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       cur = cur.parentElement;
     }
     return false;
+  }
+
+  function isFloatingOccluderFor(el, hit) {
+    const flEl = floatingLayerOf(el);
+    const flHit = floatingLayerOf(hit);
+    return flHit > 0 && flHit !== flEl;
   }
 
   function isModalOccluderFor(el, hit) {
@@ -614,6 +708,10 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   const rowGroups = [];
   const spacingRows = [];
   const truncatedGroups = [];
+  const itemLabelGroups = [];
+  const cardTouchPairs = [];
+  const candidateCards = [];
+  const candidateActionBtns = [];
   const rawPlaceholderNodes = [];
 
   function isIntentionalBtnGroup(el) {
@@ -621,8 +719,39 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
     const tag = el.tagName.toLowerCase();
     return role === 'group' || role === 'tablist' || role === 'radiogroup' || role === 'toolbar'
+      || role === 'row' || role === 'table' || role === 'grid' || role === 'rowgroup'
+      || role === 'list' || role === 'listbox' || role === 'menu' || role === 'menubar'
       || cls.includes('btn-group') || cls.includes('button-group') || cls.includes('segmented')
-      || cls.includes('tabs') || cls.includes('pagination') || tag === 'nav' || tag === 'tr';
+      || cls.includes('tabs') || cls.includes('pagination') || cls.includes('switch-row') || cls.includes('list-row')
+      || tag === 'nav' || tag === 'tr' || tag === 'table' || tag === 'tbody' || tag === 'thead' || tag === 'ul' || tag === 'ol';
+  }
+  function isBorderedTableOrSwitchRow(el, parentRect) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (tag === 'tr' || tag === 'td' || tag === 'th' || role === 'row' || role === 'cell' || role === 'gridcell' || role === 'switch') return true;
+    const r = el.getBoundingClientRect();
+    if (parentRect && parentRect.width > 0 && r.width >= parentRect.width * 0.85) {
+      if (el.querySelector('[role="switch"], input[type="checkbox"], input[type="radio"]')) return true;
+      const cs = getComputedStyle(el);
+      const bt = parseFloat(cs.borderTopWidth) || 0;
+      const bb = parseFloat(cs.borderBottomWidth) || 0;
+      if (bt > 0 || bb > 0) return true;
+    }
+    return false;
+  }
+  const bodyBgColor = document.body ? getComputedStyle(document.body).backgroundColor : 'rgba(0, 0, 0, 0)';
+  function isCardPanelContainer(el, cs, r) {
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'div' && tag !== 'section' && tag !== 'article' && tag !== 'aside' && tag !== 'main' && tag !== 'form') return false;
+    if (r.width < 80 || r.height < 40) return false;
+    if (vw > 0 && vh > 0 && r.width >= vw * 0.92 && r.height >= vh * 0.85) return false;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'row' || role === 'table' || role === 'grid' || role === 'list' || role === 'listbox' || role === 'menu' || role === 'tablist' || role === 'tabpanel' || role === 'group' || role === 'radiogroup' || role === 'toolbar' || role === 'dialog') return false;
+    if (el.closest('table, tr, [role="row"], [role="tablist"], [role="group"]')) return false;
+    const bw = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    const hasDistinctBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent' && cs.backgroundColor !== bodyBgColor;
+    const hasShadow = cs.boxShadow && cs.boxShadow !== 'none';
+    return bw > 0 || hasDistinctBg || hasShadow;
   }
   function hasBoxChrome(el, cs) {
     const bw = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
@@ -713,10 +842,14 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       // Collect horizontal sibling control/card spacing rows for TOUCHING_CONTROLS / UNEVEN_SPACING
       const jc = (cs.justifyContent || '').toLowerCase();
       const isSpaceBetween = jc.includes('space-between') || jc.includes('space-around') || jc.includes('space-evenly');
+      const isCssGrid = cs.display === 'grid' || cs.display === 'inline-grid';
+      const colGapVal = parseFloat(cs.columnGap) || 0;
+      let anyAsymMargin = false;
       const spItems = [];
       let anyAutoMargin = false;
       for (const ch of el.children) {
         if (isHidden(ch)) continue;
+        if (isBorderedTableOrSwitchRow(ch, r)) continue;
         const ctag = ch.tagName.toLowerCase();
         const crole = (ch.getAttribute('role') || '').toLowerCase();
         const isCtrlOrCard = interactiveTags.has(ctag) || interactiveRoles.has(crole) || cardTags.has(ctag);
@@ -727,6 +860,9 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         if (isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
         if (!hasBoxChrome(ch, ccs)) continue;
         if (ch.style && (ch.style.marginLeft === 'auto' || ch.style.marginRight === 'auto')) anyAutoMargin = true;
+        const ml = parseFloat(ccs.marginLeft) || 0;
+        const mr = parseFloat(ccs.marginRight) || 0;
+        if (Math.abs(ml - mr) > 2) anyAsymMargin = true;
         spItems.push({
           selector: cssPath(ch),
           label: safeLabel(ch),
@@ -742,8 +878,75 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
           container_selector: cssPath(el),
           is_button_group: isIntentionalBtnGroup(el),
           is_space_between: isSpaceBetween || anyAutoMargin,
+          is_css_grid: isCssGrid,
+          has_uniform_css_gap: isCssGrid && colGapVal > 0 && !anyAsymMargin,
           items: spItems
         });
+      }
+    }
+
+    // Collect candidate card/panel containers & standalone action buttons for button-touching-card detection
+    if (!srOnly && !clippedOut && r.width > 0 && r.height > 0 && floatingLayerOf(el) < 0) {
+      if (isCardPanelContainer(el, cs, r) && candidateCards.length < 120) {
+        candidateCards.push({ el: el, r: r, sel: cssPath(el) });
+      }
+      const isActionBtn = (tag === 'button' || (tag === 'a' && el.hasAttribute('href') && hasBoxChrome(el, cs)))
+        && role !== 'tab' && role !== 'menuitem' && role !== 'switch'
+        && !isMediaOverlayControl(el, cs, r, isInter)
+        && !el.closest('table, tr, [role="row"], [role="tablist"], [role="group"], [role="toolbar"], [role="listbox"], [role="menu"]');
+      if (isActionBtn && r.width >= 24 && r.height >= 20 && candidateActionBtns.length < 120) {
+        candidateActionBtns.push({ el: el, r: r, sel: cssPath(el), label: safeLabel(el) });
+      }
+    }
+
+    // Collect sibling card/thumbnail item labels for DUPLICATE_ITEM_LABEL (>=3 identical untagged/placeholder labels)
+    if (!srOnly && !clippedOut && el.children.length >= 3 && itemLabelGroups.length < 60 && tag !== 'tr' && tag !== 'table' && tag !== 'thead' && tag !== 'select') {
+      const lblItems = [];
+      for (const ch of el.children) {
+        if (isHidden(ch)) continue;
+        const ctag = ch.tagName.toLowerCase();
+        if (!cardTags.has(ctag) && ctag !== 'button') continue;
+        const cr = ch.getBoundingClientRect();
+        const ccs = getComputedStyle(ch);
+        if (cr.width < 32 || cr.height < 24 || isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
+        // Extract non-action-button label text from card/thumbnail sibling
+        let txt = '';
+        if (ctag === 'button') {
+          txt = (ch.innerText || ch.textContent || ch.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        } else {
+          const tParts = [];
+          function collectNonBtnText(node) {
+            if (!node) return;
+            if (node.nodeType === 3) {
+              const s = (node.textContent || '').trim();
+              if (s) tParts.push(s);
+              return;
+            }
+            if (node.nodeType !== 1) return;
+            const nt = node.tagName.toLowerCase();
+            if (nt === 'button' || nt === 'script' || nt === 'style' || (node.getAttribute('role') || '').toLowerCase() === 'button') return;
+            for (const c of node.childNodes) collectNonBtnText(c);
+          }
+          collectNonBtnText(ch);
+          txt = tParts.join(' ').replace(/\s+/g, ' ').trim();
+        }
+        if (txt.length >= 2 && txt.length <= 48) {
+          const ccls = typeof ch.className === 'string' ? ch.className.toLowerCase() : '';
+          const hasMedia = !!ch.querySelector('img, svg, picture, video, canvas, [class*="thumb"], [class*="media"], [class*="preview"]');
+          const isCardThumb = hasMedia || ccls.includes('card') || ccls.includes('thumb') || ccls.includes('tile') || ccls.includes('media') || ccls.includes('item');
+          lblItems.push({
+            selector: cssPath(ch),
+            label: txt,
+            is_card_or_thumb: isCardThumb,
+            x: Math.round(cr.left * 10) / 10,
+            y: Math.round(cr.top * 10) / 10,
+            w: Math.round(cr.width * 10) / 10,
+            h: Math.round(cr.height * 10) / 10
+          });
+        }
+      }
+      if (lblItems.length >= 3) {
+        itemLabelGroups.push({ container_selector: cssPath(el), items: lblItems });
       }
     }
 
@@ -807,6 +1010,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     let hitTopIdx = -1;
     let hitTopSelector = '';
     let hitTopIsModal = false;
+    let hitTopIsFloating = false;
     let hitTopIsRelated = true;
 
     if (isInter && !srOnly && !clippedOut && r.width > 0 && r.height > 0) {
@@ -818,6 +1022,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
           hitTopIsRelated = (hit === el || el.contains(hit) || hit.contains(el));
           hitTopSelector = cssPath(hit);
           hitTopIsModal = isModalOccluderFor(el, hit);
+          hitTopIsFloating = isFloatingOccluderFor(el, hit);
           if (idxMap.has(hit)) hitTopIdx = idxMap.get(hit);
         }
       }
@@ -851,6 +1056,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const wlcRaw = (cs.webkitLineClamp || cs.getPropertyValue('-webkit-line-clamp') || cs.getPropertyValue('line-clamp') || '').trim().toLowerCase();
     const isLineClamp = !!wlcRaw && wlcRaw !== 'none' && wlcRaw !== '0' && wlcRaw !== 'auto';
     const zi = parseInt(cs.zIndex, 10);
+    const flLayer = floatingLayerOf(el);
+    const layerInfo = effectiveLayerInfo(el);
     elements.push({
       idx: idx,
       parent_idx: parentIdx,
@@ -878,6 +1085,10 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       in_scroll_container: ancestorScrollContainer(el),
       in_modal: ancestorInModal(el),
       is_modal_or_backdrop: modalSet.has(el),
+      in_floating_overlay: flLayer > 0,
+      floating_layer_idx: flLayer,
+      eff_z_index: layerInfo.z,
+      in_positioned_layer: layerInfo.inPos,
       is_img: isImg,
       img_complete: isImg ? !!el.complete : false,
       img_natural_w: isImg ? (el.naturalWidth || 0) : 0,
@@ -898,8 +1109,47 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       hit_top_idx: hitTopIdx,
       hit_top_selector: hitTopSelector,
       hit_top_is_modal: hitTopIsModal,
+      hit_top_is_floating_overlay: hitTopIsFloating,
       hit_top_is_related: hitTopIsRelated
     });
+  }
+
+  // Detect standalone buttons/action links touching (0-2px) an adjacent card/panel container
+  for (const btn of candidateActionBtns) {
+    if (cardTouchPairs.length >= 40) break;
+    const br = btn.r;
+    for (const card of candidateCards) {
+      if (card.el.contains(btn.el) || btn.el.contains(card.el)) continue;
+      const cr = card.r;
+      const ovX = Math.min(br.right, cr.right) - Math.max(br.left, cr.left);
+      const ovY = Math.min(br.bottom, cr.bottom) - Math.max(br.top, cr.top);
+      let touchGap = null;
+      if (ovX >= Math.min(br.width, cr.width) * 0.25 && ovX >= 12) {
+        const gTop = br.top - cr.bottom;
+        const gBot = cr.top - br.bottom;
+        if (gTop >= -0.5 && gTop <= 2.0) touchGap = gTop;
+        else if (gBot >= -0.5 && gBot <= 2.0) touchGap = gBot;
+      }
+      if (touchGap === null && ovY >= Math.min(br.height, cr.height) * 0.25 && ovY >= 12) {
+        const gLeft = br.left - cr.right;
+        const gRight = cr.left - br.right;
+        if (gLeft >= -0.5 && gLeft <= 2.0) touchGap = gLeft;
+        else if (gRight >= -0.5 && gRight <= 2.0) touchGap = gRight;
+      }
+      if (touchGap !== null) {
+        cardTouchPairs.push({
+          btn_selector: btn.sel,
+          btn_label: btn.label,
+          card_selector: card.sel,
+          gap_px: Math.round(touchGap * 10) / 10,
+          x: Math.round(br.left * 10) / 10,
+          y: Math.round(br.top * 10) / 10,
+          w: Math.round(br.width * 10) / 10,
+          h: Math.round(br.height * 10) / 10
+        });
+        break;
+      }
+    }
   }
 
   // Keep leaf placeholder slots only (avoid double-flagging wrapper + inner slot)
@@ -939,6 +1189,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     row_groups: rowGroups,
     spacing_rows: spacingRows,
     truncated_groups: truncatedGroups,
+    item_label_groups: itemLabelGroups,
+    card_touches: cardTouchPairs,
     empty_placeholders: emptyPlaceholders
   });
 })()"#
@@ -1192,6 +1444,8 @@ fn summary_add_bug(mut sum: CheckSummary, kind: str) {
         sum.uneven_spacing = sum.uneven_spacing + 1u64
     } else if kind == "DUPLICATE_TRUNCATED_LABEL" {
         sum.duplicate_truncated_label = sum.duplicate_truncated_label + 1u64
+    } else if kind == "DUPLICATE_ITEM_LABEL" {
+        sum.duplicate_item_label = sum.duplicate_item_label + 1u64
     } else if kind == "LOW_CONTRAST" {
         sum.low_contrast = sum.low_contrast + 1u64
     } else if kind == "CLIPPED_FOCUS_OUTLINE" {
@@ -1304,11 +1558,15 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
             (p.clone(), "${page_key}|${b.kind}|${p}")
         }
         let page_prefix = if page_key.is_empty() { "" } else { "[${page_key}] " }
+        let human_lbl = truncate_label_48(if !b.label.is_empty() { b.label.clone() } else { b.selector.clone() })
         match key_to_idx.get_view(key) {
             .Some(idx_v) => {
                 let gi = idx_v
                 let g = groups[gi].clone()
                 g.count = g.count + 1u64
+                if g.label.is_empty() && !human_lbl.is_empty() {
+                    g.label = human_lbl
+                }
                 if severity_rank(b.severity) < severity_rank(g.severity) {
                     g.severity = b.severity.clone()
                 }
@@ -1327,6 +1585,7 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                     severity: b.severity.clone(),
                     page: page_key,
                     pattern: pat,
+                    label: human_lbl,
                     count: 1u64,
                     viewports: move vps,
                     sample_selector: b.selector.clone(),
@@ -1510,7 +1769,8 @@ fn classify_spacing_bugs(
         if n < 2u64 {
             continue
         }
-        // Cluster into horizontal lines by vertical overlap
+        // Cluster ONLY siblings on the exact same row (matching rect.top within 4px)!
+        let rows: Vec<Vec<RowItem>> = Vec.new()
         let used = Vec.filled<bool>(n, false)
         let i: u64 = 0u64
         while i < n {
@@ -1520,23 +1780,31 @@ fn classify_spacing_bugs(
             }
             let row: Vec<RowItem> = [items[i].clone()]
             used[i] = true
-            let ref_y0 = items[i].y
-            let ref_y1 = items[i].y + items[i].h
-            let ref_h = items[i].h
+            let ref_y = items[i].y
             let j: u64 = i + 1u64
             while j < n {
-                if !used[j] {
-                    let cand = items[j]
-                    let ov_top = if ref_y0 > cand.y { ref_y0 } else { cand.y }
-                    let ov_bot = if ref_y1 < (cand.y + cand.h) { ref_y1 } else { cand.y + cand.h }
-                    let min_h = if ref_h < cand.h { ref_h } else { cand.h }
-                    if min_h > 0.0 && ((ov_bot - ov_top) / min_h) >= 0.4 {
-                        row.push(cand.clone())
-                        used[j] = true
-                    }
+                if !used[j] && abs_f64(items[j].y - ref_y) <= 4.0 {
+                    row.push(items[j].clone())
+                    used[j] = true
                 }
                 j = j + 1u64
             }
+            rows.push(move row)
+            i = i + 1u64
+        }
+
+        let max_row_len: u64 = 0u64
+        for rw in rows {
+            if rw.len() > max_row_len {
+                max_row_len = rw.len()
+            }
+        }
+        let multi_row = rows.len() > 1u64
+
+        let r_idx: u64 = 0u64
+        while r_idx < rows.len() {
+            let row = rows[r_idx]
+            let is_wrapped_last_row = multi_row && (r_idx + 1u64 == rows.len()) && row.len() < max_row_len
             if row.len() >= 2u64 {
                 let sorted = sort_row_items_by_x(row)
                 let gaps: Vec<f64> = Vec.new()
@@ -1562,7 +1830,10 @@ fn classify_spacing_bugs(
                     }
                     k = k + 1u64
                 }
-                if !sr.is_space_between && sorted.len() >= 3u64 && gaps.len() >= 2u64 {
+                let skip_uneven = sr.is_space_between
+                    || is_wrapped_last_row
+                    || (sr.is_css_grid && sr.has_uniform_css_gap)
+                if !skip_uneven && sorted.len() >= 3u64 && gaps.len() >= 2u64 {
                     let same_tag = true
                     let base_tag = sorted[0].tag.clone()
                     let min_g = gaps[0]
@@ -1594,7 +1865,88 @@ fn classify_spacing_bugs(
                     }
                 }
             }
-            i = i + 1u64
+            r_idx = r_idx + 1u64
+        }
+    }
+}
+
+fn classify_card_touches(
+    pairs: Vec<CardTouchPair>,
+    viewport_name: str,
+    mut bugs: Vec<Bug>,
+) {
+    for p in pairs {
+        let gap_str = "${p.gap_px}"
+        bugs.push(Bug {
+            kind: "TOUCHING_CONTROLS",
+            severity: "medium",
+            viewport: viewport_name.clone(),
+            selector: "${p.btn_selector} | ${p.card_selector}",
+            label: redact_text(p.btn_label),
+            detail: "action control touches adjacent card/panel (${gap_str}px gap)",
+            x: p.x,
+            y: p.y,
+            w: p.w,
+            h: p.h,
+        })
+    }
+}
+
+fn is_placeholder_item_label(low: str) -> bool {
+    low == "untagged"
+        || low == "untitled"
+        || low == "unnamed"
+        || low == "no label"
+        || low == "no title"
+        || low == "placeholder"
+        || low == "n/a"
+        || low == "none"
+        || low == "unknown"
+        || low == "missing"
+        || low == "default"
+        || low == "empty"
+        || low == "null"
+        || low == "undefined"
+        || low == "tbd"
+}
+
+fn classify_duplicate_item_labels(
+    groups: Vec<ItemLabelGroup>,
+    viewport_name: str,
+    mut bugs: Vec<Bug>,
+) {
+    for grp in groups {
+        let by_label: Map<str, Vec<ItemLabelEntry>> = Map.new()
+        for it in grp.items {
+            let key = ascii_lower(it.label.trim())
+            if key.len() < 2u64 || key.len() > 48u64 {
+                continue
+            }
+            let list: Vec<ItemLabelEntry> = match by_label.remove(key) {
+                .Some(prev) => move prev,
+                .None => Vec.new(),
+            }
+            list.push(it.clone())
+            by_label.insert(key, move list)
+        }
+        for lk in by_label.keys_view() {
+            if by_label.get_view(lk) is .Some(dups) {
+                if dups.len() >= 3u64 && is_placeholder_item_label(lk) {
+                    let first = dups[0]
+                    bugs.push(Bug {
+                        kind: "DUPLICATE_ITEM_LABEL",
+                        severity: "medium",
+                        viewport: viewport_name.clone(),
+                        selector: first.selector.clone(),
+                        label: redact_text(first.label),
+                        detail: "${dups.len()} sibling cards/thumbnails share identical label '${redact_text(first.label)}' in ${grp.container_selector}",
+                        x: first.x,
+                        y: first.y,
+                        w: first.w,
+                        h: first.h,
+                    })
+                }
+            }
         }
     }
 }
@@ -1910,7 +2262,7 @@ pub fn classify_geometry_bugs_opts(
                     }
                 }
             }
-            let exempt_modal = el.hit_top_is_modal || hit_is_fixed_backdrop || (eff_has_open_modal && !eff_in_modal[idx])
+            let exempt_modal = el.hit_top_is_modal || el.hit_top_is_floating_overlay || hit_is_fixed_backdrop || (eff_has_open_modal && !eff_in_modal[idx])
             if !exempt_modal {
                 let occluder_is_interactive = if el.hit_top_idx >= 0i64 && el.hit_top_idx.to_u64() < n {
                     elems[el.hit_top_idx.to_u64()].is_interactive
@@ -1975,6 +2327,18 @@ pub fn classify_geometry_bugs_opts(
                 b_idx = b_idx + 1u64
                 continue
             }
+            // Skip open dropdown / popover / listbox / menu / dialog overlay vs background page elements
+            if a.floating_layer_idx != b.floating_layer_idx {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            // Skip higher z-index fixed/absolute layer vs background layer behind it
+            if (a.in_positioned_layer && a.eff_z_index > b.eff_z_index)
+                || (b.in_positioned_layer && b.eff_z_index > a.eff_z_index)
+            {
+                b_idx = b_idx + 1u64
+                continue
+            }
             // Skip ancestor-descendant pairs
             if is_ancestor_of(elems, a.idx, b.idx) || is_ancestor_of(elems, b.idx, a.idx) {
                 b_idx = b_idx + 1u64
@@ -2028,11 +2392,13 @@ pub fn classify_geometry_bugs_opts(
     // Pass 2B: Sibling card/thumbnail ROW_MISALIGNMENT detector (>4px top or height drift)
     classify_row_misalignments(snap.row_groups, viewport_name, mut bugs)
 
-    // Pass 2B2: TOUCHING_CONTROLS (0px unintended touching) & UNEVEN_SPACING
+    // Pass 2B2: TOUCHING_CONTROLS (0px unintended touching, button-touching-card) & UNEVEN_SPACING
     classify_spacing_bugs(snap.spacing_rows, viewport_name, mut bugs)
+    classify_card_touches(snap.card_touches, viewport_name, mut bugs)
 
-    // Pass 2B3: DUPLICATE_TRUNCATED_LABEL (2+ siblings displaying identical truncated visible text)
+    // Pass 2B3: DUPLICATE_TRUNCATED_LABEL & DUPLICATE_ITEM_LABEL (>=3 identical untagged/thumbnail labels)
     classify_duplicate_truncated_labels(snap.truncated_groups, viewport_name, mut bugs)
+    classify_duplicate_item_labels(snap.item_label_groups, viewport_name, mut bugs)
 
     // Pass 2C: Optional EMPTY_PLACEHOLDER detector (--detect-placeholders / detect_placeholders: true)
     if detect_placeholders {

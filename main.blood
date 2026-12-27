@@ -13,8 +13,9 @@ Usage:
   bview nav <url> [--session ID] [--read-only] [--settle-ms N] [--json]
   bview map [<url>] [--session ID] [--viewport ...] [--full] [--settle-ms N] [--json]
   bview check [<url>] [--session ID] [--viewport ...] [--viewports ...] [--steps JSON] [--runs N] [--a11y] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--json]
-  bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--viewports ...] [--session ID] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline PATH] [--ignore PATH] [--json]
+  bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline PATH] [--ignore PATH] [--json]
   bview audit-status <job_id|run_dir> [--json]
+  bview audit-cancel <job_id|run_dir> [--json]
   bview role-diff --urls CSV --sessions role1:s1,role2:s2 [--settle-ms N] [--json]
   bview ignore --add <pattern> [--kind K] [--page P] [--out PATH] [--json]
   bview clean [--older-than-hours N] [--json]
@@ -56,6 +57,8 @@ pub fn subcommand_usage(cmd: str) -> str {
         "Usage: bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]\n\nInstant (<5ms) codebase UI & API route discovery (Vue/Nuxt/React/Next/SvelteKit + FastAPI/Express/Hono/Azure Functions) with optional live crawl and :param resolution."
     } else if cmd == "audit-status" {
         "Usage: bview audit-status <job_id|run_dir> [--json]\n\nCheck live progress ('7 of 12 pages done') and results of an async bview audit job."
+    } else if cmd == "audit-cancel" {
+        "Usage: bview audit-cancel <job_id|run_dir> [--json]\n\nImmediately stop a running async bview audit job (<100ms)."
     } else if cmd == "clean" {
         "Usage: bview clean [--older-than-hours N] [--json]\n\nRemove old /tmp/bview-runs/ run folders and raw-bug sidecars (default 24h; 0 cleans all)."
     } else if cmd == "ignore" {
@@ -186,6 +189,8 @@ struct ParsedArgs {
     ignore_kind: str,
     ignore_page: str,
     html_report_path: str,
+    portable_html: bool,
+    require_auth: bool,
     role_sessions: str,
 }
 
@@ -254,6 +259,8 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         ignore_kind: "",
         ignore_page: "",
         html_report_path: "",
+        portable_html: false,
+        require_auth: false,
         role_sessions: "",
     }
     let n = raw.len()
@@ -296,6 +303,10 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
             pa.clear_errors = true
         } else if a == "--read-only" {
             pa.read_only = true
+        } else if a == "--portable-html" {
+            pa.portable_html = true
+        } else if a == "--require-auth" {
+            pa.require_auth = true
         } else if a == "--session" && i + 1u64 < n {
             i = i + 1u64
             pa.session_id = raw[i].clone()
@@ -510,6 +521,10 @@ pub fn format_error_json(code: str, msg: str) -> str {
         "session_lost"
     } else if code == "busy" {
         "busy"
+    } else if code == "invalid_url" {
+        "invalid_url"
+    } else if code == "auth_lost" {
+        "auth_lost"
     } else {
         "tool_error"
     }
@@ -540,7 +555,11 @@ pub fn format_error_json_ctx(state_dir: str, code: str, msg: str, elapsed_ms: u6
 
 fn format_check_human(rep: CheckReport) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
-    b.push_str("bview check [${rep.status}]: ${rep.unique_bug_count} unique bug(s) (${rep.total_bug_instances} instance(s)) across ${rep.viewports.len()} viewport(s) (page_load=${rep.page_load_ms}ms, settle=${rep.settle_ms_used}ms, settle_capped=${rep.settle_capped}, slowest_req=${rep.slowest_request_ms}ms, ${rep.elapsed_ms}ms, -${rep.bytes_saved_pct}% bytes)\n")
+    let pl_s = format_duration_human(rep.page_load_ms, false)
+    let st_s = format_duration_human(rep.settle_ms_used, rep.settle_capped)
+    let sr_s = format_duration_human(rep.slowest_request_ms, false)
+    let el_s = format_duration_human(rep.elapsed_ms, false)
+    b.push_str("bview check [${rep.status}]: ${rep.unique_bug_count} unique bug(s) (${rep.total_bug_instances} instance(s)) across ${rep.viewports.len()} viewport(s) (page_load=${pl_s}, settle=${st_s}, slowest_req=${sr_s}, ${el_s}, -${rep.bytes_saved_pct}% bytes)\n")
     if !rep.network_error.is_empty() {
         b.push_str("  network_error: ${rep.network_error}\n")
     }
@@ -548,22 +567,31 @@ fn format_check_human(rep: CheckReport) -> str {
         b.push_str("  raw_bugs_path: ${rep.raw_bugs_path}\n")
     }
     for g in rep.grouped_bugs {
-        b.push_str("  [${g.severity}] ${g.summary}: ${g.sample_detail}\n")
+        let lbl_part = if g.label.is_empty() { "" } else { "\"${g.label}\" " }
+        b.push_str("  [${g.severity}] ${lbl_part}${g.summary}: ${g.sample_detail}\n")
     }
     std.text.from_utf8_lossy(b.view_of())
 }
 
 fn format_audit_human(rep: AuditReport) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
-    b.push_str("bview audit [${rep.status}]: ${rep.pages_checked} page(s) x ${rep.viewports.len()} viewport(s) | unique=${rep.unique_bug_count} total=${rep.total_bug_instances} new=${rep.new_bugs.len()} ignored=${rep.ignored_count} settle_capped=${rep.settle_capped} (${rep.elapsed_ms}ms)\n")
+    let el_s = format_duration_human(rep.elapsed_ms, false)
+    b.push_str("bview audit [${rep.status}]: ${rep.pages_checked} page(s) x ${rep.viewports.len()} viewport(s) | unique=${rep.unique_bug_count} total=${rep.total_bug_instances} new=${rep.new_bugs.len()} ignored=${rep.ignored_count} settle_capped=${rep.settle_capped} (${el_s})\n")
     if !rep.raw_bugs_path.is_empty() {
         b.push_str("  raw_bugs_path: ${rep.raw_bugs_path}\n")
     }
+    if !rep.html_report_path.is_empty() {
+        b.push_str("  html_report_path: ${rep.html_report_path}\n")
+    }
     for p in rep.pages {
-        b.push_str("  [${p.status}] ${p.url} bugs=${p.bug_count} page_load=${p.page_load_ms}ms settle=${p.settle_ms_used}ms capped=${p.settle_capped} slowest_req=${p.slowest_request_ms}ms\n")
+        let pl_s = format_duration_human(p.page_load_ms, false)
+        let cr_s = format_duration_human(p.content_ready_ms, p.settle_capped)
+        let sr_s = format_duration_human(p.slowest_request_ms, false)
+        b.push_str("  [${p.status}] ${url_path_only(p.url)} bugs=${p.bug_count} load=${pl_s} ready=${cr_s} slowest_req=${sr_s}\n")
     }
     for g in rep.grouped_bugs {
-        b.push_str("  - [${g.severity}] ${g.summary}\n")
+        let lbl_part = if g.label.is_empty() { "" } else { "\"${g.label}\" " }
+        b.push_str("  - [${g.severity}] ${lbl_part}${g.summary}\n")
     }
     std.text.from_utf8_lossy(b.view_of())
 }
@@ -618,9 +646,32 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 if pa.json_out {
                     out_println(std.json.encode(jst))
                 } else {
-                    out_println("bview audit-status [${jst.status}] ${jst.audit_job_id}: ${jst.progress} (${jst.elapsed_ms}ms) dir=${jst.run_dir}")
+                    out_println("bview audit-status [${jst.status}] ${jst.audit_job_id}: ${jst.progress} (${format_duration_human(jst.elapsed_ms, false)}) dir=${jst.run_dir}")
                 }
                 if jst.ok { 0u8 } else { 1u8 }
+            },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println(format_error_json(e.code, e.message))
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    // Cancel a running async audit job immediately (<100ms, never blocks on daemon!)
+    if cmd == "audit-cancel" {
+        let jid = if !pa.pos.is_empty() { pa.pos[0].clone() } else { pa.resume_dir.clone() }
+        return match try { cancel_audit_job(jid)? } {
+            .Ok(cr) => {
+                if pa.json_out {
+                    out_println(std.json.encode(cr))
+                } else {
+                    out_println("bview audit-cancel [${cr.status}] ${cr.audit_job_id} worker_pid=${cr.worker_pid} killed=${cr.killed} (${cr.elapsed_ms}ms)")
+                }
+                0u8
             },
             .Err(e) => {
                 if pa.json_out {
@@ -640,7 +691,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             out_println(std.json.encode(rep))
         } else {
             let st_txt = if rep.ok { "OK" } else { "WARN" }
-            out_println("bview doctor: ${st_txt} | os=${rep.os} | chrome=${rep.chrome_bin} | pool_state=${rep.pool_state} | daemon=${rep.daemon_running} | kill_switch=${rep.kill_switch_active} | cleaned_daemons=${rep.cleaned_daemons} | cleaned_chrome=${rep.cleaned_chrome}")
+            out_println("bview doctor: ${st_txt} | os=${rep.os} | chrome=${rep.chrome_bin} | pool_state=${rep.pool_state} | daemon=${rep.daemon_running} (pid=${rep.daemon_pid} port=${rep.daemon_port} uptime=${format_duration_human(rep.daemon_uptime_ms, false)}) | chrome_pid=${rep.chrome_pid} chrome_procs=${rep.chrome_process_count} | kill_switch=${rep.kill_switch_active} | cleaned_daemons=${rep.cleaned_daemons} | cleaned_chrome=${rep.cleaned_chrome}")
         }
         return if rep.ok { 0u8 } else { 1u8 }
     }
@@ -791,7 +842,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             lreq.max_error_pct = pa.max_error_pct
             lreq.ignore_status = pa.ignore_status.clone()
             lreq.confirm_remote = pa.confirm_remote
-            lreq.timeout_ms = if pa.timeout_ms == 10000u64 { 3000u64 } else { pa.timeout_ms }
+            lreq.timeout_ms = pa.timeout_ms
             let rpc_t = std.time.Timer.start()
             let rpc_res = try { daemon_rpc(st, lreq, lreq.duration_ms + lreq.timeout_ms + 10000u64)? }
             return match move rpc_res {
@@ -840,7 +891,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             mode: if pa.mode.is_empty() { "http" } else { pa.mode.clone() },
             max_error_pct: pa.max_error_pct,
             confirm_remote: pa.confirm_remote,
-            timeout_ms: if pa.timeout_ms == 10000u64 { 3000u64 } else { pa.timeout_ms },
+            timeout_ms: pa.timeout_ms,
             ignore_status: pa.ignore_status.clone(),
         }
         let rep_res: Result<LoadReport, BviewError> = if load_opts.mode == "browser" {
@@ -1111,6 +1162,8 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     req.crawl = pa.crawl
     req.params_csv = pa.params_csv.clone()
     req.html_report_path = pa.html_report_path.clone()
+    req.portable_html = pa.portable_html
+    req.require_auth = pa.require_auth
     req.role_sessions = pa.role_sessions.clone()
     req.grant = pa.grant.clone()
     req.config_path = pa.config_path.clone()

@@ -192,7 +192,7 @@ pub fn default_load_options(url: str) -> LoadOptions {
         mode: "http",
         max_error_pct: 15u64,
         confirm_remote: false,
-        timeout_ms: 3000u64,
+        timeout_ms: 10000u64,
         ignore_status: "401",
     }
 }
@@ -1132,34 +1132,38 @@ fn percentile_ms(sorted_us: [u64], pct: u64) -> f64 {
 }
 
 fn build_latency_histogram(sorted_us: [u64]) -> (Vec<LatencyBucket>, str) {
-    let labels: Vec<str> = ["<10ms", "10-50ms", "50-100ms", "100-250ms", "250-500ms", "500-1000ms", ">=1000ms"]
-    let counts: Vec<u64> = Vec.filled<u64>(7u64, 0u64)
+    let labels: Vec<str> = ["<=50ms", "<=100ms", "<=250ms", "<=500ms", "<=1s", "<=2s", "<=5s", "<=10s", ">10s"]
+    let counts: Vec<u64> = Vec.filled<u64>(9u64, 0u64)
     let total = sorted_us.len()
     let i: u64 = 0u64
     while i < total {
-        let ms = sorted_us[i] / 1000u64
-        let bi: u64 = if ms < 10u64 {
+        let us = sorted_us[i]
+        let bi: u64 = if us <= 50000u64 {
             0u64
-        } else if ms < 50u64 {
+        } else if us <= 100000u64 {
             1u64
-        } else if ms < 100u64 {
+        } else if us <= 250000u64 {
             2u64
-        } else if ms < 250u64 {
+        } else if us <= 500000u64 {
             3u64
-        } else if ms < 500u64 {
+        } else if us <= 1000000u64 {
             4u64
-        } else if ms < 1000u64 {
+        } else if us <= 2000000u64 {
             5u64
-        } else {
+        } else if us <= 5000000u64 {
             6u64
+        } else if us <= 10000000u64 {
+            7u64
+        } else {
+            8u64
         }
         counts[bi] = counts[bi] + 1u64
         i = i + 1u64
     }
     let buckets: Vec<LatencyBucket> = Vec.new()
-    let ascii = std.bytes.Bytes.with_capacity(256u64)
+    let ascii = std.bytes.Bytes.with_capacity(320u64)
     let k: u64 = 0u64
-    while k < 7u64 {
+    while k < 9u64 {
         let c = counts[k]
         let pct = if total > 0u64 { round2((c.to_f64() * 100.0) / total.to_f64()) } else { 0.0 }
         buckets.push(LatencyBucket { label: labels[k].clone(), count: c, pct })
@@ -1308,13 +1312,13 @@ fn finalize_load_report(
 
     let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
     let wall_rps = round2((total_requests.to_f64() * 1000.0) / eff_ms.to_f64())
-    let active_ms: u64 = if max_last_ns > min_first_ns && min_first_ns > 0u64 {
-        let d = (max_last_ns - min_first_ns) / 1000000u64
-        if d == 0u64 { 1u64 } else { d }
+    // Active request-firing window (`duration_ms`, capped by wall elapsed if stopped early by circuit breaker)
+    let issue_window_ms: u64 = if opts.duration_ms > 0u64 && opts.duration_ms < eff_ms {
+        opts.duration_ms
     } else {
         eff_ms
     }
-    let active_rps = round2((total_requests.to_f64() * 1000.0) / active_ms.to_f64())
+    let active_rps = round2((total_requests.to_f64() * 1000.0) / issue_window_ms.to_f64())
 
     let bad_total = bad_5xx + timeouts + net_errs
     let err_pct = if total_requests > 0u64 {
@@ -1543,7 +1547,7 @@ pub fn run_load_http_with_cookie(
     let bad_atom = std.sync.Atomic.new(0u64)
     let tripped_atom = std.sync.Atomic.new(false)
 
-    let timeout_ms = if opts.timeout_ms == 0u64 { 3000u64 } else { opts.timeout_ms }
+    let timeout_ms = if opts.timeout_ms == 0u64 { 10000u64 } else { opts.timeout_ms }
     let max_err = opts.max_error_pct
     let multi_url = targets.len() > 1u64
     let n_targets = targets.len()

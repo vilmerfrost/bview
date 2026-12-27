@@ -1,7 +1,7 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 (Complete Production Platform — Waves 1 + 2 + 3) + 26/26 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 (Report UX Redesign + Live Field Fixes + Signal Precision) + 30/30 Adversarial Torture Suite
 
 ## Completed Capabilities
 
@@ -11,7 +11,7 @@
 - [x] Lightweight detached Blood daemon (`bview up`, `bview down`, `bview status`, `bview doctor [--cleanup]`) with idle context TTL reaping, busy-daemon protection, and zero-orphan cleanup.
 - [x] Pure-Blood HTTP/1.1 + RFC 6455 WebSocket client + flattened CDP JSON-RPC multiplexer with Chrome monotonic `timestamp` request durations and in-flight tracking.
 - [x] Per-session `Target.createBrowserContext` isolation (cookies, `localStorage`, viewport, bounded console & network ring buffers).
-- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 19 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
+- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 20 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_audit_cancel`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
 - [x] Global kill switch (`BVIEW_OFF=1`) and automatic secret/password redaction across all outputs, logs, and screenshots.
 
 ### Slice 2 — Compact Interactive Map + Pure-Blood Geometry & Visual-QA Engine
@@ -44,10 +44,25 @@
   - Pure-Blood WCAG 2.1 contrast ratio (`LOW_CONTRAST`), `CLIPPED_FOCUS_OUTLINE`, `MISSING_A11Y_NAME`, and `SMALL_TARGET` (`--a11y`, enabled in `audit`).
   - Repeat runs (`--runs N`: `median_ms`, `min_ms`, `max_ms`, `content_ready_*`, `samples_ms[]`), multi-role side-by-side comparison (`bview role-diff` / `bview_role_diff`), and self-contained zero-CDN offline HTML report (`--html-report` + auto-generated `<run_dir>/report.html`).
 
+### Slice 5.1 — Report UX Redesign, Live Field Fixes & Signal Precision
+- [x] **Compact Interactive `report.html` (`< 150 KB`, `22.5 KB` measured):** Restrained Linear/Vercel hairline UI with 1-click Light/Dark toggle, base origin shown once in header with clean short route paths, human-readable durations (`69 ms`, `4.3 s`, `≥ 12.1 s`, `1m 54s`), relative sibling screenshot links by default + opt-in `--portable-html` (`portable_html: true`) CDP JPEG (`quality: 75`), findings grouped by page alongside clickable thumbnails, and full-screen interactive lightbox (`1 / N` counter, plain-English captions, `←`/`→` arrows + keyboard nav, Clean/Annotated `Space` toggle, viewport switcher).
+- [x] **6 Critical Field Fixes:**
+  - Async audit propagates authenticated `session_id` via shared CDP browser context (`owns_context: false`), adds login-redirect `auth_lost` tripwire (aborting remaining pages loudly), and adds instant `<100 ms` `bview audit-cancel` / `bview_audit_cancel`.
+  - Automatic `mkdir -p` parent directory creation before writing `report.html` and artifacts; explicit error if write fails (never reports a ghost `html_report_path`).
+  - Auto-joins `base_url` + relative `/paths` in `urls` and validates every URL upfront (`status: "invalid_url"`, never `network_error`).
+  - `bview discover` skips test/spec/stories/fixtures/build directories and `*.test.*`/`*.spec.*`/`test_*.py` files (`0 ms` measured) and extracts generic Python route decorators (`@ui_route`, `@api_route`, `@*_route`, `@obj.route` with `methods=[...]`).
+  - Load 2.0 separates `active_req_per_sec` (firing window) from `wall_req_per_sec` (with tail drain) and extends latency histogram buckets to `<=50ms`, `<=100ms`, `<=250ms`, `<=500ms`, `<=1s`, `<=2s`, `<=5s`, `<=10s`, `>10s`.
+  - Read-only guard allows pure navigation tabs/links (`role="tab"`, `role="menuitem"`, `role="link"`, `<a href>`, `[aria-selected]`) while blocking mutating action buttons (`Delete`, `Remove`, `Publish`, `Approve`, `Save`, `Submit`, `Pay`, `Charge`, etc.).
+- [x] **Signal Precision & Rough Edges:**
+  - Eliminated 3 false alarms: floating dropdown/popover `OVERLAP`, same-row/CSS-grid/wrapped-row `UNEVEN_SPACING`, and bordered table/switch-row `TOUCHING_CONTROLS`.
+  - Caught 3 missed real bugs: live `.focus({ preventScroll: true })` `CLIPPED_FOCUS_OUTLINE` on `[role="tab"]`/controls inside `overflow: hidden`/`auto` ancestors, button touching adjacent card (`0–2 px` `TOUCHING_CONTROLS`), and `>= 3` sibling placeholder/untagged cards (`DUPLICATE_ITEM_LABEL`).
+  - Honest `settle_capped: true` → `ready: false`, `status: "SETTLE_CAPPED"`, `≥ Xs`; human `label` on `grouped_bugs[]`; raised default `settle_ms` (`5000 ms`) & `bview_load` `timeout_ms` (`10000 ms`); MCP `duration_sec`, `auth_clone`, `bview_audit.read_only`; live daemon PID/port/uptime and Chrome child PIDs in `bview doctor`.
+
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
 - `blood test`: PASS (`15/15` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.0 MB` native binary)
-- `./bview torture-check --all`: PASS (`26/26` real headless Chrome checks in `74,792 ms`, `0` leftover Chrome processes)
+- `blood build --release -o ./bview`: PASS (`4.3 MB` native binary)
+- `./bview torture-check --all`: PASS (`30/30` real headless Chrome checks in `74,619 ms`, `0` leftover Chrome processes)
+- `./bview doctor --cleanup`: PASS (`0` orphans)

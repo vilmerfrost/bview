@@ -410,6 +410,90 @@ pub fn url_path_only(url: str) -> str {
     if path_part.is_empty() { "/" } else { path_part }
 }
 
+pub fn extract_url_origin(url: str) -> str {
+    let trimmed = url.trim()
+    let off: u64 = if trimmed.starts_with("https://") {
+        8u64
+    } else if trimmed.starts_with("http://") {
+        7u64
+    } else {
+        return ""
+    }
+    let rest = str_slice_copy(trimmed, off, trimmed.len())
+    let end_rel: u64 = match try { rest.find("/")? } {
+        .Ok(p) => p,
+        .Err(_) => rest.len(),
+    }
+    let q_rel: u64 = match try { rest.find("?")? } {
+        .Ok(p) => p,
+        .Err(_) => rest.len(),
+    }
+    let min_rel = if end_rel < q_rel { end_rel } else { q_rel }
+    str_slice_copy(trimmed, 0u64, off + min_rel)
+}
+
+pub fn format_duration_human(ms: u64, capped: bool) -> str {
+    let prefix = if capped { "≥ " } else { "" }
+    if ms < 1000u64 {
+        return "${prefix}${ms} ms"
+    }
+    let tenths = (ms + 50u64) / 100u64
+    if tenths < 600u64 {
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        return "${prefix}${whole}.${frac} s"
+    }
+    let total_secs = (ms + 500u64) / 1000u64
+    let mins = total_secs / 60u64
+    let secs = total_secs % 60u64
+    if secs < 10u64 {
+        "${prefix}${mins}m 0${secs}s"
+    } else {
+        "${prefix}${mins}m ${secs}s"
+    }
+}
+
+pub fn truncate_label_48(raw: str) -> str {
+    let clean = redact_text(raw).trim()
+    if clean.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(56u64)
+    let prev_ws = true
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let truncated = false
+    while i < clean.len() {
+        let b = clean.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if !prev_ws {
+                if count >= 47u64 {
+                    truncated = true
+                    break
+                }
+                out.push_byte(32u8)
+                count = count + 1u64
+                prev_ws = true
+            }
+        } else {
+            // Only count ASCII / UTF-8 leading bytes toward character count
+            let is_lead = (b & 0xC0u8) != 0x80u8
+            if is_lead && count >= 47u64 {
+                truncated = true
+                break
+            }
+            out.push_byte(b)
+            if is_lead {
+                count = count + 1u64
+            }
+            prev_ws = false
+        }
+        i = i + 1u64
+    }
+    let s = std.text.from_utf8_lossy(out.view_of()).trim()
+    if truncated { "${s}…" } else { s }
+}
+
 @derive(std.Json, std.Eq)
 pub struct NetworkEntry {
     pub url: str,
@@ -582,6 +666,8 @@ pub struct GroupedBug {
     @std.Json(omit_empty)
     pub page: str = "",
     pub pattern: str,
+    @std.Json(omit_empty)
+    pub label: str = "",
     pub count: u64,
     pub viewports: Vec<str>,
     pub sample_selector: str,
@@ -624,6 +710,7 @@ pub struct CheckSummary {
     pub touching_controls: u64 = 0u64,
     pub uneven_spacing: u64 = 0u64,
     pub duplicate_truncated_label: u64 = 0u64,
+    pub duplicate_item_label: u64 = 0u64,
     pub low_contrast: u64 = 0u64,
     pub clipped_focus_outline: u64 = 0u64,
     pub missing_a11y_name: u64 = 0u64,
@@ -653,6 +740,7 @@ pub fn empty_summary() -> CheckSummary {
         touching_controls: 0u64,
         uneven_spacing: 0u64,
         duplicate_truncated_label: 0u64,
+        duplicate_item_label: 0u64,
         low_contrast: 0u64,
         clipped_focus_outline: 0u64,
         missing_a11y_name: 0u64,
@@ -669,9 +757,12 @@ pub fn empty_summary() -> CheckSummary {
     }
 }
 
-pub fn compute_check_status(ready: bool, network_error: str, summary: CheckSummary) -> str {
+priv fn compute_check_status_full(ready: bool, settle_capped: bool, network_error: str, summary: CheckSummary) -> str {
     if !network_error.is_empty() {
         return "network_error"
+    }
+    if settle_capped {
+        return "SETTLE_CAPPED"
     }
     if !ready {
         return "not_ready"
@@ -768,6 +859,12 @@ pub struct DoctorReport {
     pub chrome_bin: str,
     pub kill_switch_active: bool,
     pub daemon_running: bool,
+    pub daemon_pid: u32 = 0u32,
+    pub daemon_port: u16 = 0u16,
+    pub daemon_uptime_ms: u64 = 0u64,
+    pub chrome_pid: u32 = 0u32,
+    pub chrome_child_pids: Vec<u32> = [],
+    pub chrome_process_count: u64 = 0u64,
     pub pool_state: str = "ready_on_demand",
     pub state_dir: str,
     pub cleaned_daemons: u64 = 0u64,
@@ -795,6 +892,7 @@ pub struct DaemonState {
     pub chrome_bin: str,
     pub ws_url: str,
     pub user_data_dir: str,
+    pub started_ms: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -810,7 +908,7 @@ pub struct DaemonRequest {
     pub by_ref: bool,
     pub value: str,
     pub timeout_ms: u64,
-    pub settle_ms: u64 = 3000u64,
+    pub settle_ms: u64 = 5000u64,
     pub warn_ms: u64 = 3000u64,
     pub out_path: str,
     pub annotate_path: str = "",
@@ -848,6 +946,8 @@ pub struct DaemonRequest {
     pub crawl: bool = false,
     pub params_csv: str = "",
     pub html_report_path: str = "",
+    pub portable_html: bool = false,
+    pub require_auth: bool = false,
     pub role_sessions: str = "",
     // Signed-in load options
     pub users: u64 = 10u64,
@@ -858,6 +958,7 @@ pub struct DaemonRequest {
     pub ignore_status: str = "401",
     pub confirm_remote: bool = false,
     pub load_urls: str = "",
+    pub auth_clone: str = "",
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
@@ -873,7 +974,7 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         by_ref: false,
         value: "",
         timeout_ms: 10000u64,
-        settle_ms: 3000u64,
+        settle_ms: 5000u64,
         warn_ms: 3000u64,
         out_path: "",
         annotate_path: "",
@@ -909,6 +1010,8 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         crawl: false,
         params_csv: "",
         html_report_path: "",
+        portable_html: false,
+        require_auth: false,
         role_sessions: "",
         users: 10u64,
         duration_ms: 2000u64,
@@ -918,6 +1021,7 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         ignore_status: "401",
         confirm_remote: false,
         load_urls: "",
+        auth_clone: "",
     }
 }
 
@@ -967,15 +1071,25 @@ test "secret redaction" {
 
     // Status enum computation
     let empty_s = empty_summary()
-    assert compute_check_status(true, "", empty_s) == "pass"
-    assert compute_check_status(false, "ERR_INTERNET_DISCONNECTED", empty_s) == "network_error"
-    assert compute_check_status(false, "", empty_s) == "not_ready"
+    assert compute_check_status_full(true, false, "", empty_s) == "pass"
+    assert compute_check_status_full(false, false, "ERR_INTERNET_DISCONNECTED", empty_s) == "network_error"
+    assert compute_check_status_full(false, false, "", empty_s) == "not_ready"
     let slow_s = empty_summary()
     slow_s.total_bugs = 1u64
     slow_s.slow_page = 1u64
-    assert compute_check_status(true, "", slow_s) == "slow_only"
+    assert compute_check_status_full(true, false, "", slow_s) == "slow_only"
     let vis_s = empty_summary()
     vis_s.total_bugs = 1u64
     vis_s.clipped = 1u64
-    assert compute_check_status(true, "", vis_s) == "visual_bugs"
+    assert compute_check_status_full(true, false, "", vis_s) == "visual_bugs"
+    assert compute_check_status_full(false, true, "", empty_s) == "SETTLE_CAPPED"
+    assert compute_check_status_full(true, true, "", empty_s) == "SETTLE_CAPPED"
+
+    // Human-readable duration formatting
+    assert format_duration_human(69u64, false) == "69 ms"
+    assert format_duration_human(4300u64, false) == "4.3 s"
+    assert format_duration_human(12100u64, true) == "≥ 12.1 s"
+    assert format_duration_human(114370u64, false) == "1m 54s"
+    assert extract_url_origin("https://app.example.com:8443/review?tab=1") == "https://app.example.com:8443"
+    assert truncate_label_48("  Hello   world  ") == "Hello world"
 }

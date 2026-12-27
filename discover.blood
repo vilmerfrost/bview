@@ -62,9 +62,32 @@ fn is_discover_skip_dir(name: str) -> bool {
         || name == "venv"
         || name == "__pycache__"
         || name == "coverage"
+        || name == "__tests__"
+        || name == "fixtures"
+        || name == "stories"
+        || name == "__mocks__"
+        || name == "testdata"
+        || name == "test_data"
+        || name == "e2e"
+        || name == "cypress"
+        || name == "playwright"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
         || name == ".svelte-kit"
         || name == ".turbo"
         || name == ".cache"
+}
+
+fn is_discover_skip_file(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.contains(".test.")
+        || low.contains(".spec.")
+        || low.contains(".stories.")
+        || low.contains(".story.")
+        || (low.starts_with("test_") && low.ends_with(".py"))
+        || low.ends_with("_test.py")
+        || low == "conftest.py"
 }
 
 fn is_discover_code_file(name: str) -> bool {
@@ -431,6 +454,18 @@ fn scan_js_ts_content(
     }
 }
 
+fn extract_python_methods(dec_text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let lt = ascii_lower(dec_text)
+    if lt.contains("\"get\"") || lt.contains("'get'") { vec_push_unique(mut out, "GET") }
+    if lt.contains("\"post\"") || lt.contains("'post'") { vec_push_unique(mut out, "POST") }
+    if lt.contains("\"put\"") || lt.contains("'put'") { vec_push_unique(mut out, "PUT") }
+    if lt.contains("\"patch\"") || lt.contains("'patch'") { vec_push_unique(mut out, "PATCH") }
+    if lt.contains("\"delete\"") || lt.contains("'delete'") { vec_push_unique(mut out, "DELETE") }
+    if lt.contains("\"head\"") || lt.contains("'head'") { vec_push_unique(mut out, "HEAD") }
+    out
+}
+
 fn scan_python_content(
     text: str,
     mut frameworks: Vec<str>,
@@ -447,53 +482,110 @@ fn scan_python_content(
         }
     }
 
-    // FastAPI / Starlette / Flask decorators
-    let decs: Vec<(str, str)> = [
-        (".get(", "GET"),
-        (".post(", "POST"),
-        (".put(", "PUT"),
-        (".patch(", "PATCH"),
-        (".delete(", "DELETE"),
-    ]
-    for line in text.lines() {
-        let t = line.trim()
+    let lines = text.lines()
+    let n_lines = lines.len()
+    let li: u64 = 0u64
+    while li < n_lines {
+        let t = lines[li].trim()
+        li = li + 1u64
         if !t.starts_with("@") {
             continue
         }
-        // Azure Functions Python v2: @app.route(route="...", methods=["GET"])
-        if t.contains(".route(") && t.contains("route=") {
-            if find_substring_from(t, 0u64, "route=") is .Some(ridx) {
-                if extract_quoted_after(t, ridx + 6u64, 6u64) is .Some((val, _)) {
-                    let route_full = if val.starts_with("/api/") || val.starts_with("api/") {
-                        val.clone()
-                    } else if val.starts_with("/") {
-                        "/api${val}"
+        let open_pos: u64 = match try { t.find("(")? } {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        // Gather multi-line decorator arguments up to 6 lines until ')' closes
+        let dec_full = t.clone()
+        let extra: u64 = 0u64
+        while !dec_full.contains(")") && li < n_lines && extra < 6u64 {
+            dec_full = "${dec_full} ${lines[li].trim()}"
+            li = li + 1u64
+            extra = extra + 1u64
+        }
+        let dec_name = ascii_lower(str_slice_copy(dec_full, 1u64, open_pos).trim())
+        if dec_name.is_empty() {
+            continue
+        }
+
+        // Case 1: @<obj>.get / .post / .put / .patch / .delete(...)
+        let direct_meth = if dec_name.ends_with(".get") {
+            "GET"
+        } else if dec_name.ends_with(".post") {
+            "POST"
+        } else if dec_name.ends_with(".put") {
+            "PUT"
+        } else if dec_name.ends_with(".patch") {
+            "PATCH"
+        } else if dec_name.ends_with(".delete") {
+            "DELETE"
+        } else {
+            ""
+        }
+        if !direct_meth.is_empty() {
+            let route_opt: Option<(str, u64)> = if find_substring_from(dec_full, open_pos, "path=") is .Some(pidx) {
+                extract_quoted_after(dec_full, pidx + 5u64, 8u64)
+            } else if find_substring_from(dec_full, open_pos, "route=") is .Some(ridx) {
+                extract_quoted_after(dec_full, ridx + 6u64, 8u64)
+            } else {
+                extract_quoted_after(dec_full, open_pos + 1u64, 16u64)
+            }
+            if route_opt is .Some((val, _)) {
+                if val.starts_with("/") {
+                    let full = if !prefix.is_empty() && !val.starts_with(prefix) && dec_name.contains("router") {
+                        "${prefix}${val}"
                     } else {
-                        "/api/${val}"
+                        val
                     }
-                    vec_push_unique(mut frameworks, "azure-functions")
-                    let lt = ascii_lower(t)
-                    let saw = false
-                    if lt.contains("\"get\"") || lt.contains("'get'") { add_api_route(mut api_get, mut api_mut, "GET", route_full); saw = true }
-                    if lt.contains("\"post\"") || lt.contains("'post'") { add_api_route(mut api_get, mut api_mut, "POST", route_full); saw = true }
-                    if lt.contains("\"put\"") || lt.contains("'put'") { add_api_route(mut api_get, mut api_mut, "PUT", route_full); saw = true }
-                    if lt.contains("\"delete\"") || lt.contains("'delete'") { add_api_route(mut api_get, mut api_mut, "DELETE", route_full); saw = true }
-                    if !saw { add_api_route(mut api_get, mut api_mut, "GET", route_full) }
+                    vec_push_unique(mut frameworks, "fastapi")
+                    add_api_route(mut api_get, mut api_mut, direct_meth, full)
                 }
             }
             continue
         }
-        for dp in decs {
-            if find_substring_from(t, 0u64, dp.0) is .Some(didx) {
-                if extract_quoted_after(t, didx + dp.0.len(), 6u64) is .Some((val, _)) {
-                    if val.starts_with("/") {
-                        let full = if !prefix.is_empty() && !val.starts_with(prefix) && t.contains("router") {
-                            "${prefix}${val}"
-                        } else {
-                            val
-                        }
-                        vec_push_unique(mut frameworks, "fastapi")
-                        add_api_route(mut api_get, mut api_mut, dp.1, full)
+
+        // Case 2: Generic custom & framework route decorators:
+        // @ui_route(...), @api_route(...), @<name>_route(...), @route(...), @<obj>.route(...)
+        let is_generic_route = dec_name == "route"
+            || dec_name.ends_with(".route")
+            || dec_name.ends_with("_route")
+        if is_generic_route {
+            let has_kw_route = find_substring_from(dec_full, open_pos, "route=")
+            let has_kw_path = find_substring_from(dec_full, open_pos, "path=")
+            let route_opt: Option<(str, u64)> = if has_kw_route is .Some(ridx) {
+                extract_quoted_after(dec_full, ridx + 6u64, 8u64)
+            } else if has_kw_path is .Some(pidx) {
+                extract_quoted_after(dec_full, pidx + 5u64, 8u64)
+            } else {
+                extract_quoted_after(dec_full, open_pos + 1u64, 16u64)
+            }
+            if route_opt is .Some((val, _)) {
+                let is_azure_v2 = dec_name.ends_with(".route") && has_kw_route.is_some()
+                let route_full = if val.starts_with("/") {
+                    if !prefix.is_empty() && !val.starts_with(prefix) && dec_name.contains("router") {
+                        "${prefix}${val}"
+                    } else {
+                        val.clone()
+                    }
+                } else if is_azure_v2 {
+                    if val.starts_with("api/") { "/${val}" } else { "/api/${val}" }
+                } else {
+                    "/${val}"
+                }
+                let fw_tag = if is_azure_v2 {
+                    "azure-functions"
+                } else if dec_name.ends_with("_route") {
+                    "python-routes"
+                } else {
+                    "flask"
+                }
+                vec_push_unique(mut frameworks, fw_tag)
+                let meths = extract_python_methods(dec_full)
+                if meths.is_empty() {
+                    add_api_route(mut api_get, mut api_mut, "GET", route_full)
+                } else {
+                    for m in meths {
+                        add_api_route(mut api_get, mut api_mut, m, route_full)
                     }
                 }
             }
@@ -692,7 +784,7 @@ fn walk_discover_dir(
                 walk_discover_dir(root, next_rel, depth + 1u64, mut st)
             }
         } else if ent.kind == std.sys.FileKind.File {
-            if !is_discover_code_file(ent.name) {
+            if is_discover_skip_file(ent.name) || !is_discover_code_file(ent.name) {
                 continue
             }
             let rel_path = if rel_prefix.is_empty() { ent.name.clone() } else { "${rel_prefix}/${ent.name}" }
@@ -1137,5 +1229,32 @@ test "discover scans Vue/React/Next/FastAPI/Azure routes and resolves params" {
         assert rep.resolved_routes.contains("/pdp/UFM-80SB")
         assert rep.api_get_safe.contains("/api/products") && rep.api_get_safe.contains("/api/orders/:id")
         assert rep.api_mutating.is_empty() && rep.api_mutating_hidden == 2u64
+
+        // Slice 5.1: test-file skipping & custom Python decorators (@ui_route / @api_route / @custom_route)
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/__tests__"))?
+        std.sys.write_text(
+            std.path.join(root, "src/router/index.test.ts"),
+            "export const routes = [{ path: '/fake-test-route' }]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "src/__tests__/routes.spec.tsx"),
+            "<Route path='/fake-spec-route' />\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "backend/test_fake.py"),
+            "@api_route('/api/fake-test')\ndef f(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "backend/custom_routes.py"),
+            "@ui_route('/api/ui/auth/me')\ndef me(): pass\n@api_route('/api/ui/items/publish', methods=['POST'])\ndef pub(): pass\n@admin_route('/api/admin/audit', methods=['GET', 'DELETE'])\ndef aud(): pass\n",
+        )?
+        let rep2 = discover_codebase_routes(DiscoverOptions { dir: root.clone(), include_mutating: true, crawl: false, base_url: "", params: Map.new() })?
+        assert !rep2.ui_static.contains("/fake-test-route")
+        assert !rep2.ui_static.contains("/fake-spec-route")
+        assert !rep2.api_get_safe.contains("/api/fake-test")
+        assert rep2.api_get_safe.contains("/api/ui/auth/me")
+        assert rep2.api_get_safe.contains("/api/admin/audit")
+        assert rep2.api_mutating.contains("POST /api/ui/items/publish")
+        assert rep2.api_mutating.contains("DELETE /api/admin/audit")
     }
 }

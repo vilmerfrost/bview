@@ -144,6 +144,13 @@ fn handle_daemon_request(
         }
     }
 
+    if cmd == "audit-cancel" {
+        return match try { cancel_audit_job(req.job_id)? } {
+            .Ok(cr) => (daemon_ok(std.json.encode(cr)), false),
+            .Err(e) => (daemon_err(e.code, e.message), false),
+        }
+    }
+
     // Track active operation state in busy.json so concurrent callers get structured status="busy"
     // instead of spawning a duplicate daemon or killing an in-progress audit!
     let track_busy = cmd == "audit" || cmd == "check" || cmd == "login" || cmd == "load" || cmd == "open" || cmd == "nav" || cmd == "wait" || cmd == "role-diff"
@@ -195,6 +202,11 @@ fn handle_daemon_request(
     }
 
     if cmd == "open" || cmd == "nav" {
+        if req.url.trim() != "about:blank" {
+            if try { parse_http_url(req.url)? } is .Err(e) {
+                return (daemon_err("invalid_url", e.message), false)
+            }
+        }
         let sess_res = if cmd == "nav" && !req.session_id.is_empty() {
             try { require_existing_session(mut client, mut sessions, sid, req.viewport)? }
         } else {
@@ -271,6 +283,11 @@ fn handle_daemon_request(
     }
 
     if cmd == "check" {
+        if !req.url.is_empty() {
+            if try { parse_http_url(req.url)? } is .Err(e) {
+                return (daemon_err("invalid_url", e.message), false)
+            }
+        }
         // Case A: Stateless multi-viewport URL check (no explicit session_id) runs in parallel isolated contexts!
         if req.session_id.is_empty() && !req.url.is_empty() && !req.viewports.is_empty() {
             let vps_res = try { parse_viewports(req.viewports)? }
@@ -566,8 +583,10 @@ fn handle_daemon_request(
         }
         let a_opts = AuditOptions {
             urls_raw: eff_urls_raw,
+            base_url: req.base_url.clone(),
             viewports_csv: if !req.viewports.is_empty() { req.viewports.clone() } else { req.viewport.clone() },
             session_id: req.session_id.clone(),
+            browser_context_id: "",
             timeout_ms: timeout,
             settle_ms: req.settle_ms,
             warn_ms: req.warn_ms,
@@ -583,15 +602,22 @@ fn handle_daemon_request(
             steps_json: req.steps_json.clone(),
             resume_dir: req.resume_dir.clone(),
             html_report_path: req.html_report_path.clone(),
+            portable_html: req.portable_html,
+            read_only: req.read_only,
+            require_auth: req.require_auth,
             state_dir: state_dir.clone(),
             daemon_pid: st.daemon_pid,
         }
         if req.async_mode {
             let ctx_id = ""
             if !req.session_id.is_empty() {
-                if sessions.get_view(req.session_id) is .Some(es) {
-                    ctx_id = es.context_id.clone()
+                let .Some(es) = sessions.get_view(req.session_id) else {
+                    return (daemon_err("session_lost", "session '${req.session_id}' does not exist or was closed"), false)
                 }
+                if !session_is_alive(mut client, es) {
+                    return (daemon_err("session_lost", "session '${req.session_id}' browser target closed or crashed"), false)
+                }
+                ctx_id = es.context_id.clone()
             }
             let job_res = try { start_async_audit_job(state_dir, a_opts, ctx_id)? }
             return match move job_res {
@@ -607,7 +633,28 @@ fn handle_daemon_request(
     }
 
     if cmd == "load" {
-        let sess_res = try { require_existing_session(mut client, mut sessions, sid, "")? }
+        let eff_load_sid = if !req.session_id.is_empty() {
+            req.session_id.clone()
+        } else if !req.auth_clone.is_empty() {
+            let ac = ascii_lower(req.auth_clone.trim())
+            if ac == "true" || ac == "1" {
+                let picked = ""
+                for k in sessions.keys_view() {
+                    if sessions.get_view(k) is .Some(s) {
+                        if s.logged_in || s.blind_locked {
+                            picked = k.clone()
+                            break
+                        }
+                    }
+                }
+                if picked.is_empty() { sid.clone() } else { picked }
+            } else {
+                req.auth_clone.trim()
+            }
+        } else {
+            sid.clone()
+        }
+        let sess_res = try { require_existing_session(mut client, mut sessions, eff_load_sid, "")? }
         let sess = match move sess_res {
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
@@ -636,7 +683,7 @@ fn handle_daemon_request(
             mode: "http",
             max_error_pct: req.max_error_pct,
             confirm_remote: req.confirm_remote,
-            timeout_ms: if req.timeout_ms == 0u64 { 3000u64 } else { req.timeout_ms },
+            timeout_ms: if req.timeout_ms == 0u64 { 10000u64 } else { req.timeout_ms },
             ignore_status: req.ignore_status.clone(),
         }
         let load_res = try { run_load_http_with_cookie(load_opts, cookie_buf.view_of())? }
@@ -861,6 +908,7 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         chrome_bin: chrome.chrome_bin.clone(),
         ws_url: chrome.ws_url.clone(),
         user_data_dir: chrome.user_data_dir.clone(),
+        started_ms: now_ms(),
     }
 
     let save_res = try { save_daemon_state(state_dir, st)? }

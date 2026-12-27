@@ -6,6 +6,7 @@ namespace bview
 pub struct BrowserSession {
     pub session_id: str,
     pub context_id: str,
+    pub owns_context: bool = true,
     pub target_id: str,
     pub cdp_session_id: str,
     pub url: str,
@@ -59,7 +60,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000u64
 }
 
-pub const DEFAULT_SETTLE_MS: u64 = 3000u64
+pub const DEFAULT_SETTLE_MS: u64 = 5000u64
 pub const MAX_SETTLE_MS: u64 = 15000u64
 pub const QUIET_WINDOW_MS: u64 = 250u64
 pub const DEFAULT_WARN_MS: u64 = 3000u64
@@ -110,6 +111,7 @@ pub fn session_create(
     let sess = BrowserSession {
         session_id: session_id.clone(),
         context_id,
+        owns_context: true,
         target_id,
         cdp_session_id: cdp_sid,
         url: "about:blank",
@@ -118,6 +120,70 @@ pub fn session_create(
         refs: Vec.new(),
         blind_locked: false,
         logged_in: false,
+        login_grant: "",
+        read_only: false,
+        last_page_load_ms: 0u64,
+        last_content_ready_ms: 0u64,
+        last_settle_ms_used: 0u64,
+        last_settle_capped: false,
+        last_settle_ready: true,
+        last_settle_reason: "",
+        last_network_error: "",
+        last_title: "",
+        last_final_url: "about:blank",
+        last_http_status: 0i64,
+        last_stuck_selector: "",
+        last_stuck_x: 0.0,
+        last_stuck_y: 0.0,
+        last_stuck_w: 0.0,
+        last_stuck_h: 0.0,
+    }
+    session_set_viewport(mut client, mut sess, vp)?
+    sess
+}
+
+// Create a tab inside an EXISTING authenticated browserContextId (shares cookies & localStorage purely in RAM;
+// owns_context=false so session_close closes ONLY the tab and preserves the caller's session!).
+pub fn session_create_in_context(
+    mut client: CdpClient,
+    session_id: str,
+    context_id: str,
+    vp: ViewportSpec,
+) -> BrowserSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if context_id.trim().is_empty() {
+        return session_create(mut client, session_id, vp)?
+    }
+    let create_params = "{\"url\":\"about:blank\",\"browserContextId\":${json_quote(context_id)}}"
+    let tgt_res = client.call("", "Target.createTarget", create_params, 5000u64)?
+    let target_id = match json_get_str_field(tgt_res, "targetId") {
+        .Some(id) => id,
+        .None => fail berr("cdp_target", "Target.createTarget in shared context did not return targetId"),
+    }
+
+    let attach_params = "{\"targetId\":${json_quote(target_id)},\"flatten\":true}"
+    let att_res = client.call("", "Target.attachToTarget", attach_params, 5000u64)?
+    let cdp_sid = match json_get_str_field(att_res, "sessionId") {
+        .Some(id) => id,
+        .None => fail berr("cdp_attach", "Target.attachToTarget did not return sessionId"),
+    }
+
+    let _ = client.call(cdp_sid, "Page.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "Runtime.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "Network.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "DOM.enable", "{}", 5000u64)?
+
+    let sess = BrowserSession {
+        session_id: session_id.clone(),
+        context_id: context_id.clone(),
+        owns_context: false,
+        target_id,
+        cdp_session_id: cdp_sid,
+        url: "about:blank",
+        viewport: vp.clone(),
+        last_used_ms: now_ms(),
+        refs: Vec.new(),
+        blind_locked: false,
+        logged_in: true,
         login_grant: "",
         read_only: false,
         last_page_load_ms: 0u64,
@@ -243,7 +309,7 @@ pub fn session_close(
             .Err(_) => (),
         }
     }
-    if !sess.context_id.is_empty() {
+    if sess.owns_context && !sess.context_id.is_empty() {
         let p2 = "{\"browserContextId\":${json_quote(sess.context_id)}}"
         match try { client.call("", "Target.disposeBrowserContext", p2, 2000u64)? } {
             .Ok(_) => (),
@@ -484,8 +550,8 @@ pub fn wait_for_page_settle(
             }
             if p.ready && final_in_flight == 0u64 {
                 return SettleResult {
-                    ready: true,
-                    reason: "",
+                    ready: false,
+                    reason: "settle_capped",
                     network_error: "",
                     capped: true,
                     stuck_selector: "",
@@ -829,6 +895,7 @@ pub struct CheckOpts {
     pub a11y: bool = false,
     pub is_resize_sweep: bool = false,
     pub emit_slow_page: bool = true,
+    pub save_jpeg_clean: bool = false,
 }
 
 pub fn write_raw_bugs_sidecar(
@@ -979,7 +1046,7 @@ pub fn session_check_opts(
             w: 0.0,
             h: 0.0,
         })
-    } else if !sess.last_settle_ready {
+    } else if !sess.last_settle_ready && sess.last_settle_reason != "settle_capped" {
         let is_spinner_blocked = sess.last_settle_reason == "loading_indicator"
             || sess.last_settle_reason == "loading_text"
         let stuck_sel = if sess.last_stuck_selector.is_empty() { "document" } else { sess.last_stuck_selector.clone() }
@@ -1076,8 +1143,8 @@ pub fn session_check_opts(
 
     let grouped = group_bugs(bugs)
     let summary = summarize_bugs(bugs)
-    let is_ready = net_err.is_empty() && sess.last_settle_ready
-    let status_str = compute_check_status(is_ready, net_err, summary)
+    let is_ready = net_err.is_empty() && !settle_capped && sess.last_settle_ready
+    let status_str = compute_check_status_full(is_ready, settle_capped, net_err, summary)
     let is_ok = status_str == "pass"
 
     let annot_files: Vec<str> = Vec.new()
@@ -1085,8 +1152,10 @@ pub fn session_check_opts(
     let eff_annot = ""
     let eff_clean = ""
     if !annotate_path.is_empty() {
+        ensure_parent_dir(annotate_path)?
         let raw_png = session_capture_png_bytes_opts(mut client, mut sess, full_page)?
         let cpath = clean_screenshot_path(annotate_path)
+        ensure_parent_dir(cpath)?
         try {
             std.sys.Fs.write(cpath, raw_png)?
         } catch {
@@ -1097,6 +1166,15 @@ pub fn session_check_opts(
             std.sys.Fs.write(annotate_path, annotated)?
         } catch {
             e => fail berr("annotate_write", "failed to write annotated PNG: ${e.path}")
+        }
+        if opts.save_jpeg_clean {
+            if try { session_capture_jpeg_bytes_opts(mut client, mut sess, full_page, 75u64)? } is .Ok(jpg_b) {
+                let jpath = "${cpath}.jpg"
+                match try { std.sys.Fs.write(jpath, jpg_b)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
         }
         eff_annot = annotate_path.clone()
         eff_clean = cpath.clone()
@@ -1230,6 +1308,7 @@ pub struct MultiCheckOpts {
     pub a11y: bool = false,
     pub steps_json: str = "",
     pub always_vp_suffix: bool = false,
+    pub save_jpeg_clean: bool = false,
 }
 
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
@@ -1308,6 +1387,7 @@ pub fn session_check_multi_viewport_existing(
             a11y: opts.a11y,
             is_resize_sweep: true,
             emit_slow_page: emit_slow,
+            save_jpeg_clean: opts.save_jpeg_clean,
         })?
         if emit_slow {
             for sri in rep.slow_requests {
@@ -1361,8 +1441,8 @@ pub fn session_check_multi_viewport_existing(
 
     let grouped = group_bugs(all_bugs)
     let summary = summarize_bugs(all_bugs)
-    let eff_ready = first_net_err.is_empty() && all_ready
-    let status_str = compute_check_status(eff_ready, first_net_err, summary)
+    let eff_ready = first_net_err.is_empty() && !any_settle_capped && all_ready
+    let status_str = compute_check_status_full(eff_ready, any_settle_capped, first_net_err, summary)
     let is_ok = status_str == "pass"
     let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let elapsed = t.elapsed_ms()
@@ -1558,8 +1638,8 @@ pub fn run_check_multi_viewport_opts(
     let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let grouped = group_bugs(all_bugs)
     let summary = summarize_bugs(all_bugs)
-    let eff_ready = first_net_err.is_empty() && all_ready
-    let status_str = compute_check_status(eff_ready, first_net_err, summary)
+    let eff_ready = first_net_err.is_empty() && !any_settle_capped && all_ready
+    let status_str = compute_check_status_full(eff_ready, any_settle_capped, first_net_err, summary)
     let is_ok = status_str == "pass"
     let elapsed = t.elapsed_ms()
     let unique_cnt = grouped.len()
@@ -1699,6 +1779,33 @@ fn contains_word_ci(hay_lower: str, word: str) -> bool {
     false
 }
 
+@derive(std.Json)
+struct ClickInspectInfo {
+    found: bool = false,
+    tag: str = "",
+    role: str = "",
+    href: str = "",
+    has_aria_selected: bool = false,
+    in_nav: bool = false,
+    input_type: str = "",
+    label: str = "",
+}
+
+priv fn is_readonly_nav_control(tag: str, role: str, href: str, has_aria_selected: bool, in_nav: bool) -> bool {
+    let t = ascii_lower(tag.trim())
+    let r = ascii_lower(role.trim())
+    if r == "tab" || r == "menuitem" || r == "link" || has_aria_selected {
+        return true
+    }
+    if t == "a" && !href.trim().is_empty() && r != "button" {
+        return true
+    }
+    if in_nav && (t == "a" || r == "tab" || r == "menuitem" || r == "link") {
+        return true
+    }
+    false
+}
+
 pub fn is_destructive_action_label(label: str) -> bool {
     let low = ascii_lower(label)
     contains_word_ci(low, "delete")
@@ -1706,6 +1813,8 @@ pub fn is_destructive_action_label(label: str) -> bool {
         || contains_word_ci(low, "destroy")
         || contains_word_ci(low, "approve")
         || contains_word_ci(low, "publish")
+        || contains_word_ci(low, "save")
+        || contains_word_ci(low, "submit")
         || contains_word_ci(low, "pay")
         || contains_word_ci(low, "purchase")
         || contains_word_ci(low, "charge")
@@ -1732,15 +1841,21 @@ pub fn session_click_opts(
     }
 
     if sess.read_only || read_only_override {
-        let inspect_js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return '__NOT_FOUND__'; return ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); })()"
-        let lbl = session_eval_raw(mut client, sess.cdp_session_id, inspect_js, 5000u64)?
-        if lbl == "__NOT_FOUND__" {
+        let inspect_js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl}); })()"
+        let raw_info = session_eval_raw(mut client, sess.cdp_session_id, inspect_js, 5000u64)?
+        let info: ClickInspectInfo = match try { std.json.decode<ClickInspectInfo>(raw_info)? } {
+            .Ok(i) => move i,
+            .Err(_) => ClickInspectInfo { found: false },
+        }
+        if !info.found {
             fail berr("not_found", "element not found for click: $target_sel")
         }
-        if is_destructive_action_label(lbl) {
+        let is_nav = is_readonly_nav_control(info.tag, info.role, info.href, info.has_aria_selected, info.in_nav)
+        let is_submit = info.tag == "input" && info.input_type == "submit"
+        if !is_nav && (is_submit || is_destructive_action_label(info.label)) {
             fail berr(
                 "read_only_blocked",
-                "read-only QA guard refused clicking destructive/billing control '${redact_text(lbl)}' (${target_sel})",
+                "read-only QA guard refused clicking destructive/write control '${redact_text(info.label)}' (${target_sel})",
             )
         }
     }
@@ -2030,12 +2145,78 @@ pub fn session_capture_png_bytes(
     session_capture_png_bytes_opts(mut client, mut sess, false)?
 }
 
+pub fn session_capture_jpeg_bytes_opts(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    full_page: bool,
+    quality: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let q = if quality == 0u64 || quality > 100u64 { 75u64 } else { quality }
+    let mask_js = "(() => { const pw = document.querySelectorAll('input[type=\"password\"], input[data-bview-pw=\"1\"]'); for (const el of pw) { el.dataset.__bvOldBg = el.style.backgroundColor || ''; el.dataset.__bvOldCol = el.style.color || ''; el.style.backgroundColor = '#09090b'; el.style.color = '#09090b'; } return String(pw.length); })()"
+    let unmask_js = "(() => { const pw = document.querySelectorAll('input[type=\"password\"], input[data-bview-pw=\"1\"]'); for (const el of pw) { if ('__bvOldBg' in el.dataset) { el.style.backgroundColor = el.dataset.__bvOldBg; el.style.color = el.dataset.__bvOldCol; delete el.dataset.__bvOldBg; delete el.dataset.__bvOldCol; } } return '1'; })()"
+    match try { session_eval_raw(mut client, sess.cdp_session_id, mask_js, 1500u64)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let params = if full_page {
+        "{\"format\":\"jpeg\",\"quality\":${q},\"captureBeyondViewport\":true}"
+    } else {
+        "{\"format\":\"jpeg\",\"quality\":${q}}"
+    }
+    let res = try { client.call(sess.cdp_session_id, "Page.captureScreenshot", params, 10000u64)? }
+    match try { session_eval_raw(mut client, sess.cdp_session_id, unmask_js, 1500u64)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let raw_res = res?
+    let b64 = match json_get_str_field(raw_res, "data") {
+        .Some(d) => d,
+        .None => fail berr("screenshot_data", "Page.captureScreenshot jpeg returned no data"),
+    }
+    let b64_bytes = std.bytes.Bytes.with_capacity(b64.len())
+    b64_bytes.push_str(b64)
+    let jpg_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard)?
+    } catch {
+        _ => fail berr("screenshot_b64", "failed to decode JPEG base64")
+    }
+    sess.last_used_ms = now_ms()
+    jpg_bytes
+}
+
+// Convert a PNG file to a compact quality-75 JPEG data URI using Chrome's native encoder via CDP
+pub fn png_file_to_jpeg_data_uri_cdp(
+    mut client: CdpClient,
+    cdp_sid: str,
+    png_path: str,
+    quality: u64,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if png_path.is_empty() || !fs_exists_ok(png_path) {
+        return ""
+    }
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(png_path)? } {
+        .Ok(v) => move v,
+        .Err(_) => return "",
+    }
+    if bytes.is_empty() {
+        return ""
+    }
+    let png_b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+    let q_f = (if quality == 0u64 || quality > 100u64 { 75u64 } else { quality }).to_f64() / 100.0
+    let js = "new Promise((resolve) => { const img = new Image(); img.onload = () => { try { const c = document.createElement('canvas'); c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height; const ctx = c.getContext('2d'); ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0); resolve(c.toDataURL('image/jpeg', ${q_f})); } catch(_) { resolve(''); } }; img.onerror = () => resolve(''); img.src = 'data:image/png;base64,${png_b64}'; })"
+    match try { session_eval_raw(mut client, cdp_sid, js, 10000u64)? } {
+        .Ok(uri) if uri.starts_with("data:image/jpeg;base64,") => uri,
+        _ => "data:image/png;base64,${png_b64}",
+    }
+}
+
 pub fn session_screenshot_opts(
     mut client: CdpClient,
     mut sess: BrowserSession,
     out_path: str,
     full_page: bool,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BviewError } {
+    ensure_parent_dir(out_path)?
     let png_bytes = session_capture_png_bytes_opts(mut client, mut sess, full_page)?
     let n = png_bytes.len()
     try {
@@ -2064,10 +2245,15 @@ test "multi-viewport annotate filename formatting and read-only guard" {
 
     assert is_destructive_action_label("Delete Account")
     assert is_destructive_action_label("Approve & Publish")
+    assert is_destructive_action_label("Save Changes")
+    assert is_destructive_action_label("Submit Order")
     assert is_destructive_action_label("Pay $49.00")
     assert is_destructive_action_label("Deploy Production")
     assert is_destructive_action_label("Reset Database")
     assert !is_destructive_action_label("Display Settings")
-    assert !is_destructive_action_label("Save Draft")
     assert !is_destructive_action_label("View Details")
+    assert is_readonly_nav_control("button", "tab", "", false, false)
+    assert is_readonly_nav_control("button", "", "", true, false)
+    assert is_readonly_nav_control("a", "", "/review-publish", false, false)
+    assert !is_readonly_nav_control("button", "", "", false, false)
 }
