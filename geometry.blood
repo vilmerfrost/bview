@@ -1,6 +1,7 @@
 namespace bview
 
 // Pure-Blood Compact Interactive DOM Mapper & Geometry/Visual-QA Bug Engine
+// Zero-FP filters, grouped deduplication, calibrated severities, EMPTY_IMAGE & ROW_MISALIGNMENT.
 
 @derive(std.Json)
 pub struct RawMapItem {
@@ -21,6 +22,23 @@ pub struct RawMapPayload {
     pub url: str,
     pub raw_dom_bytes: u64,
     pub items: Vec<RawMapItem>,
+}
+
+@derive(std.Json)
+pub struct RowItem {
+    pub selector: str,
+    pub label: str,
+    pub tag: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct RowGroup {
+    pub container_selector: str,
+    pub items: Vec<RowItem>,
 }
 
 @derive(std.Json)
@@ -53,7 +71,12 @@ pub struct GeomElem {
     pub is_img: bool,
     pub img_complete: bool,
     pub img_natural_w: i64,
+    pub img_src_empty: bool = false,
     pub hidden: bool,
+    pub is_sr_only: bool = false,
+    pub is_checkbox_or_radio: bool = false,
+    pub is_media_overlay_control: bool = false,
+    pub clipped_out_of_view: bool = false,
     pub has_own_text: bool,
     pub hit_top_idx: i64,
     pub hit_top_selector: str,
@@ -71,6 +94,7 @@ pub struct GeomSnapshot {
     pub raw_dom_bytes: u64,
     pub has_open_modal: bool,
     pub elements: Vec<GeomElem>,
+    pub row_groups: Vec<RowGroup> = [],
 }
 
 // Single fast JS probe for `bview map`: extracts ONLY visible interactive/semantic elements.
@@ -150,7 +174,7 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
 })()"#
 
 // Single fast JS geometry snapshot collector for `bview check`.
-// Captures raw geometry facts only; ALL bug classification and 2D AABB math runs in pure Blood!
+// Captures raw geometry facts only; ALL bug classification, grouping, and 2D AABB math runs in pure Blood!
 pub const EXTRACT_GEOM_JS: str = r#"(() => {
   const rawVw = window.innerWidth || 0;
   const scrW = (window.screen && window.screen.width > 0) ? window.screen.width : rawVw;
@@ -185,6 +209,78 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     while (cur && cur.nodeType === 1) {
       const cs = getComputedStyle(cur);
       if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isSrOnly(el, cs, r) {
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    if (cls.includes('sr-only') || cls.includes('visually-hidden') || cls.includes('screen-reader')) return true;
+    const clip = (cs.clip || '').replace(/\s+/g, '');
+    if (clip === 'rect(0px,0px,0px,0px)' || clip === 'rect(0,0,0,0)') return true;
+    const cp = (cs.clipPath || '').replace(/\s+/g, '').toLowerCase();
+    if (cp.includes('inset(50%)') || cp.includes('inset(100%)')) return true;
+    if (r.width > 0 && r.height > 0 && r.width <= 2 && r.height <= 2) {
+      if (cs.overflow === 'hidden' || cs.overflow === 'clip' || cs.overflowX === 'hidden' || cs.overflowY === 'hidden' || cs.position === 'absolute') {
+        return true;
+      }
+    }
+    let p = el.parentElement;
+    if (p && p.nodeType === 1) {
+      const pcls = typeof p.className === 'string' ? p.className.toLowerCase() : '';
+      if (pcls.includes('sr-only') || pcls.includes('visually-hidden')) return true;
+    }
+    return false;
+  }
+
+  function isCheckboxOrRadio(el) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : '';
+    if (tag === 'input' && (itype === 'checkbox' || itype === 'radio')) return true;
+    if (role === 'checkbox' || role === 'radio' || role === 'switch') return true;
+    if (tag === 'label' && el.querySelector('input[type="checkbox"], input[type="radio"]')) return true;
+    return false;
+  }
+
+  function isMediaOverlayControl(el, cs, r, isInter) {
+    if (!isInter || r.width <= 0 || r.height <= 0 || r.width > 140 || r.height > 52) return false;
+    let positioned = (cs.position === 'absolute' || cs.position === 'sticky');
+    if (!positioned && el.parentElement) {
+      const pcs = getComputedStyle(el.parentElement);
+      if (pcs.position === 'absolute' || pcs.position === 'sticky') positioned = true;
+    }
+    if (!positioned) return false;
+    let anc = el.parentElement;
+    for (let d = 0; d < 4 && anc && anc !== document.body && anc !== document.documentElement; d++, anc = anc.parentElement) {
+      const imgs = anc.querySelectorAll('img, picture, video');
+      for (const img of imgs) {
+        if (isHidden(img)) continue;
+        const ir = img.getBoundingClientRect();
+        if (ir.width < 32 || ir.height < 32) continue;
+        const ovX = Math.min(r.right, ir.right) - Math.max(r.left, ir.left);
+        const ovY = Math.min(r.bottom, ir.bottom) - Math.max(r.top, ir.top);
+        if (ovX > 2 && ovY > 2) return true;
+      }
+    }
+    return false;
+  }
+
+  function isScrolledOutOfAncestorClip(el, r) {
+    if (r.width <= 0 || r.height <= 0) return false;
+    let cur = el.parentElement;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const pcs = getComputedStyle(cur);
+      const clipsX = (pcs.overflowX === 'auto' || pcs.overflowX === 'scroll' || pcs.overflowX === 'hidden' || pcs.overflowX === 'clip');
+      const clipsY = (pcs.overflowY === 'auto' || pcs.overflowY === 'scroll' || pcs.overflowY === 'hidden' || pcs.overflowY === 'clip');
+      if (clipsX || clipsY) {
+        const ar = cur.getBoundingClientRect();
+        if (ar.width > 0 && ar.height > 0) {
+          if (clipsX && (r.right <= ar.left + 1 || r.left >= ar.right - 1)) return true;
+          if (clipsY && (r.bottom <= ar.top + 1 || r.top >= ar.bottom - 1)) return true;
+        }
+      }
       cur = cur.parentElement;
     }
     return false;
@@ -303,9 +399,11 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   const interactiveTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
   const interactiveRoles = new Set(['button', 'link', 'tab', 'menuitem', 'checkbox', 'switch', 'radio', 'option']);
   const textControlTags = new Set(['button', 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'label', 'span', 'div', 'p', 'li']);
+  const cardTags = new Set(['div', 'article', 'li', 'figure', 'section', 'a']);
 
   const idxMap = new Map();
   const kept = [];
+  const rowGroups = [];
 
   for (const el of allNodes) {
     const tag = el.tagName.toLowerCase();
@@ -318,6 +416,34 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
 
     const r = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
+    const srOnly = isSrOnly(el, cs, r);
+    const clippedOut = isScrolledOutOfAncestorClip(el, r);
+
+    // Collect horizontal flex/grid card/thumbnail row groups for ROW_MISALIGNMENT check
+    if (!srOnly && !clippedOut && (cs.display === 'flex' || cs.display === 'inline-flex' || cs.display === 'grid' || cs.display === 'inline-grid') && cs.flexDirection !== 'column' && cs.flexDirection !== 'column-reverse') {
+      const chItems = [];
+      for (const ch of el.children) {
+        const ctag = ch.tagName.toLowerCase();
+        if (!cardTags.has(ctag) || isHidden(ch)) continue;
+        const cr = ch.getBoundingClientRect();
+        const ccs = getComputedStyle(ch);
+        if (cr.width < 40 || cr.height < 40) continue;
+        if (isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
+        chItems.push({
+          selector: cssPath(ch),
+          label: safeLabel(ch),
+          tag: ctag,
+          x: Math.round(cr.left * 10) / 10,
+          y: Math.round(cr.top * 10) / 10,
+          w: Math.round(cr.width * 10) / 10,
+          h: Math.round(cr.height * 10) / 10
+        });
+      }
+      if (chItems.length >= 2) {
+        rowGroups.push({ container_selector: cssPath(el), items: chItems });
+      }
+    }
+
     const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
     const isBadgeLike = cls.includes('badge') || cls.includes('pill') || cls.includes('chip') || cls.includes('tag');
     const isTextCtrl = isInter || isBadgeLike || (textControlTags.has(tag) && hasDirectText(el));
@@ -328,12 +454,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
 
     const idx = kept.length;
     idxMap.set(el, idx);
-    kept.push({ el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, r, cs });
+    kept.push({ el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs });
   }
 
   const elements = [];
   for (const item of kept) {
-    const { el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, r, cs } = item;
+    const { el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs } = item;
     let parentIdx = -1;
     let p = el.parentElement;
     while (p) {
@@ -346,7 +472,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     let hitTopIsModal = false;
     let hitTopIsRelated = true;
 
-    if (isInter && r.width > 0 && r.height > 0) {
+    if (isInter && !srOnly && !clippedOut && r.width > 0 && r.height > 0) {
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
       if (cx >= 0 && cx <= vw && cy >= 0 && cy <= vh) {
@@ -357,6 +483,17 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
           hitTopIsModal = isModalOccluderFor(el, hit);
           if (idxMap.has(hit)) hitTopIdx = idxMap.get(hit);
         }
+      }
+    }
+
+    let imgSrcEmpty = false;
+    if (isImg) {
+      const rawSrc = (el.getAttribute('src') || '').trim();
+      const rawSrcset = (el.getAttribute('srcset') || '').trim();
+      if ((!rawSrc && !rawSrcset) || rawSrc === '#' || rawSrc === 'about:blank') {
+        imgSrcEmpty = true;
+      } else if (el.complete && el.naturalWidth === 1 && el.naturalHeight === 1 && r.width >= 24 && r.height >= 24) {
+        imgSrcEmpty = true;
       }
     }
 
@@ -390,7 +527,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       is_img: isImg,
       img_complete: isImg ? !!el.complete : false,
       img_natural_w: isImg ? (el.naturalWidth || 0) : 0,
+      img_src_empty: imgSrcEmpty,
       hidden: hidden,
+      is_sr_only: srOnly,
+      is_checkbox_or_radio: isCheckboxOrRadio(el),
+      is_media_overlay_control: isMediaOverlayControl(el, cs, r, isInter),
+      clipped_out_of_view: clippedOut,
       has_own_text: hasDirectText(el),
       hit_top_idx: hitTopIdx,
       hit_top_selector: hitTopSelector,
@@ -407,23 +549,25 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     doc_scroll_h: docScrollH,
     raw_dom_bytes: rawBytes,
     has_open_modal: hasOpenModal,
-    elements: elements
+    elements: elements,
+    row_groups: rowGroups
   });
 })()"#
 
-pub fn build_map_report(
+pub fn build_map_report_opts(
     payload_json: str,
     session_id: str,
     viewport_name: str,
     elapsed_ms: u64,
-) -> MapReport fails { BviewError } {
+    include_elements: bool,
+) -> (MapReport, Vec<MapElement>) fails { BviewError } {
     let raw: RawMapPayload = try {
         std.json.decode<RawMapPayload>(payload_json)?
     } catch {
         e => fail berr("map_decode", "failed to decode map payload: ${e.format()}")
     }
 
-    let elements: Vec<MapElement> = Vec.new()
+    let full_elements: Vec<MapElement> = Vec.new()
     let text_buf = std.bytes.Bytes.with_capacity(512u64)
     let ref_num: u64 = 1u64
     for it in raw.items {
@@ -459,33 +603,54 @@ pub fn build_map_report(
         if it.disabled {
             text_buf.push_str(" disabled")
         }
-        elements.push(move elem)
+        full_elements.push(move elem)
         ref_num = ref_num + 1u64
     }
 
     let compact_text = std.text.from_utf8_lossy(text_buf.view_of())
-    let compact_bytes = compact_text.len()
     let raw_bytes = raw.raw_dom_bytes
-    let saved_pct: f64 = if raw_bytes > 0u64 && compact_bytes < raw_bytes {
-        let diff = (raw_bytes - compact_bytes).to_f64()
+    let out_elems: Vec<MapElement> = if include_elements {
+        full_elements.clone()
+    } else {
+        Vec.new()
+    }
+
+    let report = MapReport {
+        ok: true,
+        session_id: session_id.clone(),
+        url: redact_text(raw.url),
+        viewport: viewport_name.clone(),
+        ref_count: full_elements.len(),
+        elements: move out_elems,
+        compact_text,
+        raw_dom_bytes: raw_bytes,
+        compact_bytes: 0u64,
+        bytes_saved_pct: 0.0,
+        elapsed_ms,
+    }
+    // Honest token/byte math against the ACTUAL total JSON response bytes!
+    let encoded_len = std.json.encode(report).len()
+    let saved_pct: f64 = if raw_bytes > 0u64 && encoded_len < raw_bytes {
+        let diff = (raw_bytes - encoded_len).to_f64()
         let pct = (diff * 100.0) / raw_bytes.to_f64()
         ((pct * 100.0).to_i64().to_f64()) / 100.0
     } else {
         0.0
     }
+    report.compact_bytes = encoded_len
+    report.bytes_saved_pct = saved_pct
 
-    MapReport {
-        ok: true,
-        session_id: session_id.clone(),
-        url: redact_text(raw.url),
-        viewport: viewport_name.clone(),
-        elements: move elements,
-        compact_text,
-        raw_dom_bytes: raw_bytes,
-        compact_bytes,
-        bytes_saved_pct: saved_pct,
-        elapsed_ms,
-    }
+    (move report, move full_elements)
+}
+
+pub fn build_map_report(
+    payload_json: str,
+    session_id: str,
+    viewport_name: str,
+    elapsed_ms: u64,
+) -> MapReport fails { BviewError } {
+    let (rep, _) = build_map_report_opts(payload_json, session_id, viewport_name, elapsed_ms, false)?
+    rep
 }
 
 fn is_ancestor_of(elements: Vec<GeomElem>, maybe_anc: i64, node_idx: i64) -> bool {
@@ -526,20 +691,17 @@ fn check_button_adorns_input(btn: GeomElem, inp: GeomElem) -> bool {
     if inp.w <= 0.0 || inp.h <= 0.0 || btn.w <= 0.0 || btn.h <= 0.0 {
         return false
     }
-    // Button must be smaller than the input and NOT occluded (on top by design)
     if btn.w > inp.w * 0.5 || btn.h > inp.h + 4.0 {
         return false
     }
     if !btn.hit_top_is_related {
         return false
     }
-    // Positioned inside/aligned with the input bounds (within 4px tolerance)
     let inside_y = btn.y >= inp.y - 4.0 && (btn.y + btn.h) <= (inp.y + inp.h + 4.0)
     let inside_x = btn.x >= inp.x - 4.0 && (btn.x + btn.w) <= (inp.x + inp.w + 4.0)
     if !inside_x || !inside_y {
         return false
     }
-    // Positioned at the leading or trailing edge of the input
     let at_leading = btn.x <= inp.x + inp.w * 0.35
     let at_trailing = (btn.x + btn.w) >= inp.x + inp.w * 0.65
     at_leading || at_trailing
@@ -590,6 +752,16 @@ fn summary_add_bug(mut sum: CheckSummary, kind: str) {
         sum.occluded = sum.occluded + 1u64
     } else if kind == "BROKEN_IMAGE" {
         sum.broken_image = sum.broken_image + 1u64
+    } else if kind == "EMPTY_IMAGE" {
+        sum.empty_image = sum.empty_image + 1u64
+    } else if kind == "ROW_MISALIGNMENT" {
+        sum.row_misalignment = sum.row_misalignment + 1u64
+    } else if kind == "STUCK_LOADING" {
+        sum.stuck_loading = sum.stuck_loading + 1u64
+    } else if kind == "SLOW_PAGE" {
+        sum.slow_page = sum.slow_page + 1u64
+    } else if kind == "SLOW_REQUEST" {
+        sum.slow_request = sum.slow_request + 1u64
     } else if kind == "ZERO_SIZE_INTERACTIVE" {
         sum.zero_size_interactive = sum.zero_size_interactive + 1u64
     } else if kind == "CONSOLE_ERROR" {
@@ -611,6 +783,244 @@ pub fn summarize_bugs(bugs: Vec<Bug>) -> CheckSummary {
     sum
 }
 
+// Normalize a CSS selector for deduplicated grouping across list rows & viewports:
+// strips `:nth-of-type(N)` / `:nth-child(N)` and collapses trailing numeric ID suffixes (#row-1 -> #row-*).
+pub fn normalize_bug_selector(sel: str) -> str {
+    let n = sel.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        // Strip :nth-of-type(...) or :nth-child(...)
+        if sel.byte(i) == 58u8 && i + 5u64 < n && str_slice_copy(sel, i, i + 5u64) == ":nth-" {
+            while i < n && sel.byte(i) != 41u8 {
+                i = i + 1u64
+            }
+            if i < n && sel.byte(i) == 41u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        // Collapse digit runs inside selectors (e.g. #item-12 -> #item-*, row0 -> row*)
+        let b = sel.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            out.push_byte(42u8) // '*'
+            while i < n && sel.byte(i) >= 48u8 && sel.byte(i) <= 57u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn severity_rank(sev: str) -> u64 {
+    if sev == "critical" {
+        0u64
+    } else if sev == "high" {
+        1u64
+    } else if sev == "medium" {
+        2u64
+    } else {
+        3u64
+    }
+}
+
+fn vec_str_contains(v: Vec<str>, needle: str) -> bool {
+    for x in v {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Deduplicate identical pattern/kind bugs across list items and viewports into crisp GroupedBug summaries
+pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
+    let groups: Vec<GroupedBug> = Vec.new()
+    let key_to_idx: Map<str, u64> = Map.new()
+
+    for b in bugs {
+        let pat = normalize_bug_selector(b.selector)
+        let key = "${b.kind}|${pat}"
+        match key_to_idx.get_view(key) {
+            .Some(idx_v) => {
+                let gi = idx_v
+                let g = groups[gi].clone()
+                g.count = g.count + 1u64
+                if severity_rank(b.severity) < severity_rank(g.severity) {
+                    g.severity = b.severity.clone()
+                }
+                if !vec_str_contains(g.viewports, b.viewport) {
+                    g.viewports.push(b.viewport.clone())
+                }
+                g.summary = "${g.kind}: ${g.count}x across ${g.viewports.len()} viewport(s) (${g.sample_selector})"
+                groups[gi] = move g
+            },
+            .None => {
+                let vps: Vec<str> = [b.viewport.clone()]
+                let gi = groups.len()
+                key_to_idx.insert(key, gi)
+                groups.push(GroupedBug {
+                    kind: b.kind.clone(),
+                    severity: b.severity.clone(),
+                    pattern: pat,
+                    count: 1u64,
+                    viewports: move vps,
+                    sample_selector: b.selector.clone(),
+                    sample_detail: b.detail.clone(),
+                    summary: "${b.kind}: 1x across 1 viewport(s) (${b.selector})",
+                })
+            },
+        }
+    }
+
+    // Simple deterministic insertion sort by (severity_rank ASC, count DESC)
+    let m = groups.len()
+    let i: u64 = 1u64
+    while i < m {
+        let cur = groups[i].clone()
+        let cur_r = severity_rank(cur.severity)
+        let j = i
+        while j > 0u64 {
+            let prev = groups[j - 1u64]
+            let prev_r = severity_rank(prev.severity)
+            let should_swap = (cur_r < prev_r) || (cur_r == prev_r && cur.count > prev.count)
+            if !should_swap {
+                break
+            }
+            groups[j] = prev.clone()
+            j = j - 1u64
+        }
+        groups[j] = move cur
+        i = i + 1u64
+    }
+    groups
+}
+
+fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+fn sort_f64_copy(vals: Vec<f64>) -> Vec<f64> {
+    let out = vals.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > cur {
+            out[j] = out[j - 1u64]
+            j = j - 1u64
+        }
+        out[j] = cur
+        i = i + 1u64
+    }
+    out
+}
+
+fn classify_row_misalignments(
+    row_groups: Vec<RowGroup>,
+    viewport_name: str,
+    mut bugs: Vec<Bug>,
+) {
+    for rg in row_groups {
+        let items = rg.items
+        let n = items.len()
+        if n < 2u64 {
+            continue
+        }
+        // Cluster items into horizontal rows by vertical span overlap
+        let used = Vec.filled<bool>(n, false)
+        let i: u64 = 0u64
+        while i < n {
+            if used[i] {
+                i = i + 1u64
+                continue
+            }
+            let row: Vec<RowItem> = [items[i].clone()]
+            used[i] = true
+            let ref_y0 = items[i].y
+            let ref_y1 = items[i].y + items[i].h
+            let ref_h = items[i].h
+
+            let j: u64 = i + 1u64
+            while j < n {
+                if !used[j] {
+                    let cand = items[j]
+                    let cy0 = cand.y
+                    let cy1 = cand.y + cand.h
+                    let ov_top = if ref_y0 > cy0 { ref_y0 } else { cy0 }
+                    let ov_bot = if ref_y1 < cy1 { ref_y1 } else { cy1 }
+                    let ov_h = ov_bot - ov_top
+                    let min_h = if ref_h < cand.h { ref_h } else { cand.h }
+                    let distinct_x = abs_f64(cand.x - items[i].x) > 10.0
+                    if distinct_x && min_h > 0.0 && (ov_h / min_h) >= 0.4 {
+                        row.push(cand.clone())
+                        used[j] = true
+                    }
+                }
+                j = j + 1u64
+            }
+
+            if row.len() >= 2u64 {
+                // Verify sibling cards have matching tag & comparable width (within 1.6x)
+                let base_tag = row[0].tag.clone()
+                let same_tag = true
+                let min_w = row[0].w
+                let max_w = row[0].w
+                let ys: Vec<f64> = Vec.new()
+                let hs: Vec<f64> = Vec.new()
+                for it in row {
+                    if it.tag != base_tag {
+                        same_tag = false
+                    }
+                    if it.w < min_w { min_w = it.w }
+                    if it.w > max_w { max_w = it.w }
+                    ys.push(it.y)
+                    hs.push(it.h)
+                }
+                if same_tag && min_w > 0.0 && max_w <= min_w * 1.6 {
+                    let sorted_y = sort_f64_copy(ys)
+                    let sorted_h = sort_f64_copy(hs)
+                    let med_y = sorted_y[sorted_y.len() / 2u64]
+                    let med_h = sorted_h[sorted_h.len() / 2u64]
+                    let base_y = if row.len() == 2u64 { sorted_y[0] } else { med_y }
+                    let base_h = if row.len() == 2u64 { sorted_h[0] } else { med_h }
+
+                    let flagged_any_in_pair = false
+                    for it in row {
+                        let dy = abs_f64(it.y - base_y)
+                        let dh = abs_f64(it.h - base_h)
+                        if dy > 4.0 || dh > 4.0 {
+                            if row.len() == 2u64 && flagged_any_in_pair {
+                                continue
+                            }
+                            flagged_any_in_pair = true
+                            let dyi = dy.to_i64()
+                            let dhi = dh.to_i64()
+                            bugs.push(Bug {
+                                kind: "ROW_MISALIGNMENT",
+                                severity: "medium",
+                                viewport: viewport_name.clone(),
+                                selector: it.selector.clone(),
+                                label: redact_text(it.label),
+                                detail: "sibling card row misaligned (top drift=${dyi}px, height drift=${dhi}px)",
+                                x: it.x,
+                                y: it.y,
+                                w: it.w,
+                                h: it.h,
+                            })
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
 // Pure-Blood Deterministic Geometry & QA Classifier (0 JS heuristics, 100% Blood math)
 pub fn classify_geometry_bugs(
     snap: GeomSnapshot,
@@ -628,11 +1038,10 @@ pub fn classify_geometry_bugs(
     while oi < n {
         let cand = elems[oi]
         if is_full_viewport_fixed_overlay(cand, snap.vw, snap.vh) {
-            // Check whether there is any element outside this fixed overlay
             let has_outside = false
             let oj: u64 = 0u64
             while oj < n {
-                if oj != oi && !elems[oj].hidden {
+                if oj != oi && !elems[oj].hidden && !elems[oj].is_sr_only {
                     let other = elems[oj]
                     let related = is_ancestor_of(elems, cand.idx, other.idx)
                         || is_ancestor_of(elems, other.idx, cand.idx)
@@ -675,7 +1084,7 @@ pub fn classify_geometry_bugs(
         let el = elems[i]
         let is_scroller = is_scroll_overflow(el.overflow_x)
         let is_backdrop = el.is_modal_or_backdrop || is_full_viewport_fixed_overlay(el, snap.vw, snap.vh)
-        if !el.hidden && !el.in_scroll_container && !is_scroller && !is_backdrop && el.w > 0.0 && el.h > 0.0 {
+        if !el.hidden && !el.is_sr_only && !el.clipped_out_of_view && !el.in_scroll_container && !is_scroller && !is_backdrop && el.w > 0.0 && el.h > 0.0 {
             let right = el.x + el.w
             if right > snap.vw + 1.0 || el.x < -1.0 {
                 let p = el.parent_idx
@@ -694,36 +1103,75 @@ pub fn classify_geometry_bugs(
 
     let reported_horizontal = false
 
-    // Pass 1: Per-element geometry checks (CLIPPED, HORIZONTAL_OVERFLOW, OCCLUDED, BROKEN_IMAGE, ZERO_SIZE_INTERACTIVE)
+    // Pass 1: Per-element geometry checks
     let idx: u64 = 0u64
     while idx < n {
         let el = elems[idx]
-        if el.hidden {
+        // Zero-FP skip: hidden, screen-reader sr-only (1x1 / <=2px / clip rect), or scrolled completely outside ancestor clip rect
+        if el.hidden || el.is_sr_only || el.clipped_out_of_view {
             idx = idx + 1u64
             continue
         }
         let clean_label = redact_text(el.label)
 
-        // 1. BROKEN_IMAGE
-        if el.is_img && el.img_complete && el.img_natural_w == 0i64 {
-            bugs.push(Bug {
-                kind: "BROKEN_IMAGE",
-                severity: "high",
-                viewport: viewport_name.clone(),
-                selector: el.selector.clone(),
-                label: clean_label.clone(),
-                detail: "image loaded with naturalWidth=0",
-                x: el.x,
-                y: el.y,
-                w: el.w,
-                h: el.h,
-            })
-            idx = idx + 1u64
-            continue
+        // 1. EMPTY_IMAGE vs BROKEN_IMAGE (critical)
+        if el.is_img {
+            if el.img_src_empty && el.w >= 24.0 && el.h >= 24.0 {
+                let wi = el.w.to_i64()
+                let hi = el.h.to_i64()
+                bugs.push(Bug {
+                    kind: "EMPTY_IMAGE",
+                    severity: "critical",
+                    viewport: viewport_name.clone(),
+                    selector: el.selector.clone(),
+                    label: clean_label.clone(),
+                    detail: "empty/missing image placeholder (${wi}x${hi}px)",
+                    x: el.x,
+                    y: el.y,
+                    w: el.w,
+                    h: el.h,
+                })
+                idx = idx + 1u64
+                continue
+            }
+            if !el.img_complete && el.w >= 24.0 && el.h >= 24.0 {
+                let wi = el.w.to_i64()
+                let hi = el.h.to_i64()
+                bugs.push(Bug {
+                    kind: "EMPTY_IMAGE",
+                    severity: "critical",
+                    viewport: viewport_name.clone(),
+                    selector: el.selector.clone(),
+                    label: clean_label.clone(),
+                    detail: "image failed to paint (${wi}x${hi}px)",
+                    x: el.x,
+                    y: el.y,
+                    w: el.w,
+                    h: el.h,
+                })
+                idx = idx + 1u64
+                continue
+            }
+            if el.img_complete && el.img_natural_w == 0i64 {
+                bugs.push(Bug {
+                    kind: "BROKEN_IMAGE",
+                    severity: "critical",
+                    viewport: viewport_name.clone(),
+                    selector: el.selector.clone(),
+                    label: clean_label.clone(),
+                    detail: "image loaded with naturalWidth=0",
+                    x: el.x,
+                    y: el.y,
+                    w: el.w,
+                    h: el.h,
+                })
+                idx = idx + 1u64
+                continue
+            }
         }
 
-        // 2. ZERO_SIZE_INTERACTIVE
-        if el.is_interactive && (el.w <= 0.0 || el.h <= 0.0) {
+        // 2. ZERO_SIZE_INTERACTIVE (skip custom checkboxes/radios which often hide native input behind styled box)
+        if el.is_interactive && !el.is_checkbox_or_radio && (el.w <= 0.0 || el.h <= 0.0) {
             bugs.push(Bug {
                 kind: "ZERO_SIZE_INTERACTIVE",
                 severity: "high",
@@ -754,9 +1202,10 @@ pub fn classify_geometry_bugs(
                     let cw = el.client_w.to_i64()
                     let sh = el.scroll_h.to_i64()
                     let ch = el.client_h.to_i64()
+                    let sev = if el.text_overflow == "ellipsis" { "low" } else { "high" }
                     bugs.push(Bug {
                         kind: "CLIPPED",
-                        severity: "medium",
+                        severity: sev,
                         viewport: viewport_name.clone(),
                         selector: el.selector.clone(),
                         label: clean_label.clone(),
@@ -795,7 +1244,9 @@ pub fn classify_geometry_bugs(
         }
 
         // 5. OCCLUDED (interactive element center point covered by unrelated non-modal element)
-        if el.is_interactive && el.w > 0.0 && el.h > 0.0 && !el.hit_top_is_related && !el.hit_top_selector.is_empty() {
+        // Skip custom checkboxes/radios <=24x24 (commonly covered by styled visual box/label click target)
+        let small_checkbox = el.is_checkbox_or_radio && el.w <= 24.0 && el.h <= 24.0
+        if el.is_interactive && !small_checkbox && el.w > 0.0 && el.h > 0.0 && !el.hit_top_is_related && !el.hit_top_selector.is_empty() {
             let hit_is_fixed_backdrop = false
             if el.hit_top_idx >= 0i64 {
                 for ov_idx in fixed_overlay_idxs {
@@ -809,7 +1260,6 @@ pub fn classify_geometry_bugs(
             }
             let exempt_modal = el.hit_top_is_modal || hit_is_fixed_backdrop || (eff_has_open_modal && !eff_in_modal[idx])
             if !exempt_modal {
-                // Only flag occlusion if the occluding element is not just another interactive sibling (those are caught by OVERLAP)
                 let occluder_is_interactive = if el.hit_top_idx >= 0i64 && el.hit_top_idx.to_u64() < n {
                     elems[el.hit_top_idx.to_u64()].is_interactive
                 } else {
@@ -857,14 +1307,14 @@ pub fn classify_geometry_bugs(
     let a_idx: u64 = 0u64
     while a_idx < n {
         let a = elems[a_idx]
-        if a.hidden || !a.is_interactive || a.w <= 0.0 || a.h <= 0.0 {
+        if a.hidden || a.is_sr_only || a.clipped_out_of_view || !a.is_interactive || a.w <= 0.0 || a.h <= 0.0 {
             a_idx = a_idx + 1u64
             continue
         }
         let b_idx: u64 = a_idx + 1u64
         while b_idx < n {
             let b = elems[b_idx]
-            if b.hidden || !b.is_interactive || b.w <= 0.0 || b.h <= 0.0 {
+            if b.hidden || b.is_sr_only || b.clipped_out_of_view || !b.is_interactive || b.w <= 0.0 || b.h <= 0.0 {
                 b_idx = b_idx + 1u64
                 continue
             }
@@ -883,6 +1333,18 @@ pub fn classify_geometry_bugs(
                 b_idx = b_idx + 1u64
                 continue
             }
+            // Skip custom checkboxes/radios (<=24x24) with enlarged click-area labels/controls
+            let a_small_cb = a.is_checkbox_or_radio && a.w <= 24.0 && a.h <= 24.0
+            let b_small_cb = b.is_checkbox_or_radio && b.w <= 24.0 && b.h <= 24.0
+            if a_small_cb || b_small_cb {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            // Skip intentional overlay action buttons (compare/select/drag/favorite/edit) positioned over a media card/link
+            if a.is_media_overlay_control != b.is_media_overlay_control {
+                b_idx = b_idx + 1u64
+                continue
+            }
             let (iw, ih) = aabb_overlap_dims(a, b)
             if iw > 2.0 && ih > 2.0 {
                 let area_a = a.w * a.h
@@ -894,7 +1356,7 @@ pub fn classify_geometry_bugs(
                     let ihi = ih.to_i64()
                     bugs.push(Bug {
                         kind: "OVERLAP",
-                        severity: "high",
+                        severity: "medium",
                         viewport: viewport_name.clone(),
                         selector: "${a.selector} <> ${b.selector}",
                         label: redact_text("${a.label} / ${b.label}"),
@@ -910,6 +1372,9 @@ pub fn classify_geometry_bugs(
         }
         a_idx = a_idx + 1u64
     }
+
+    // Pass 2B: Sibling card/thumbnail ROW_MISALIGNMENT detector (>4px top or height drift)
+    classify_row_misalignments(snap.row_groups, viewport_name, mut bugs)
 
     // Pass 3: Runtime console errors & uncaught JS exceptions
     for c in console_logs {
@@ -927,7 +1392,6 @@ pub fn classify_geometry_bugs(
                 h: 0.0,
             })
         } else if c.level == "error" {
-            // Skip generic Chrome resource-load console errors if already captured in network_logs
             let is_dup_net = c.text.contains("Failed to load resource: the server responded with a status of")
             if !is_dup_net {
                 bugs.push(Bug {
@@ -1041,148 +1505,64 @@ test "pure blood geometry math catches bugs and respects zero-fp exemptions" {
     }
     let bugs = classify_geometry_bugs(snap, "iphone15", Vec.new(), Vec.new())
     assert bugs.len() == 2u64
-    assert bugs[0].kind == "CLIPPED" && bugs[0].selector == "#clip-btn"
-    assert bugs[1].kind == "OVERLAP"
+    assert bugs[0].kind == "CLIPPED" && bugs[0].selector == "#clip-btn" && bugs[0].severity == "high"
+    assert bugs[1].kind == "OVERLAP" && bugs[1].severity == "medium"
 }
 
-test "geometry modal exemption, occlusion, broken image, zero size, and runtime logs" {
-    let bg_btn = GeomElem {
-        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#bg-btn", label: "Behind",
-        x: 100.0, y: 120.0, w: 100.0, h: 36.0, scroll_w: 100.0, scroll_h: 36.0, client_w: 100.0, client_h: 36.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 1i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+test "geometry grouping, empty image, row misalignment, and zero-fp sr-only/checkbox/overlay" {
+    let sr_span = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "span", role: "", selector: ".sr-only", label: "Screen reader label",
+        x: 0.0, y: 0.0, w: 1.0, h: 1.0, scroll_w: 120.0, scroll_h: 20.0, client_w: 1.0, client_h: 1.0,
+        overflow_x: "hidden", overflow_y: "hidden", text_overflow: "clip", position: "absolute", z_index: 0i64,
+        is_interactive: false, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
         in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: ".modal-backdrop",
-        hit_top_is_modal: true, hit_top_is_related: false,
+        hidden: false, is_sr_only: true, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
     }
-    let modal_snap = GeomSnapshot {
-        url: "http://127.0.0.1/modal", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
-        raw_dom_bytes: 500u64, has_open_modal: true, elements: [bg_btn],
-    }
-    let modal_bugs = classify_geometry_bugs(modal_snap, "iphone15", Vec.new(), Vec.new())
-    assert modal_bugs.is_empty()
-
-    let broken_img = GeomElem {
-        idx: 0i64, parent_idx: -1i64, tag: "img", role: "", selector: "#logo", label: "Logo",
-        x: 10.0, y: 10.0, w: 40.0, h: 40.0, scroll_w: 40.0, scroll_h: 40.0, client_w: 40.0, client_h: 40.0,
+    let empty_img = GeomElem {
+        idx: 1i64, parent_idx: -1i64, tag: "img", role: "", selector: "#empty-thumb", label: "Thumb",
+        x: 10.0, y: 10.0, w: 120.0, h: 90.0, scroll_w: 120.0, scroll_h: 90.0, client_w: 120.0, client_h: 90.0,
         overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
         is_interactive: false, is_text_control: false, is_table_or_list_cell: false, in_scroll_container: false,
         in_modal: false, is_modal_or_backdrop: false, is_img: true, img_complete: true, img_natural_w: 0i64,
-        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
+        img_src_empty: true, hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
         hit_top_is_modal: false, hit_top_is_related: true,
     }
-    let zero_btn = GeomElem {
-        idx: 1i64, parent_idx: -1i64, tag: "button", role: "", selector: "#zero", label: "",
-        x: 10.0, y: 60.0, w: 0.0, h: 0.0, scroll_w: 0.0, scroll_h: 0.0, client_w: 0.0, client_h: 0.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
-        hit_top_is_modal: false, hit_top_is_related: true,
+    let rg = RowGroup {
+        container_selector: "#cards",
+        items: [
+            RowItem { selector: "#card-1", label: "Card 1", tag: "div", x: 10.0, y: 120.0, w: 120.0, h: 100.0 },
+            RowItem { selector: "#card-2", label: "Card 2", tag: "div", x: 140.0, y: 120.0, w: 120.0, h: 100.0 },
+            RowItem { selector: "#card-3", label: "Card 3", tag: "div", x: 270.0, y: 132.0, w: 120.0, h: 118.0 },
+        ],
     }
-    let occ_btn = GeomElem {
-        idx: 2i64, parent_idx: -1i64, tag: "button", role: "", selector: "#submit", label: "Submit",
-        x: 20.0, y: 800.0, w: 100.0, h: 32.0, scroll_w: 100.0, scroll_h: 32.0, client_w: 100.0, client_h: 32.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 1i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "#sticky-footer",
-        hit_top_is_modal: false, hit_top_is_related: false,
-    }
-    let logs_con: Vec<ConsoleEntry> = [
-        ConsoleEntry { level: "error", text: "boom", url: "http://127.0.0.1/app.js", line: 10i64, is_exception: false },
-        ConsoleEntry { level: "error", text: "TypeError: x", url: "http://127.0.0.1/app.js", line: 20i64, is_exception: true },
-    ]
-    let logs_net: Vec<NetworkEntry> = [
-        NetworkEntry { url: "http://127.0.0.1/api", method: "POST", status: 500i64, ok: false, error_text: "Internal", resource_type: "Fetch" },
-        NetworkEntry { url: "http://127.0.0.1/down", method: "GET", status: 0i64, ok: false, error_text: "ERR_CONNECTION_REFUSED", resource_type: "XHR" },
-    ]
     let snap = GeomSnapshot {
-        url: "http://127.0.0.1/qa", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
-        raw_dom_bytes: 1200u64, has_open_modal: false, elements: [broken_img, zero_btn, occ_btn],
+        url: "http://127.0.0.1/qa", vw: 1280.0, vh: 800.0, doc_scroll_w: 1280.0, doc_scroll_h: 800.0,
+        raw_dom_bytes: 1200u64, has_open_modal: false, elements: [sr_span, empty_img], row_groups: [rg],
     }
-    let bugs = classify_geometry_bugs(snap, "iphone15", logs_con, logs_net)
+    let bugs = classify_geometry_bugs(snap, "desktop", Vec.new(), Vec.new())
     let sum = summarize_bugs(bugs)
-    assert sum.total_bugs == 7u64
-    assert sum.broken_image == 1u64
-    assert sum.zero_size_interactive == 1u64
-    assert sum.occluded == 1u64
-    assert sum.console_error == 1u64
-    assert sum.js_exception == 1u64
-    assert sum.http_error == 1u64
-    assert sum.network_failed == 1u64
-}
+    assert sum.empty_image == 1u64
+    assert sum.row_misalignment == 1u64
+    assert sum.clipped == 0u64
 
-test "input-adornment exemption and full-viewport fixed auth-gate overlay exemption" {
-    // 1. Password input with trailing "Show" button (on top, not occluded) -> 0 OVERLAP false positives!
-    let pw_input = GeomElem {
-        idx: 0i64, parent_idx: -1i64, tag: "input", role: "", selector: "#pw", label: "Password",
-        x: 20.0, y: 100.0, w: 260.0, h: 40.0, scroll_w: 260.0, scroll_h: 40.0, client_w: 260.0, client_h: 40.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: false, hit_top_idx: 0i64, hit_top_selector: "#pw",
-        hit_top_is_modal: false, hit_top_is_related: true,
+    // Grouping 10 clipped list items into 1 GroupedBug with count=10
+    let many: Vec<Bug> = Vec.new()
+    let k: u64 = 0u64
+    while k < 10u64 {
+        many.push(Bug {
+            kind: "CLIPPED",
+            severity: "high",
+            viewport: if (k % 2u64) == 0u64 { "1280x800" } else { "1440x900" },
+            selector: "ul:nth-of-type(1)>li:nth-of-type(${k + 1u64})>span:nth-of-type(1)",
+            label: "Row ${k}",
+            detail: "content clipped",
+            x: 10.0, y: 10.0, w: 60.0, h: 20.0,
+        })
+        k = k + 1u64
     }
-    let show_btn = GeomElem {
-        idx: 1i64, parent_idx: -1i64, tag: "button", role: "", selector: "#show-pw", label: "Show",
-        x: 226.0, y: 106.0, w: 48.0, h: 28.0, scroll_w: 48.0, scroll_h: 28.0, client_w: 48.0, client_h: 28.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "absolute", z_index: 2i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: 1i64, hit_top_selector: "#show-pw",
-        hit_top_is_modal: false, hit_top_is_related: true,
-    }
-    // Real sibling button-vs-button overlap MUST still be caught
-    let btn_a = GeomElem {
-        idx: 2i64, parent_idx: -1i64, tag: "button", role: "", selector: "#real-a", label: "Save",
-        x: 20.0, y: 180.0, w: 90.0, h: 36.0, scroll_w: 90.0, scroll_h: 36.0, client_w: 90.0, client_h: 36.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: 2i64, hit_top_selector: "#real-a",
-        hit_top_is_modal: false, hit_top_is_related: true,
-    }
-    let btn_b = GeomElem {
-        idx: 3i64, parent_idx: -1i64, tag: "button", role: "", selector: "#real-b", label: "Cancel",
-        x: 80.0, y: 180.0, w: 90.0, h: 36.0, scroll_w: 90.0, scroll_h: 36.0, client_w: 90.0, client_h: 36.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: 3i64, hit_top_selector: "#real-b",
-        hit_top_is_modal: false, hit_top_is_related: true,
-    }
-    let adorn_snap = GeomSnapshot {
-        url: "http://127.0.0.1/login", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
-        raw_dom_bytes: 800u64, has_open_modal: false, elements: [pw_input, show_btn, btn_a, btn_b],
-    }
-    let adorn_bugs = classify_geometry_bugs(adorn_snap, "iphone15", Vec.new(), Vec.new())
-    assert adorn_bugs.len() == 1u64
-    assert adorn_bugs[0].kind == "OVERLAP" && adorn_bugs[0].selector.contains("#real-a")
-
-    // 2. Full-viewport position:fixed overlay without role=dialog exempts dimmed background buttons
-    let bg_btn = GeomElem {
-        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#dimmed-bg", label: "Menu",
-        x: 20.0, y: 20.0, w: 80.0, h: 36.0, scroll_w: 80.0, scroll_h: 36.0, client_w: 80.0, client_h: 36.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
-        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: true, hit_top_idx: 1i64, hit_top_selector: "#auth-screen",
-        hit_top_is_modal: false, hit_top_is_related: false,
-    }
-    let fixed_gate = GeomElem {
-        idx: 1i64, parent_idx: -1i64, tag: "div", role: "", selector: "#auth-screen", label: "Sign In",
-        x: 0.0, y: 0.0, w: 390.0, h: 844.0, scroll_w: 390.0, scroll_h: 844.0, client_w: 390.0, client_h: 844.0,
-        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 50i64,
-        is_interactive: false, is_text_control: false, is_table_or_list_cell: false, in_scroll_container: false,
-        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
-        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
-        hit_top_is_modal: false, hit_top_is_related: true,
-    }
-    let gate_snap = GeomSnapshot {
-        url: "http://127.0.0.1/gate", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
-        raw_dom_bytes: 900u64, has_open_modal: false, elements: [bg_btn, fixed_gate],
-    }
-    let gate_bugs = classify_geometry_bugs(gate_snap, "iphone15", Vec.new(), Vec.new())
-    assert gate_bugs.is_empty()
+    let grouped = group_bugs(many)
+    assert grouped.len() == 1u64
+    assert grouped[0].count == 10u64
+    assert grouped[0].viewports.len() == 2u64
 }

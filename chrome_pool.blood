@@ -681,6 +681,7 @@ pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.F
     } else {
         "other"
     }
+    let pool_state = if running { "running" } else { "ready_on_demand" }
     DoctorReport {
         ok: found && !ks,
         os: os_name,
@@ -688,6 +689,7 @@ pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.F
         chrome_bin: bin,
         kill_switch_active: ks,
         daemon_running: running,
+        pool_state,
         state_dir: state_dir.clone(),
     }
 }

@@ -241,6 +241,7 @@ pub struct LoadReport {
     pub req_per_sec: f64,
     pub status_2xx: u64,
     pub status_3xx: u64,
+    pub status_401: u64 = 0u64,
     pub status_4xx: u64,
     pub status_5xx: u64,
     pub timeouts: u64,
@@ -261,6 +262,7 @@ struct WorkerOutcome {
     latencies_us: Vec<u64>,
     c2xx: u64,
     c3xx: u64,
+    c401: u64,
     c4xx: u64,
     c5xx: u64,
     bad_5xx: u64,
@@ -692,6 +694,7 @@ fn finalize_load_report(
     let all_us: Vec<u64> = Vec.new()
     let c2xx: u64 = 0u64
     let c3xx: u64 = 0u64
+    let c401: u64 = 0u64
     let c4xx: u64 = 0u64
     let c5xx: u64 = 0u64
     let bad_5xx: u64 = 0u64
@@ -703,6 +706,7 @@ fn finalize_load_report(
     for o in move outcomes {
         c2xx = c2xx + o.c2xx
         c3xx = c3xx + o.c3xx
+        c401 = c401 + o.c401
         c4xx = c4xx + o.c4xx
         c5xx = c5xx + o.c5xx
         bad_5xx = bad_5xx + o.bad_5xx
@@ -746,6 +750,7 @@ fn finalize_load_report(
         req_per_sec: rps,
         status_2xx: c2xx,
         status_3xx: c3xx,
+        status_401: c401,
         status_4xx: c4xx,
         status_5xx: c5xx,
         timeouts,
@@ -763,7 +768,10 @@ fn finalize_load_report(
     }
 }
 
-pub fn build_http_request_bytes(parsed: ParsedHttpUrl) -> Vec<u8> {
+pub fn build_http_request_bytes_with_cookie(
+    parsed: ParsedHttpUrl,
+    cookie_header: [u8],
+) -> std.bytes.Bytes {
     let default_port = (parsed.scheme == "http" && parsed.port == 80u16)
         || (parsed.scheme == "https" && parsed.port == 443u16)
     let host_hdr = if default_port {
@@ -771,8 +779,15 @@ pub fn build_http_request_bytes(parsed: ParsedHttpUrl) -> Vec<u8> {
     } else {
         "${parsed.host}:${parsed.port}"
     }
-    let req_str = "GET ${parsed.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: bview-load/0.1\r\nConnection: close\r\n\r\n"
-    std.bytes.of_str(req_str)
+    let out = std.bytes.Bytes.with_capacity(128u64 + parsed.path.len() + host_hdr.len() + cookie_header.len())
+    out.push_str("GET ${parsed.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: bview-load/0.1\r\n")
+    if !cookie_header.is_empty() {
+        out.push_str("Cookie: ")
+        out.push_bytes(cookie_header)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out
 }
 
 pub fn build_tls_client_for_host(host: str) -> tls.Client needs { std.sys.TlsRoots } fails { BviewError } {
@@ -799,14 +814,16 @@ pub fn build_tls_client_for_host(host: str) -> tls.Client needs { std.sys.TlsRoo
     tls.Client.from_config(move cfg)
 }
 
-pub fn run_load_http(
+pub fn run_load_http_with_cookie(
     opts: LoadOptions,
+    cookie_header: [u8],
 ) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let parsed = enforce_load_safety(opts.url, opts.confirm_remote)?
     let use_tls = parsed.scheme == "https"
     let addr = resolve_target_addr(parsed)?
     let users = if opts.users == 0u64 { 1u64 } else { opts.users }
-    let req_vec = build_http_request_bytes(parsed)
+    let req_buf = build_http_request_bytes_with_cookie(parsed, cookie_header)
+    defer zeroize_bytes(mut req_buf)
     let ignored = parse_ignore_statuses(opts.ignore_status)
 
     let total_atom = std.sync.Atomic.new(0u64)
@@ -830,6 +847,7 @@ pub fn run_load_http(
             let lats: Vec<u64> = Vec.new()
             let c2: u64 = 0u64
             let c3: u64 = 0u64
+            let c401: u64 = 0u64
             let c4: u64 = 0u64
             let c5: u64 = 0u64
             let b5: u64 = 0u64
@@ -840,7 +858,7 @@ pub fn run_load_http(
                 if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
                     break
                 }
-                let (status, timed, io_err, dt_us) = single_https_get(addr, tls_client, req_vec.view_of(), timeout_ms)
+                let (status, timed, io_err, dt_us) = single_https_get(addr, tls_client, req_buf.view_of(), timeout_ms)
                 lats.push(dt_us)
                 let is_bad = false
                 if timed {
@@ -855,6 +873,9 @@ pub fn run_load_http(
                     c3 = c3 + 1u64
                 } else if status >= 400u64 && status < 500u64 {
                     c4 = c4 + 1u64
+                    if status == 401u64 {
+                        c401 = c401 + 1u64
+                    }
                 } else if status >= 500u64 {
                     c5 = c5 + 1u64
                     if !is_ignored_status(status, ignored) {
@@ -877,6 +898,7 @@ pub fn run_load_http(
                 latencies_us: move lats,
                 c2xx: c2,
                 c3xx: c3,
+                c401,
                 c4xx: c4,
                 c5xx: c5,
                 bad_5xx: b5,
@@ -895,6 +917,7 @@ pub fn run_load_http(
             let lats: Vec<u64> = Vec.new()
             let c2: u64 = 0u64
             let c3: u64 = 0u64
+            let c401: u64 = 0u64
             let c4: u64 = 0u64
             let c5: u64 = 0u64
             let b5: u64 = 0u64
@@ -905,7 +928,7 @@ pub fn run_load_http(
                 if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
                     break
                 }
-                let (status, timed, io_err, dt_us) = single_http_get(addr, req_vec.view_of(), timeout_ms)
+                let (status, timed, io_err, dt_us) = single_http_get(addr, req_buf.view_of(), timeout_ms)
                 lats.push(dt_us)
                 let is_bad = false
                 if timed {
@@ -920,6 +943,9 @@ pub fn run_load_http(
                     c3 = c3 + 1u64
                 } else if status >= 400u64 && status < 500u64 {
                     c4 = c4 + 1u64
+                    if status == 401u64 {
+                        c401 = c401 + 1u64
+                    }
                 } else if status >= 500u64 {
                     c5 = c5 + 1u64
                     if !is_ignored_status(status, ignored) {
@@ -942,6 +968,7 @@ pub fn run_load_http(
                 latencies_us: move lats,
                 c2xx: c2,
                 c3xx: c3,
+                c401,
                 c4xx: c4,
                 c5xx: c5,
                 bad_5xx: b5,
@@ -954,8 +981,16 @@ pub fn run_load_http(
         elapsed = timer.elapsed_ms()
     }
 
+    zeroize_bytes(mut req_buf)
     let tripped = tripped_atom.load(std.sync.Ordering.Acquire)
     finalize_load_report(opts, move outcomes, elapsed, tripped)
+}
+
+pub fn run_load_http(
+    opts: LoadOptions,
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
+    let empty: Vec<u8> = Vec.new()
+    run_load_http_with_cookie(opts, empty.view_of())?
 }
 
 pub fn run_load_browser(
@@ -980,6 +1015,7 @@ pub fn run_load_browser(
         let lats: Vec<u64> = Vec.new()
         let c2: u64 = 0u64
         let c3: u64 = 0u64
+        let c401: u64 = 0u64
         let c4: u64 = 0u64
         let c5: u64 = 0u64
         let b5: u64 = 0u64
@@ -1021,6 +1057,9 @@ pub fn run_load_browser(
                                             if ne_item.status >= 400i64 && ne_item.status < 500i64 {
                                                 // Separate 4xx (such as expected 401 auth probes) from fatal transport/5xx errors
                                                 c4 = c4 + 1u64
+                                                if ne_item.status == 401i64 {
+                                                    c401 = c401 + 1u64
+                                                }
                                             } else if ne_item.status >= 500i64 {
                                                 c5 = c5 + 1u64
                                                 if !is_ignored_status(ne_item.status.to_u64(), ignored) {
@@ -1054,6 +1093,9 @@ pub fn run_load_browser(
                                         is_bad = true
                                     } else if doc_status >= 400i64 {
                                         c4 = c4 + 1u64
+                                        if doc_status == 401i64 {
+                                            c401 = c401 + 1u64
+                                        }
                                     } else if doc_status >= 300i64 {
                                         c3 = c3 + 1u64
                                     } else {
@@ -1091,6 +1133,7 @@ pub fn run_load_browser(
             latencies_us: move lats,
             c2xx: c2,
             c3xx: c3,
+            c401,
             c4xx: c4,
             c5xx: c5,
             bad_5xx: b5,
@@ -1122,7 +1165,9 @@ test "load safety guardrails, ignore-status, and HTTPS TLS builder" {
         // Allowed with --confirm-remote
         let allowed = enforce_load_safety("https://example.com/api", true)?
         assert allowed.scheme == "https" && allowed.host == "example.com" && allowed.port == 443u16
-        let req_https = std.text.from_utf8_lossy(build_http_request_bytes(allowed).view_of())
+        let empty_ck: Vec<u8> = Vec.new()
+        let req_https_b = build_http_request_bytes_with_cookie(allowed, empty_ck.view_of())
+        let req_https = std.text.from_utf8_lossy(req_https_b.view_of())
         assert req_https.contains("Host: example.com\r\n") && !req_https.contains(":443")
 
         // Loopback allowed by default

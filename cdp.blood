@@ -8,12 +8,17 @@ pub struct PendingNetReq {
     pub url: str,
     pub method: str,
     pub resource_type: str,
+    pub start_ms: u64,
 }
 
 pub struct CdpEventBucket {
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetworkEntry>,
     pub pending: Map<str, PendingNetReq>,
+    pub in_flight: Map<str, u64>,
+    pub last_net_activity_ms: u64,
+    pub slowest_request_ms: u64,
+    pub slowest_request_url: str,
     pub load_count: u64,
 }
 
@@ -22,6 +27,10 @@ pub fn CdpEventBucket.new() -> CdpEventBucket {
         console: Vec.new(),
         network: Vec.new(),
         pending: Map.new(),
+        in_flight: Map.new(),
+        last_net_activity_ms: 0u64,
+        slowest_request_ms: 0u64,
+        slowest_request_url: "",
         load_count: 0u64,
     }
 }
@@ -634,6 +643,27 @@ pub fn CdpClient.load_count(client: CdpClient, sid: str) -> u64 {
     }
 }
 
+pub fn CdpClient.in_flight_count(client: CdpClient, sid: str) -> u64 {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.in_flight.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn CdpClient.last_net_activity_ms(client: CdpClient, sid: str) -> u64 {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.last_net_activity_ms,
+        .None => 0u64,
+    }
+}
+
+pub fn CdpClient.slowest_request(client: CdpClient, sid: str) -> (u64, str) {
+    match client.buckets.get_view(sid) {
+        .Some(b) => (b.slowest_request_ms, b.slowest_request_url.clone()),
+        .None => (0u64, ""),
+    }
+}
+
 fn cur_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     match try { c.opt_field(key)? } {
         .Ok(v) => v,
@@ -733,7 +763,7 @@ fn extract_console_args_text(params: std.json.Cursor) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-fn handle_cdp_event(mut client: CdpClient, msg: str) {
+fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
     let bytes = std.bytes.Bytes.with_capacity(msg.len())
     bytes.push_str(msg)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -749,6 +779,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) {
         .Some(b) => move b,
         .None => CdpEventBucket.new(),
     }
+    let cur_ms = std.sys.Clock.now() / 1000000u64
 
     if method == "Page.loadEventFired" {
         bucket.load_count = bucket.load_count + 1u64
@@ -809,11 +840,16 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) {
         if !req_id.is_empty() && cur_opt_field(params, "request") is .Some(req_c) {
             let raw_url = cur_str_or(req_c, "url", "")
             let meth = cur_str_or(req_c, "method", "GET")
-            bucket.pending.insert(req_id, PendingNetReq {
+            bucket.pending.insert(req_id.clone(), PendingNetReq {
                 url: redact_text(raw_url),
                 method: meth,
-                resource_type: rtype,
+                resource_type: rtype.clone(),
+                start_ms: cur_ms,
             })
+            if rtype != "WebSocket" && rtype != "EventSource" && !raw_url.starts_with("data:") {
+                bucket.in_flight.insert(req_id, cur_ms)
+                bucket.last_net_activity_ms = cur_ms
+            }
         }
     } else if method == "Network.responseReceived" {
         let req_id = cur_str_or(params, "requestId", "")
@@ -822,13 +858,21 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) {
             let raw_url = cur_str_or(rc, "url", "")
             let status = cur_i64_or(rc, "status", 0i64)
             let status_text = cur_str_or(rc, "statusText", "")
-            let meth = match bucket.pending.get_view(req_id) {
-                .Some(p) => p.method.clone(),
-                .None => "GET",
+            let (meth, dur_ms) = match bucket.pending.get_view(req_id) {
+                .Some(p) => {
+                    let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
+                    (p.method.clone(), dt)
+                },
+                .None => ("GET", 0u64),
             }
             let clean_url = redact_text(raw_url)
             let is_ok = status >= 200i64 && status < 400i64
             let err_txt = if is_ok { "" } else { redact_text(status_text) }
+            if dur_ms > bucket.slowest_request_ms {
+                bucket.slowest_request_ms = dur_ms
+                bucket.slowest_request_url = clean_url.clone()
+            }
+            bucket.last_net_activity_ms = cur_ms
             bucket.push_network(NetworkEntry {
                 url: clean_url,
                 method: meth,
@@ -836,17 +880,38 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) {
                 ok: is_ok,
                 error_text: err_txt,
                 resource_type: rtype,
+                duration_ms: dur_ms,
             })
+        }
+    } else if method == "Network.loadingFinished" {
+        let req_id = cur_str_or(params, "requestId", "")
+        if !req_id.is_empty() {
+            let _ = bucket.in_flight.remove(req_id)
+            if bucket.pending.get_view(req_id) is .Some(p) {
+                let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
+                if dt > bucket.slowest_request_ms {
+                    bucket.slowest_request_ms = dt
+                    bucket.slowest_request_url = p.url.clone()
+                }
+            }
+            bucket.last_net_activity_ms = cur_ms
         }
     } else if method == "Network.loadingFailed" {
         let req_id = cur_str_or(params, "requestId", "")
         let rtype = cur_str_or(params, "type", "")
         let err_txt = cur_str_or(params, "errorText", "loadingFailed")
         let canceled = cur_bool_or(params, "canceled", false)
+        if !req_id.is_empty() {
+            let _ = bucket.in_flight.remove(req_id)
+            bucket.last_net_activity_ms = cur_ms
+        }
         if !canceled {
-            let (url, meth) = match bucket.pending.get_view(req_id) {
-                .Some(p) => (p.url.clone(), p.method.clone()),
-                .None => ("", "GET"),
+            let (url, meth, dur_ms) = match bucket.pending.get_view(req_id) {
+                .Some(p) => {
+                    let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
+                    (p.url.clone(), p.method.clone(), dt)
+                },
+                .None => ("", "GET", 0u64),
             }
             bucket.push_network(NetworkEntry {
                 url: redact_text(url),
@@ -855,6 +920,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) {
                 ok: false,
                 error_text: redact_text(err_txt),
                 resource_type: rtype,
+                duration_ms: dur_ms,
             })
         }
     }

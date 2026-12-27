@@ -327,6 +327,7 @@ pub struct NetworkEntry {
     pub ok: bool,
     pub error_text: str,
     pub resource_type: str,
+    pub duration_ms: u64 = 0u64,
 }
 
 @derive(std.Json, std.Eq)
@@ -350,7 +351,9 @@ pub struct MapReport {
     pub session_id: str,
     pub url: str,
     pub viewport: str,
-    pub elements: Vec<MapElement>,
+    pub ref_count: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub elements: Vec<MapElement> = [],
     pub compact_text: str,
     pub raw_dom_bytes: u64,
     pub compact_bytes: u64,
@@ -373,6 +376,33 @@ pub struct Bug {
 }
 
 @derive(std.Json, std.Eq)
+pub struct GroupedBug {
+    pub kind: str,
+    pub severity: str,
+    pub pattern: str,
+    pub count: u64,
+    pub viewports: Vec<str>,
+    pub sample_selector: str,
+    pub sample_detail: str,
+    pub summary: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ViewportCheckResult {
+    pub viewport: str,
+    pub ok: bool,
+    pub ready: bool,
+    pub status: str,
+    pub bug_count: u64,
+    pub load_ms: u64,
+    pub slowest_request_ms: u64,
+    @std.Json(omit_empty)
+    pub annotated_path: str = "",
+    @std.Json(omit_empty)
+    pub clean_path: str = "",
+}
+
+@derive(std.Json, std.Eq)
 pub struct CheckSummary {
     pub total_bugs: u64,
     pub clipped: u64,
@@ -380,6 +410,11 @@ pub struct CheckSummary {
     pub overlap: u64,
     pub occluded: u64,
     pub broken_image: u64,
+    pub empty_image: u64 = 0u64,
+    pub row_misalignment: u64 = 0u64,
+    pub stuck_loading: u64 = 0u64,
+    pub slow_page: u64 = 0u64,
+    pub slow_request: u64 = 0u64,
     pub zero_size_interactive: u64,
     pub console_error: u64,
     pub js_exception: u64,
@@ -395,6 +430,11 @@ pub fn empty_summary() -> CheckSummary {
         overlap: 0u64,
         occluded: 0u64,
         broken_image: 0u64,
+        empty_image: 0u64,
+        row_misalignment: 0u64,
+        stuck_loading: 0u64,
+        slow_page: 0u64,
+        slow_request: 0u64,
         zero_size_interactive: 0u64,
         console_error: 0u64,
         js_exception: 0u64,
@@ -406,10 +446,18 @@ pub fn empty_summary() -> CheckSummary {
 @derive(std.Json)
 pub struct CheckReport {
     pub ok: bool,
+    pub ready: bool = true,
+    pub status: str = "ok",
     pub url: str,
     pub viewports: Vec<str>,
     pub bugs: Vec<Bug>,
+    @std.Json(omit_empty)
+    pub grouped_bugs: Vec<GroupedBug> = [],
+    @std.Json(omit_empty)
+    pub viewport_results: Vec<ViewportCheckResult> = [],
     pub summary: CheckSummary,
+    pub load_ms: u64 = 0u64,
+    pub slowest_request_ms: u64 = 0u64,
     pub raw_dom_bytes: u64,
     pub compact_bytes: u64,
     pub bytes_saved_pct: f64,
@@ -418,6 +466,8 @@ pub struct CheckReport {
     pub annotated_path: str = "",
     @std.Json(omit_empty)
     pub annotated_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub clean_files: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -431,6 +481,7 @@ pub struct SessionInfo {
     pub network_count: u64,
     pub last_used_ms: u64,
     pub blind_locked: bool = false,
+    pub read_only: bool = false,
 }
 
 @derive(std.Json)
@@ -453,6 +504,7 @@ pub struct DoctorReport {
     pub chrome_bin: str,
     pub kill_switch_active: bool,
     pub daemon_running: bool,
+    pub pool_state: str = "ready_on_demand",
     pub state_dir: str,
 }
 
@@ -481,13 +533,35 @@ pub struct DaemonRequest {
     pub by_ref: bool,
     pub value: str,
     pub timeout_ms: u64,
-    pub settle_ms: u64 = 2500u64,
+    pub settle_ms: u64 = 3000u64,
+    pub warn_ms: u64 = 3000u64,
     pub out_path: str,
     pub annotate_path: str = "",
+    pub full_page: bool = false,
+    pub include_elements: bool = false,
+    pub clear_errors: bool = false,
+    pub read_only: bool = false,
     pub grant: str = "",
     pub config_path: str = "",
+    pub expect_selector: str = "",
     pub from_session: str = "",
     pub to_sessions: str = "",
+    // Smarter wait options
+    pub wait_text: str = "",
+    pub gone_text: str = "",
+    pub gone_selector: str = "",
+    pub url_contains: str = "",
+    // Whole-site audit options
+    pub urls_csv: str = "",
+    pub baseline_path: str = "",
+    pub ignore_path: str = "",
+    // Signed-in load options
+    pub users: u64 = 10u64,
+    pub duration_ms: u64 = 2000u64,
+    pub mode: str = "http",
+    pub max_error_pct: u64 = 15u64,
+    pub ignore_status: str = "401",
+    pub confirm_remote: bool = false,
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
@@ -503,13 +577,32 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         by_ref: false,
         value: "",
         timeout_ms: 10000u64,
-        settle_ms: 2500u64,
+        settle_ms: 3000u64,
+        warn_ms: 3000u64,
         out_path: "",
         annotate_path: "",
+        full_page: false,
+        include_elements: false,
+        clear_errors: false,
+        read_only: false,
         grant: "",
         config_path: "",
+        expect_selector: "",
         from_session: "",
         to_sessions: "",
+        wait_text: "",
+        gone_text: "",
+        gone_selector: "",
+        url_contains: "",
+        urls_csv: "",
+        baseline_path: "",
+        ignore_path: "",
+        users: 10u64,
+        duration_ms: 2000u64,
+        mode: "http",
+        max_error_pct: 15u64,
+        ignore_status: "401",
+        confirm_remote: false,
     }
 }
 

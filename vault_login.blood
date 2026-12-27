@@ -17,6 +17,8 @@ pub struct VaultGrant {
 pub struct BlindLoginReport {
     pub ok: bool,
     pub logged_in: bool,
+    @std.Json(omit_empty)
+    pub reason: str = "",
     pub grant: str,
     pub origin: str,
     pub session_id: str,
@@ -407,11 +409,76 @@ fn focus_login_field(
     cdp_sid: str,
     custom_sel: str,
     fallback_sel: str,
+    is_password: bool,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let sel = if !custom_sel.is_empty() { custom_sel } else { fallback_sel }
-    let js = "(() => { const el = document.querySelector(${json_quote(sel)}); if (!el) return '0'; el.scrollIntoView({block:'center'}); el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) d.set.call(el, ''); else el.value = ''; return '1'; })()"
+    let mark_pw = if is_password { "el.setAttribute('data-bview-pw','1'); try { el.type = 'password'; } catch(_) {}" } else { "" }
+    let js = "(() => { const el = document.querySelector(${json_quote(sel)}); if (!el) return '0'; ${mark_pw} el.scrollIntoView({block:'center'}); el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) d.set.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', {bubbles:true})); return '1'; })()"
     let got = session_eval_raw(mut client, cdp_sid, js, 5000u64)?
     got == "1"
+}
+
+fn clear_password_fields_js() -> str {
+    "(() => { const els = document.querySelectorAll('input[type=\"password\"], input[data-bview-pw=\"1\"]'); for (const el of els) { try { el.type = 'password'; } catch(_) {} const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'); if (d && d.set) d.set.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); } return '1'; })()"
+}
+
+fn click_login_submit_or_enter(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    submit_sel: str,
+    pass_sel: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let eff_pass_sel = if !pass_sel.is_empty() { pass_sel } else { "input[data-bview-pw='1'], input[type='password']" }
+    let js = "(() => {
+      const badRe = /\\b(show|hide|toggle|eye|reveal|clear|cancel|close)\\b|show\\s*password|hide\\s*password/i;
+      const goodRe = /sign\\s*in|log\\s*in|submit|continue|enter|unlock/i;
+      function isVis(el) {
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      function btnLabel(el) {
+        return ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '')).replace(/\\s+/g, ' ').trim();
+      }
+      const explicitSel = ${json_quote(submit_sel)};
+      if (explicitSel) {
+        const ex = document.querySelector(explicitSel);
+        if (ex && isVis(ex)) { ex.click(); return 'CLICKED_EXPLICIT'; }
+      }
+      const pw = document.querySelector(${json_quote(eff_pass_sel)}) || document.querySelector('input[type=\"password\"]');
+      const form = pw ? (pw.form || pw.closest('form')) : null;
+      if (form) {
+        const subCands = Array.from(form.querySelectorAll('button[type=\"submit\"], input[type=\"submit\"], button:not([type])'));
+        for (const el of subCands) {
+          if (!isVis(el) || el.disabled) continue;
+          const lbl = btnLabel(el);
+          if (badRe.test(lbl)) continue;
+          el.click();
+          return 'CLICKED_FORM_SUBMIT';
+        }
+      }
+      const scopes = form ? [form, document] : [document];
+      for (const sc of scopes) {
+        const allBtns = Array.from(sc.querySelectorAll('button, input[type=\"submit\"], [role=\"button\"]'));
+        for (const el of allBtns) {
+          if (!isVis(el) || el.disabled) continue;
+          const lbl = btnLabel(el);
+          if (badRe.test(lbl)) continue;
+          if (goodRe.test(lbl)) {
+            el.click();
+            return 'CLICKED_TEXT_MATCH';
+          }
+        }
+      }
+      if (pw) { pw.focus(); }
+      return 'PRESS_ENTER';
+    })()"
+    let action = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    if action == "PRESS_ENTER" || action.is_empty() {
+        session_press(mut client, mut sess, "Enter")?
+    }
 }
 
 fn origin_is_allowed(live_origin: str, allowed: Vec<str>) -> bool {
@@ -427,11 +494,18 @@ fn origin_is_allowed(live_origin: str, allowed: Vec<str>) -> bool {
     false
 }
 
-pub fn session_blind_login(
+fn is_auth_endpoint_url(url: str) -> bool {
+    let low = ascii_lower(url)
+    low.contains("auth") || low.contains("login") || low.contains("signin")
+        || low.contains("session") || low.contains("token") || low.contains("/me")
+}
+
+pub fn session_blind_login_opts(
     mut client: CdpClient,
     mut sess: BrowserSession,
     grant_alias: str,
     config_override: str,
+    expect_selector: str,
 ) -> BlindLoginReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let timer = std.time.Timer.start()
     let cfg_path = resolve_vault_allowlist_path(config_override)?
@@ -445,6 +519,7 @@ pub fn session_blind_login(
             "live tab origin '${live_origin}' is not in allowed_origins for grant '${grant_alias}' (refusing login)",
         )
     }
+    let pre_url = session_eval_raw(mut client, sess.cdp_session_id, "window.location.href", 3000u64)?
 
     // Step 2: Fetch username + password strictly in Blood memory via op CLI
     let op_bin = match find_op_binary() {
@@ -464,6 +539,7 @@ pub fn session_blind_login(
             sess.cdp_session_id,
             grant.user_selector,
             "input[type='email'], input[name*='user' i], input[name*='email' i], input[autocomplete='username'], input[type='text']",
+            false,
         )?
         if !user_ok {
             fail berr("login_field_missing", "username input field not found on page")
@@ -476,6 +552,7 @@ pub fn session_blind_login(
         sess.cdp_session_id,
         grant.pass_selector,
         "input[type='password']",
+        true,
     )?
     if !pass_ok {
         fail berr("login_field_missing", "password input field not found on page")
@@ -486,34 +563,188 @@ pub fn session_blind_login(
     zeroize_bytes(mut user_buf)
     zeroize_bytes(mut pass_buf)
 
-    // Lock session BEFORE submitting so post-login console/network/eval are strictly protected
+    // Lock session BEFORE submitting so post-login console/network/eval/screenshots are strictly protected
     sess.blind_locked = true
 
-    // Click submit or press Enter
-    let submit_sel = if !grant.submit_selector.is_empty() {
-        grant.submit_selector.clone()
-    } else {
-        "button[type='submit'], input[type='submit'], form button"
-    }
-    let submit_js = "(() => { const el = document.querySelector(${json_quote(submit_sel)}); if (!el) return '0'; el.click(); return '1'; })()"
-    let clicked = session_eval_raw(mut client, sess.cdp_session_id, submit_js, 5000u64)?
-    if clicked != "1" {
-        session_press(mut client, mut sess, "Enter")?
+    // Record network baseline before submit so we only evaluate post-submit auth responses
+    client.drain_events(20u64)?
+    let net_before = client.get_network(sess.cdp_session_id).len()
+
+    // Step 4: Smart submit selection (never blindly clicks "Show password")
+    click_login_submit_or_enter(mut client, mut sess, grant.submit_selector, grant.pass_selector)?
+
+    // Step 5: Mandatory Login Proof (wait up to 5000ms)
+    let verify_start_ns = std.sys.Clock.now()
+    let verify_deadline_ns = verify_start_ns + 5000u64 * 1000000u64
+    let verified = false
+
+    let proof_js = "(() => {
+      function isVis(el) {
+        if (!el) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      const curUrl = window.location.href;
+      const preUrl = ${json_quote(pre_url)};
+      const urlChanged = curUrl !== preUrl;
+      const pws = Array.from(document.querySelectorAll('input[type=\"password\"], input[data-bview-pw=\"1\"]'));
+      let anyPwVis = false;
+      for (const p of pws) { if (isVis(p)) { anyPwVis = true; break; } }
+      const pwGone = !anyPwVis;
+      const expSel = ${json_quote(expect_selector)};
+      let expOk = false;
+      if (expSel) {
+        const ex = document.querySelector(expSel);
+        if (ex && isVis(ex)) expOk = true;
+      }
+      const errRe = /invalid|wrong\\s*password|incorrect|login[_\\s-]*failed|unauthorized|authentication\\s*failed|bad\\s*credentials/i;
+      let hasErr = false;
+      const errEls = document.querySelectorAll('[role=\"alert\"], .error, .alert-danger, .alert-error, [data-error], .login-error, #auth-status, #login-error');
+      for (const el of errEls) {
+        if (!isVis(el)) continue;
+        const txt = (el.innerText || el.textContent || '').trim();
+        if (errRe.test(txt)) { hasErr = true; break; }
+      }
+      return (urlChanged ? '1' : '0') + (pwGone ? '1' : '0') + (expOk ? '1' : '0') + (hasErr ? '1' : '0');
+    })()"
+
+    while std.sys.Clock.now() < verify_deadline_ns {
+        client.drain_events(80u64)?
+        let flags = match try { session_eval_raw(mut client, sess.cdp_session_id, proof_js, 2000u64)? } {
+            .Ok(v) => v,
+            .Err(_) => "0000",
+        }
+        let url_changed = flags.len() >= 1u64 && flags.byte(0u64) == 49u8
+        let pw_gone = flags.len() >= 2u64 && flags.byte(1u64) == 49u8
+        let exp_ok = flags.len() >= 3u64 && flags.byte(2u64) == 49u8
+        let has_err_alert = flags.len() >= 4u64 && flags.byte(3u64) == 49u8
+
+        let net_all = client.get_network(sess.cdp_session_id)
+        let saw_auth_200 = false
+        let saw_auth_401 = false
+        let ni: u64 = net_before
+        while ni < net_all.len() {
+            let entry = net_all[ni]
+            let is_post_or_auth = entry.method == "POST" || is_auth_endpoint_url(entry.url)
+            if is_post_or_auth {
+                if entry.status >= 200i64 && entry.status < 300i64 {
+                    saw_auth_200 = true
+                } else if entry.status == 401i64 || entry.status == 403i64 {
+                    saw_auth_401 = true
+                }
+            }
+            ni = ni + 1u64
+        }
+
+        let proof_passed = if !expect_selector.is_empty() {
+            exp_ok && !has_err_alert && !saw_auth_401
+        } else {
+            (url_changed || pw_gone || saw_auth_200) && !has_err_alert && !saw_auth_401
+        }
+        if proof_passed {
+            verified = true
+            break
+        }
+
+        let waited_ms = (std.sys.Clock.now() - verify_start_ns) / 1000000u64
+        if (saw_auth_401 || has_err_alert) && client.in_flight_count(sess.cdp_session_id) == 0u64 && waited_ms >= 300u64 {
+            break
+        }
     }
 
-    // Brief settle for auth POST / cookie set / redirect
-    client.drain_events(250u64)?
+    if !verified {
+        // Immediately clear password field value and ensure type="password"
+        match try { session_eval_raw(mut client, sess.cdp_session_id, clear_password_fields_js(), 3000u64)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        sess.last_used_ms = now_ms()
+        return BlindLoginReport {
+            ok: false,
+            logged_in: false,
+            reason: "login_not_verified",
+            grant: grant_alias.clone(),
+            origin: live_origin,
+            session_id: sess.session_id.clone(),
+            blind_locked: true,
+            elapsed_ms: timer.elapsed_ms(),
+        }
+    }
+
+    // Clear stale pre-login network/console errors automatically right after successful login!
+    client.clear_events(sess.cdp_session_id)
+    if try { session_eval_raw(mut client, sess.cdp_session_id, "window.location.href", 2000u64)? } is .Ok(cur_u) {
+        if !cur_u.is_empty() {
+            sess.url = cur_u
+        }
+    }
     sess.last_used_ms = now_ms()
 
     BlindLoginReport {
         ok: true,
         logged_in: true,
+        reason: "",
         grant: grant_alias.clone(),
         origin: live_origin,
         session_id: sess.session_id.clone(),
         blind_locked: true,
         elapsed_ms: timer.elapsed_ms(),
     }
+}
+
+pub fn session_blind_login(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    grant_alias: str,
+    config_override: str,
+) -> BlindLoginReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    session_blind_login_opts(mut client, mut sess, grant_alias, config_override, "")?
+}
+
+// Pure-RAM Cookie header extractor for signed-in `bview load --session <id>`
+// Never logs or returns secrets to callers; caller MUST zeroize returned Bytes buffer.
+pub fn extract_session_cookie_header_bytes(
+    mut client: CdpClient,
+    cdp_sid: str,
+    target_url: str,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let params = if target_url.is_empty() {
+        "{}"
+    } else {
+        "{\"urls\":[${json_quote(target_url)}]}"
+    }
+    let resp = client.call(cdp_sid, "Network.getCookies", params, 5000u64)?
+    let raw_b = std.bytes.Bytes.with_capacity(resp.len())
+    raw_b.push_str(resp)
+    defer zeroize_bytes(mut raw_b)
+
+    let out = std.bytes.Bytes.new()
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    if cur_opt_field(cur, "cookies") is .Some(arr_c) {
+        let iter = arr_c
+        let first = true
+        while true {
+            let el_opt: Option<std.json.Cursor> = match try { iter.next_elem()? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            let .Some(el) = el_opt else { break }
+            let cname = cur_str_or(el, "name", "")
+            let cval = cur_str_or(el, "value", "")
+            if !cname.is_empty() {
+                if !first {
+                    out.push_str("; ")
+                }
+                first = false
+                out.push_str(cname)
+                out.push_byte(61u8)
+                out.push_str(cval)
+            }
+        }
+    }
+    out
 }
 
 // Guard for `bview eval` on blind_locked sessions

@@ -614,6 +614,37 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: LOAD_401_PROBE_HTML })
     } else if target == "/api/ui/auth/me" {
         send_http_response(conn, FixtureResp { status: "401 Unauthorized", content_type: "application/json", extra_headers: "", body: "{\"authenticated\":false}" })
+    } else if target == "/login-show-first" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: LOGIN_SHOW_FIRST_HTML })
+    } else if target == "/delayed-spa" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: DELAYED_SPA_HTML })
+    } else if target == "/endless-spinner" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: ENDLESS_SPINNER_HTML })
+    } else if target == "/empty-img-and-row" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: EMPTY_IMG_AND_ROW_HTML })
+    } else if target == "/zero-fp-and-grouping" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: build_zero_fp_and_grouping_html() })
+    } else if target == "/valid-thumb.png" {
+        let png = tiny_valid_png_bytes()
+        send_http_bytes_response(conn, "200 OK", "image/png", png.view_of())
+    } else if target == "/session-4vp" {
+        let is_auth = req_str.contains("bview_auth=valid_session_tok_8842")
+        let html = if is_auth { SESSION_4VP_AUTH_HTML } else { "<!doctype html><html><body>UNAUTHORIZED</body></html>" }
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/audit-p1" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0;padding:16px'><h1>Audit Page 1 Clean</h1><button style='width:120px;height:36px'>Home</button></body></html>" })
+    } else if target == "/audit-p2" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0;padding:16px'><h1>Audit Page 2</h1><button id='audit-clip-btn' style='width:44px;height:32px;overflow:hidden;white-space:nowrap'>Extremely Long Audit Button Text</button></body></html>" })
+    } else if target == "/audit-p3" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0;padding:16px'><h1>Audit Page 3 Clean</h1><p>All good.</p></body></html>" })
+    } else if target == "/api/auth-only" {
+        if req_str.contains("bview_auth=valid_session_tok_8842") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"secret_data\":\"ok\"}" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "401 Unauthorized", content_type: "application/json", extra_headers: "", body: "{\"error\":\"unauthorized\"}" })
+        }
+    } else if target == "/readonly-page" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: READONLY_PAGE_HTML })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -805,7 +836,7 @@ fn check_2_planted_15_bugs_5_traps_zero_fp(
 fn check_3_token_compression_95pct(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let client_res = try { CdpClient.connect(ws_url, 5000u64)? }
     let client = match move client_res {
@@ -843,11 +874,14 @@ fn check_3_token_compression_95pct(
     let elapsed = t.elapsed_ms()
     match move flow_res {
         .Ok((map_rep, chk_rep)) => {
+            let actual_map_json_bytes = std.json.encode(map_rep).len()
             let passed = map_rep.raw_dom_bytes >= 40000u64
                 && map_rep.bytes_saved_pct >= 95.0
                 && chk_rep.bytes_saved_pct >= 95.0
-                && map_rep.elements.len() >= 10u64
-            let detail = "raw=${map_rep.raw_dom_bytes}B map=${map_rep.compact_bytes}B (-${map_rep.bytes_saved_pct}%), check=${chk_rep.compact_bytes}B (-${chk_rep.bytes_saved_pct}%), refs=${map_rep.elements.len()}"
+                && map_rep.ref_count >= 10u64
+                && map_rep.elements.is_empty()
+                && actual_map_json_bytes <= map_rep.compact_bytes + 32u64
+            let detail = "raw=${map_rep.raw_dom_bytes}B map=${map_rep.compact_bytes}B (-${map_rep.bytes_saved_pct}%), check=${chk_rep.compact_bytes}B (-${chk_rep.bytes_saved_pct}%), refs=${map_rep.ref_count}"
             TortureCaseResult {
                 name: "token_compression_95pct",
                 passed,
@@ -888,7 +922,7 @@ fn check_4_interactive_flow_and_mcp(
 
     let part_a = try {
         session_navigate(mut client, mut sess, "${base_url}/interactive-form", 8000u64)?
-        let m = session_map(mut client, mut sess)?
+        let m = session_map_opts(mut client, mut sess, true)?
         let input_ref: u64 = 0u64
         let btn_ref: u64 = 0u64
         for el in m.elements {
@@ -1005,7 +1039,7 @@ fn check_4_interactive_flow_and_mcp(
 fn check_5_killswitch_and_secret_redaction(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let self_bin = match try { std.sys.Process.self_path()? } {
         .Ok(p) => p,
@@ -2174,6 +2208,712 @@ fn check_11_field_regressions_8_fixes(
     }
 }
 
+const LOGIN_SHOW_FIRST_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Enterprise Sign In</title>
+<style>
+  body { margin: 0; padding: 24px; font-family: sans-serif; background: #fff; }
+  form { display: flex; flex-direction: column; gap: 10px; max-width: 300px; }
+  input { padding: 8px; width: 260px; height: 38px; border: 1px solid #cbd5e1; }
+  button { padding: 8px 12px; }
+  #login-err { display: none; color: #b91c1c; padding: 6px; }
+</style>
+</head>
+<body>
+  <h1>Enterprise Portal</h1>
+  <form id="ent-form">
+    <input id="ent-user" name="email" type="email" placeholder="Work Email">
+    <div style="display:flex;gap:6px;align-items:center">
+      <input id="ent-pass" name="password" type="password" placeholder="Password">
+      <button id="btn-show-pw" type="button">Show password</button>
+    </div>
+    <button id="btn-sign-in" type="submit">Sign in</button>
+  </form>
+  <div id="login-err" role="alert"></div>
+  <div id="portal-state">LOCKED</div>
+  <script>
+    // Pre-login 401 auth probe (must be cleared automatically right after valid login!)
+    fetch("/api/ui/auth/me").catch(function() {});
+    var showClicks = 0;
+    document.getElementById("btn-show-pw").addEventListener("click", function() {
+      showClicks++;
+      window.__showClicked = showClicks;
+      var pw = document.getElementById("ent-pass");
+      pw.type = pw.type === "password" ? "text" : "password";
+    });
+    document.getElementById("ent-form").addEventListener("submit", async function(ev) {
+      ev.preventDefault();
+      var u = document.getElementById("ent-user").value;
+      var p = document.getElementById("ent-pass").value;
+      var r = await fetch("/api/auth-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user: u, pass: p })
+      });
+      if (r.ok) {
+        document.getElementById("ent-form").style.display = "none";
+        document.getElementById("login-err").style.display = "none";
+        document.getElementById("portal-state").textContent = "UNLOCKED:" + u;
+      } else {
+        var e = document.getElementById("login-err");
+        e.textContent = "Invalid password — authentication failed";
+        e.style.display = "block";
+      }
+    });
+  </script>
+</body>
+</html>"##
+
+const DELAYED_SPA_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Delayed Async SPA</title>
+<style>
+  body { margin: 0; padding: 24px; font-family: sans-serif; }
+  .spinner { padding: 12px; background: #f1f5f9; width: 160px; }
+</style>
+</head>
+<body>
+  <div id="app-root"><div id="loader" class="spinner" aria-busy="true">Loading…</div></div>
+  <script>
+    setTimeout(function() {
+      document.getElementById("app-root").innerHTML = "<main id='loaded-content'><h1>Dashboard Ready</h1><button id='ok-btn' style='width:140px;height:36px'>Continue</button></main>";
+    }, 1200);
+  </script>
+</body>
+</html>"##
+
+const ENDLESS_SPINNER_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Endless Stuck Spinner</title>
+<style>
+  body { margin: 0; padding: 24px; font-family: sans-serif; }
+  .spinner { padding: 16px; background: #fee2e2; width: 180px; height: 48px; }
+</style>
+</head>
+<body>
+  <div id="forever-spin" class="spinner" aria-busy="true">Loading…</div>
+</body>
+</html>"##
+
+const EMPTY_IMG_AND_ROW_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Empty Image and Misaligned Row</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font-family: sans-serif; }
+  .thumbs { display: flex; gap: 16px; margin-bottom: 24px; }
+  #empty-thumb { width: 120px; height: 90px; display: block; border: 1px solid #cbd5e1; }
+  #broken-thumb { width: 120px; height: 90px; display: block; }
+  #card-row { display: flex; gap: 16px; align-items: flex-start; }
+  .tile { width: 150px; height: 110px; background: #e2e8f0; padding: 12px; }
+  #card-drift { margin-top: 16px; height: 134px; }
+</style>
+</head>
+<body>
+  <div class="thumbs">
+    <img id="empty-thumb" src="" alt="Empty Thumbnail">
+    <img id="broken-thumb" src="/broken-img.png" alt="Broken Thumbnail">
+  </div>
+  <div id="card-row">
+    <div class="tile" id="card-1">Card 1</div>
+    <div class="tile" id="card-2">Card 2</div>
+    <div class="tile" id="card-drift">Card 3 Drifted</div>
+  </div>
+</body>
+</html>"##
+
+fn build_zero_fp_and_grouping_html() -> str {
+    let b = std.bytes.Bytes.with_capacity(16384u64)
+    b.push_str("<!doctype html><html><head><meta charset='utf-8'><title>Zero-FP & Grouping</title><style>")
+    b.push_str("*{box-sizing:border-box}body{margin:0;padding:16px;font-family:sans-serif}")
+    b.push_str(".sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}")
+    b.push_str(".vh-clip{position:absolute;width:2px;height:2px;overflow:hidden;clip-path:inset(50%)}")
+    b.push_str(".cb-grid{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}")
+    b.push_str(".cb-wrap{position:relative;display:inline-flex;align-items:center;width:44px;height:28px}")
+    b.push_str(".cb-wrap input[type=checkbox]{width:18px;height:18px;margin:0;z-index:1}")
+    b.push_str(".cb-wrap .cb-hit{position:absolute;left:0;top:0;width:44px;height:28px;z-index:2;background:transparent;border:0}")
+    b.push_str(".media-row{display:flex;gap:12px;margin-bottom:14px}")
+    b.push_str(".media-card{position:relative;width:160px;height:120px;border:1px solid #cbd5e1}")
+    b.push_str(".media-card a.card-link{display:block;width:160px;height:120px}")
+    b.push_str(".media-card img{width:160px;height:120px;display:block}")
+    b.push_str(".ov-compare{position:absolute;top:6px;left:6px;width:64px;height:24px;z-index:5}")
+    b.push_str(".ov-drag{position:absolute;top:6px;right:6px;width:48px;height:24px;z-index:5}")
+    b.push_str(".scroll-box{width:300px;height:60px;overflow-y:auto;border:1px solid #94a3b8;margin-bottom:14px}")
+    b.push_str(".scroll-spacer{height:240px}")
+    b.push_str("#clipped-list{list-style:none;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:6px}")
+    b.push_str(".clip-item-btn{width:46px;height:28px;overflow:hidden;white-space:nowrap;text-overflow:clip}")
+    b.push_str("</style></head><body>")
+    // 1. 25 custom checkboxes with enlarged overlapping click-area labels/buttons
+    b.push_str("<div class='cb-grid'>")
+    let i: u64 = 0u64
+    while i < 25u64 {
+        b.push_str("<label class='cb-wrap'><input type='checkbox' id='cb-${i}'><span class='sr-only'>Screen reader option number ${i} with very long hidden text</span></label>")
+        i = i + 1u64
+    }
+    b.push_str("</div>")
+    // 2. Extra 1x1 sr-only & clip-path:inset(50%) screen-reader text
+    b.push_str("<span class='sr-only'>Very long accessibility navigation announcement text</span>")
+    b.push_str("<span class='vh-clip'>Visually hidden clip-path inset 50 percent text</span>")
+    // 3. Overlay compare/drag buttons on thumbnail cards
+    b.push_str("<div class='media-row'>")
+    let m: u64 = 0u64
+    while m < 3u64 {
+        b.push_str("<div class='media-card'><a class='card-link' href='#photo-${m}'><img src='/valid-thumb.png' alt='Thumb ${m}'></a><button class='ov-compare' type='button'>Compare</button><button class='ov-drag' type='button'>Drag</button></div>")
+        m = m + 1u64
+    }
+    b.push_str("</div>")
+    // 4. Scrolled-out-of-view clipped elements inside an overflow-y:auto container
+    b.push_str("<div class='scroll-box'><div style='height:30px'>Visible top</div><div class='scroll-spacer'></div><button id='offscreen-clipped' style='width:30px;overflow:hidden;white-space:nowrap'>Hidden Below Fold Clipped Button Text</button></div>")
+    // 5. PLUS 10 genuinely clipped list items (must be caught and grouped into 1 GroupedBug with count=10!)
+    b.push_str("<ul id='clipped-list'>")
+    let c: u64 = 0u64
+    while c < 10u64 {
+        b.push_str("<li><button class='clip-item-btn' type='button'>Extremely Long Clipped List Row Action ${c}</button></li>")
+        c = c + 1u64
+    }
+    b.push_str("</ul></body></html>")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+const SESSION_4VP_AUTH_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Authenticated 4-Viewport QA</title>
+<style>
+  body { margin: 0; padding: 80px; background: #ffffff; font-family: sans-serif; }
+  #signed-in-clip {
+    width: 60px; height: 34px; overflow: hidden; white-space: nowrap;
+    background: #ffffff; color: #0f172a; border: 1px solid #94a3b8;
+  }
+</style>
+</head>
+<body>
+  <h1>Authenticated Workspace</h1>
+  <button id="signed-in-clip">Very Long Authenticated Action Label</button>
+</body>
+</html>"##
+
+const READONLY_PAGE_HTML: str = r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Read-Only Guard</title></head>
+<body style="margin:0;padding:24px;font-family:sans-serif">
+  <button id="btn-delete" type="button" onclick="window.__delCount=(window.__delCount||0)+1">Delete Account</button>
+  <button id="btn-view" type="button" onclick="window.__viewCount=(window.__viewCount||0)+1">View Profile</button>
+</body>
+</html>"##
+
+// Check 12: Form with "Show password" button FIRST before "Sign in" + wrong-password proof & screenshot masking + valid login clears pre-login 401
+fn check_12_login_show_button_and_wrong_password(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s4-login")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "login_show_button_and_wrong_password", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "login_show_button_and_wrong_password", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    let stub_op = std.path.join(tmp_dir, "op-s4.sh")
+    let stub_script = "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then\n  case \"$2\" in\n    */Bad/username) printf 'alice@example.com' ;;\n    */Bad/password) printf 'WRONG_PASS_12345' ;;\n    */Good/username) printf 'alice@example.com' ;;\n    */Good/password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n    *) exit 1 ;;\n  esac\nelse\n  exit 1\nfi\n"
+    let toml_path = std.path.join(tmp_dir, "vault-s4.toml")
+    // Intentionally omit submit_selector so smart submit button selection MUST skip "Show password" and click "Sign in"!
+    let toml_body = "[grants.bad]\nop_item = \"op://Dev/Bad\"\nallowed_origins = [\"${base_url}\"]\n\n[grants.good]\nop_item = \"op://Dev/Good\"\nallowed_origins = [\"${base_url}\"]\n"
+
+    let setup_ok = match try {
+        try {
+            std.sys.write_text(stub_op, stub_script)?
+            std.sys.write_text(toml_path, toml_body)?
+        } catch {
+            e => fail berr("s4_setup", "write failed: ${e.path}")
+        }
+        set_path_mode(stub_op, 0o700u32)?
+        set_path_mode(toml_path, 0o600u32)?
+        true
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !setup_ok {
+        return TortureCaseResult { name: "login_show_button_and_wrong_password", passed: false, elapsed_ms: t.elapsed_ms(), detail: "fixture setup failed" }
+    }
+
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OP_BIN" && pair.0 != "BVIEW_VAULT_ALLOWLIST" && pair.0 != "BVIEW_OFF" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_OP_BIN=${stub_op}")
+    env_list.push("BVIEW_VAULT_ALLOWLIST=${toml_path}")
+
+    let (up_code, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+    if up_code != 0u8 {
+        return TortureCaseResult { name: "login_show_button_and_wrong_password", passed: false, elapsed_ms: t.elapsed_ms(), detail: "daemon up failed" }
+    }
+
+    // 1. Open /login-show-first and test WRONG password
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/login-show-first", "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (bad_code, bad_out, _) = run_bview_cli(self_bin, ["login", "--grant", "bad", "--session", "s4-auth", "--config", toml_path.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    let bad_rejected = bad_code != 0u8
+        && bad_out.contains("\"ok\":false")
+        && bad_out.contains("\"logged_in\":false")
+        && bad_out.contains("login_not_verified")
+
+    // Verify "Show password" was NOT clicked, password input type === "password", and value was cleared!
+    let (_, type_out, _) = run_bview_cli(self_bin, ["eval", "document.getElementById('ent-pass').type + '|' + (window.__showClicked || 0)", "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let show_not_clicked = type_out.contains("password|0")
+    let (_, pw_len_out, _) = run_bview_cli(self_bin, ["eval", "document.getElementById('ent-pass').matches(':placeholder-shown') ? 'CLEARED' : 'NONEMPTY'", "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let pw_cleared = pw_len_out.contains("CLEARED")
+
+    // Verify screenshot on blind_locked session paints solid dark redaction rectangle over password box!
+    let shot_path = std.path.join(tmp_dir, "pw-masked.png")
+    let (sh_code, _, _) = run_bview_cli(self_bin, ["screenshot", shot_path.clone(), "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let redacted_px: u64 = if sh_code == 0u8 {
+        match try { std.sys.Fs.read(shot_path)? } {
+            .Ok(b) => match try { png_decode(b.view_of())? } {
+                .Ok(img) => count_redacted_pixels(img),
+                .Err(_) => 0u64,
+            },
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let shot_masked_ok = redacted_px >= 1000u64
+
+    // 2. Now run VALID login on same page -> clicks "Sign in", verifies login, clears pre-login 401!
+    let (good_code, good_out, _) = run_bview_cli(self_bin, ["login", "--grant", "good", "--session", "s4-auth", "--config", toml_path.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    let good_ok = good_code == 0u8 && good_out.contains("\"ok\":true") && good_out.contains("\"logged_in\":true")
+    let (_, state_out, _) = run_bview_cli(self_bin, ["eval", "document.getElementById('portal-state').textContent + '|' + (window.__showClicked || 0)", "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let unlocked_ok = state_out.contains("UNLOCKED:alice@example.com|0")
+    let (_, net_out, _) = run_bview_cli(self_bin, ["network", "--session", "s4-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let pre_401_cleared = !net_out.contains("401") && !net_out.contains("/api/ui/auth/me")
+
+    let elapsed = t.elapsed_ms()
+    let passed = bad_rejected && show_not_clicked && pw_cleared && shot_masked_ok && good_ok && unlocked_ok && pre_401_cleared
+    let detail = if passed {
+        "Show-password skipped (clicks=0) | wrong-pw -> logged_in=false + cleared + screenshot masked (${redacted_px}px) | valid login -> logged_in=true + pre-login 401 cleared"
+    } else {
+        "bad=${bad_rejected} no_show=${show_not_clicked} cleared=${pw_cleared} masked=${shot_masked_ok}(${redacted_px}px) good=${good_ok} unlocked=${unlocked_ok} cleared401=${pre_401_cleared}"
+    }
+    TortureCaseResult {
+        name: "login_show_button_and_wrong_password",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 13: Delayed 1200ms async SPA settle passes ready=true; endless spinner fails ready=false STUCK_LOADING
+fn check_13_delayed_load_settle_and_stuck_spinner(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+
+    // 1. Delayed 1200ms "Loading..." -> Dashboard Ready (settle_ms=3000 MUST wait and pass ready=true!)
+    let t1 = std.time.Timer.start()
+    let delayed_res = try {
+        run_check_multi_viewport_settled(ws_url, "${base_url}/delayed-spa", [viewport_desktop()], 8000u64, 3000u64, "")?
+    }
+    let delayed_ms = t1.elapsed_ms()
+    let delayed_ok = match move delayed_res {
+        .Ok(rep) => rep.ok && rep.ready && rep.status == "ok" && rep.summary.total_bugs == 0u64 && delayed_ms >= 1150u64,
+        .Err(_) => false,
+    }
+
+    // 2. Smarter wait test: --gone-text "Loading…" + --text "Dashboard Ready"
+    let wait_smart_ok = false
+    if try { CdpClient.connect(ws_url, 5000u64)? } is .Ok(c) {
+        if try { session_create(mut c, "smart-wait-t13", viewport_desktop())? } is .Ok(s) {
+            let nav_ok = try { session_navigate_settled(mut c, mut s, "${base_url}/delayed-spa", 8000u64, 0u64)? }.is_ok()
+            if nav_ok {
+                let w_res = try {
+                    session_wait_opts(mut c, mut s, WaitOptions {
+                        selector_or_ms: "",
+                        text: "Dashboard Ready",
+                        gone_text: "Loading…",
+                        gone_selector: ".spinner",
+                        url_contains: "/delayed-spa",
+                        timeout_ms: 4000u64,
+                    })?
+                }
+                wait_smart_ok = w_res.is_ok()
+            }
+            session_close(mut c, s)
+        }
+        CdpClient.close(move c)
+    }
+
+    // 3. Endless spinner (settle_ms=800 MUST fail with ready=false, status="not_ready", STUCK_LOADING!)
+    let t2 = std.time.Timer.start()
+    let stuck_res = try {
+        run_check_multi_viewport_settled(ws_url, "${base_url}/endless-spinner", [viewport_desktop()], 8000u64, 800u64, "")?
+    }
+    let stuck_ms = t2.elapsed_ms()
+    let stuck_ok = match move stuck_res {
+        .Ok(rep) => !rep.ok && !rep.ready && rep.status == "not_ready" && rep.summary.stuck_loading >= 1u64 && stuck_ms >= 750u64,
+        .Err(_) => false,
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = delayed_ok && wait_smart_ok && stuck_ok
+    let detail = if passed {
+        "delayed 1200ms SPA settled ready=true in ${delayed_ms}ms | smart wait (--gone-text/--text/--gone-selector/--url-contains) OK | endless spinner caught ready=false STUCK_LOADING in ${stuck_ms}ms"
+    } else {
+        "delayed_ok=${delayed_ok}(${delayed_ms}ms) wait_smart=${wait_smart_ok} stuck_ok=${stuck_ok}(${stuck_ms}ms)"
+    }
+    TortureCaseResult {
+        name: "delayed_load_settle_and_stuck_spinner",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 14: Empty/broken thumbnail + misaligned sibling card row -> both caught cleanly
+fn check_14_empty_image_and_row_misalignment(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let res = try {
+        run_check_multi_viewport(ws_url, "${base_url}/empty-img-and-row", [viewport_desktop()], 8000u64)?
+    }
+    let elapsed = t.elapsed_ms()
+    match move res {
+        .Ok(rep) => {
+            let has_empty = rep.summary.empty_image >= 1u64
+            let has_broken = rep.summary.broken_image >= 1u64
+            let has_row = rep.summary.row_misalignment >= 1u64
+            let caught_drift_sel = false
+            for b in rep.bugs {
+                if b.kind == "ROW_MISALIGNMENT" && b.selector.contains("card-drift") {
+                    caught_drift_sel = true
+                }
+            }
+            let passed = !rep.ok && has_empty && has_broken && has_row && caught_drift_sel
+            let detail = if passed {
+                "caught EMPTY_IMAGE=${rep.summary.empty_image}, BROKEN_IMAGE=${rep.summary.broken_image}, ROW_MISALIGNMENT=${rep.summary.row_misalignment} (#card-drift)"
+            } else {
+                "empty=${rep.summary.empty_image} broken=${rep.summary.broken_image} row=${rep.summary.row_misalignment} drift_sel=${caught_drift_sel}"
+            }
+            TortureCaseResult { name: "empty_image_and_row_misalignment", passed, elapsed_ms: elapsed, detail }
+        },
+        .Err(e) => TortureCaseResult { name: "empty_image_and_row_misalignment", passed: false, elapsed_ms: elapsed, detail: e.message },
+    }
+}
+
+// Check 15: 25 custom checkboxes + sr-only + overlay buttons + scrolled-out-of-view = 0 FP, PLUS 10 clipped items grouped into 1 finding (count=10)
+fn check_15_zero_fp_checkboxes_sr_only_overlay_and_grouping(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let res = try {
+        run_check_multi_viewport(ws_url, "${base_url}/zero-fp-and-grouping", [viewport_desktop()], 8000u64)?
+    }
+    let elapsed = t.elapsed_ms()
+    match move res {
+        .Ok(rep) => {
+            let fp_count: u64 = 0u64
+            for b in rep.bugs {
+                if b.kind != "CLIPPED" || b.selector.contains("offscreen") || b.selector.contains("cb-") || b.selector.contains("sr-only") || b.selector.contains("ov-") {
+                    fp_count = fp_count + 1u64
+                }
+            }
+            let exact_10 = rep.summary.total_bugs == 10u64 && rep.summary.clipped == 10u64
+            let grouped_1 = rep.grouped_bugs.len() == 1u64
+                && rep.grouped_bugs[0].kind == "CLIPPED"
+                && rep.grouped_bugs[0].count == 10u64
+            let passed = fp_count == 0u64 && exact_10 && grouped_1
+            let detail = if passed {
+                "0 false alarms across 25 checkboxes + sr-only + overlay buttons + offscreen items | 10 clipped rows -> 1 grouped finding (count=${rep.grouped_bugs[0].count})"
+            } else {
+                "total=${rep.summary.total_bugs} clipped=${rep.summary.clipped} fp=${fp_count} groups=${rep.grouped_bugs.len()}"
+            }
+            TortureCaseResult { name: "25_custom_checkboxes_sr_only_overlay_zero_fp_and_grouping", passed, elapsed_ms: elapsed, detail }
+        },
+        .Err(e) => TortureCaseResult { name: "25_custom_checkboxes_sr_only_overlay_zero_fp_and_grouping", passed: false, elapsed_ms: elapsed, detail: e.message },
+    }
+}
+
+// Check 16: Existing logged-in session checked across 4 viewports -> 4 viewport results + 4 callout-annotated PNGs + 4 clean PNGs
+fn check_16_existing_session_4_viewports_callout_annotations(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s4-4vp")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "existing_session_4_viewports_callout_annotations", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "existing_session_4_viewports_callout_annotations", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    let stub_op = std.path.join(tmp_dir, "op-4vp.sh")
+    let stub_script = "#!/bin/sh\ncase \"$2\" in\n  */username) printf 'alice@example.com' ;;\n  */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n  *) exit 1 ;;\nesac\n"
+    let toml_path = std.path.join(tmp_dir, "vault-4vp.toml")
+    let toml_body = "[grants.st]\nop_item = \"op://Dev/St\"\nallowed_origins = [\"${base_url}\"]\n"
+    let setup_ok = match try {
+        try {
+            std.sys.write_text(stub_op, stub_script)?
+            std.sys.write_text(toml_path, toml_body)?
+        } catch {
+            e => fail berr("setup", "${e.path}")
+        }
+        set_path_mode(stub_op, 0o700u32)?
+        set_path_mode(toml_path, 0o600u32)?
+        true
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !setup_ok {
+        return TortureCaseResult { name: "existing_session_4_viewports_callout_annotations", passed: false, elapsed_ms: t.elapsed_ms(), detail: "setup failed" }
+    }
+
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OP_BIN" && pair.0 != "BVIEW_VAULT_ALLOWLIST" && pair.0 != "BVIEW_OFF" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_OP_BIN=${stub_op}")
+    env_list.push("BVIEW_VAULT_ALLOWLIST=${toml_path}")
+
+    let (_, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/auth-login", "--session", "vp4", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (li_code, _, _) = run_bview_cli(self_bin, ["login", "--grant", "st", "--session", "vp4", "--config", toml_path.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, _, _) = run_bview_cli(self_bin, ["nav", "${base_url}/session-4vp", "--session", "vp4", "--state-dir", state_dir.clone(), "--json"], env_list)
+
+    let annot_base = std.path.join(tmp_dir, "sweep.png")
+    let (_, chk_out, _) = run_bview_cli(
+        self_bin,
+        ["check", "--session", "vp4", "--viewports", "1280x800,1440x900,1728x1117,1920x1080", "--annotate", annot_base, "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+
+    let vps_ok = false
+    let res4_ok = false
+    let annot4_ok = false
+    let clean4_ok = false
+    let total_crimson: u64 = 0u64
+    let clean_crimson: u64 = 0u64
+    let grouped_4vp = false
+
+    if try { std.json.decode<CheckReport>(chk_out.trim())? } is .Ok(rep) {
+        vps_ok = rep.viewports.len() == 4u64
+        res4_ok = rep.viewport_results.len() == 4u64
+        grouped_4vp = rep.grouped_bugs.len() == 1u64 && rep.grouped_bugs[0].viewports.len() == 4u64
+        let valid_annot: u64 = 0u64
+        for af in rep.annotated_files {
+            if try { std.sys.Fs.read(af)? } is .Ok(bytes) {
+                if try { png_decode(bytes.view_of())? } is .Ok(img) {
+                    let cr = count_crimson_pixels(img)
+                    if cr > 400u64 {
+                        valid_annot = valid_annot + 1u64
+                        total_crimson = total_crimson + cr
+                    }
+                }
+            }
+        }
+        let valid_clean: u64 = 0u64
+        for cf in rep.clean_files {
+            if try { std.sys.Fs.read(cf)? } is .Ok(bytes) {
+                if try { png_decode(bytes.view_of())? } is .Ok(img) {
+                    let cr = count_crimson_pixels(img)
+                    clean_crimson = clean_crimson + cr
+                    if cr == 0u64 {
+                        valid_clean = valid_clean + 1u64
+                    }
+                }
+            }
+        }
+        annot4_ok = rep.annotated_files.len() == 4u64 && valid_annot == 4u64
+        clean4_ok = rep.clean_files.len() == 4u64 && valid_clean == 4u64
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = li_code == 0u8 && vps_ok && res4_ok && annot4_ok && clean4_ok && grouped_4vp && clean_crimson == 0u64
+    let detail = if passed {
+        "logged-in session checked across 4 viewports (1280x800..1920x1080) -> 4 viewport_results, 4 callout PNGs (${total_crimson}px crimson), 4 clean PNGs (0px crimson), 1 grouped finding across 4 viewports"
+    } else {
+        "login=${li_code} vps=${vps_ok} res4=${res4_ok} annot4=${annot4_ok}(${total_crimson}px) clean4=${clean4_ok}(${clean_crimson}px) grp=${grouped_4vp}"
+    }
+    TortureCaseResult {
+        name: "existing_session_4_viewports_callout_annotations",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 17: Whole-site audit (3 pages x 2 viewports + baseline diff 0 new bugs) + signed-in load (200 vs 401, 0 leaks) + --read-only guard
+fn check_17_whole_site_audit_signed_in_load_and_readonly_guard(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s4-audit")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "whole_site_audit_signed_in_load_and_readonly_guard", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "whole_site_audit_signed_in_load_and_readonly_guard", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    let stub_op = std.path.join(tmp_dir, "op-aud.sh")
+    let stub_script = "#!/bin/sh\ncase \"$2\" in\n  */username) printf 'alice@example.com' ;;\n  */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n  *) exit 1 ;;\nesac\n"
+    let toml_path = std.path.join(tmp_dir, "vault-aud.toml")
+    let toml_body = "[grants.st]\nop_item = \"op://Dev/St\"\nallowed_origins = [\"${base_url}\"]\n"
+    let setup_ok = match try {
+        try {
+            std.sys.write_text(stub_op, stub_script)?
+            std.sys.write_text(toml_path, toml_body)?
+        } catch {
+            e => fail berr("setup", "${e.path}")
+        }
+        set_path_mode(stub_op, 0o700u32)?
+        set_path_mode(toml_path, 0o600u32)?
+        true
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !setup_ok {
+        return TortureCaseResult { name: "whole_site_audit_signed_in_load_and_readonly_guard", passed: false, elapsed_ms: t.elapsed_ms(), detail: "setup failed" }
+    }
+
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OP_BIN" && pair.0 != "BVIEW_VAULT_ALLOWLIST" && pair.0 != "BVIEW_OFF" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_OP_BIN=${stub_op}")
+    env_list.push("BVIEW_VAULT_ALLOWLIST=${toml_path}")
+
+    // 1. Whole-site audit: 3 pages x 2 viewports in 1 call + baseline diff showing 0 new bugs on repeat!
+    let urls_csv = "${base_url}/audit-p1,/audit-p2,/audit-p3"
+    let aud_annot = std.path.join(tmp_dir, "aud.png")
+    let (_, aud1_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", urls_csv.clone(), "--viewports", "1280x800,1440x900", "--annotate", aud_annot, "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let audit1_ok = false
+    if try { std.json.decode<AuditReport>(aud1_out.trim())? } is .Ok(ar1) {
+        audit1_ok = ar1.pages_checked == 3u64
+            && ar1.viewports.len() == 2u64
+            && ar1.summary.clipped == 2u64
+            && ar1.grouped_bugs.len() == 1u64
+            && ar1.annotated_files.len() == 6u64
+            && ar1.clean_files.len() == 6u64
+    }
+
+    let base_file = std.path.join(tmp_dir, "baseline.json")
+    let wrote_base = try { std.sys.write_text(base_file, aud1_out.trim())? }.is_ok()
+    let (aud2_code, aud2_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", urls_csv, "--viewports", "1280x800,1440x900", "--baseline", base_file, "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let audit_base_ok = false
+    if wrote_base && aud2_code == 0u8 {
+        if try { std.json.decode<AuditReport>(aud2_out.trim())? } is .Ok(ar2) {
+            audit_base_ok = ar2.ok && ar2.has_baseline && ar2.new_bugs.is_empty() && ar2.pages_checked == 3u64
+        }
+    }
+
+    // 2. Signed-in `bview load --session` vs unauthenticated `bview load` against /api/auth-only
+    let (_, unauth_out, _) = run_bview_cli(
+        self_bin,
+        ["load", "${base_url}/api/auth-only", "--users", "4", "--duration-ms", "200", "--json"],
+        env_list,
+    )
+    let unauth_401_ok = false
+    if try { std.json.decode<LoadReport>(unauth_out.trim())? } is .Ok(lr0) {
+        unauth_401_ok = lr0.status_401 >= 4u64 && lr0.status_4xx >= 4u64 && lr0.status_2xx == 0u64
+    }
+
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/auth-login", "--session", "load-auth", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (li_code, _, _) = run_bview_cli(self_bin, ["login", "--grant", "st", "--session", "load-auth", "--config", toml_path, "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (auth_load_code, auth_load_out, auth_load_err) = run_bview_cli(
+        self_bin,
+        ["load", "${base_url}/api/auth-only", "--session", "load-auth", "--users", "4", "--duration-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let signed_load_ok = false
+    let signed_2xx: u64 = 0u64
+    if li_code == 0u8 && auth_load_code == 0u8 {
+        if try { std.json.decode<LoadReport>(auth_load_out.trim())? } is .Ok(lr1) {
+            signed_2xx = lr1.status_2xx
+            signed_load_ok = lr1.ok && lr1.status_2xx >= 4u64 && lr1.status_401 == 0u64 && lr1.status_4xx == 0u64
+        }
+    }
+    let zero_cookie_leaks = !auth_load_out.contains("valid_session_tok_8842") && !auth_load_err.contains("valid_session_tok_8842")
+
+    // 3. Read-only QA guard blocks "Delete Account" while allowing "View Profile"
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/readonly-page", "--session", "ro-s", "--read-only", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (del_code, del_out, _) = run_bview_cli(self_bin, ["click", "#btn-delete", "--session", "ro-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (view_code, view_out, _) = run_bview_cli(self_bin, ["click", "#btn-view", "--session", "ro-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, cnt_out, _) = run_bview_cli(self_bin, ["eval", "(window.__delCount || 0) + '|' + (window.__viewCount || 0)", "--session", "ro-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let readonly_ok = del_code != 0u8
+        && del_out.contains("read_only_blocked")
+        && view_code == 0u8
+        && view_out.contains("\"clicked\":true")
+        && cnt_out.contains("0|1")
+
+    let elapsed = t.elapsed_ms()
+    let passed = audit1_ok && audit_base_ok && unauth_401_ok && signed_load_ok && zero_cookie_leaks && readonly_ok
+    let detail = if passed {
+        "audit 3x2 (6 annot + 6 clean PNGs, baseline 0 new_bugs) | signed-in load 200 OK (${signed_2xx} reqs, 0 401s vs unauth 401, 0 cookie leaks) | --read-only blocked Delete Account & allowed View Profile"
+    } else {
+        "audit1=${audit1_ok} base=${audit_base_ok} unauth401=${unauth_401_ok} signed=${signed_load_ok}(${signed_2xx}) leaks=${!zero_cookie_leaks} ro=${readonly_ok}"
+    }
+    TortureCaseResult {
+        name: "whole_site_audit_signed_in_load_and_readonly_guard",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -2224,6 +2964,12 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_9_zero_knowledge_blind_login_and_auth_clone(base_url))
         cases.push(check_10_live_watch_visual_regression())
         cases.push(check_11_field_regressions_8_fixes(ws_url, base_url))
+        cases.push(check_12_login_show_button_and_wrong_password(base_url))
+        cases.push(check_13_delayed_load_settle_and_stuck_spinner(ws_url, base_url))
+        cases.push(check_14_empty_image_and_row_misalignment(ws_url, base_url))
+        cases.push(check_15_zero_fp_checkboxes_sr_only_overlay_and_grouping(ws_url, base_url))
+        cases.push(check_16_existing_session_4_viewports_callout_annotations(base_url))
+        cases.push(check_17_whole_site_audit_signed_in_load_and_readonly_guard(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -2240,7 +2986,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 11u64,
+        ok: passed == total && total == 17u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

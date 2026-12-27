@@ -416,25 +416,288 @@ fn set_pixel_rgba(mut img: RgbaImage, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8
     img.pixels[idx + 3u64] = a
 }
 
-// Draw a crisp #F43F5E crimson rectangle border directly onto an RGBA framebuffer
-pub fn draw_crimson_rect(mut img: RgbaImage, rx: i64, ry: i64, rw: i64, rh: i64, thickness: i64) {
+// Draw a solid filled RGBA rectangle clipped to image bounds
+pub fn draw_filled_rect(
+    mut img: RgbaImage,
+    rx: i64,
+    ry: i64,
+    rw: i64,
+    rh: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let w = img.width.to_i64()
+    let h = img.height.to_i64()
+    if w <= 0i64 || h <= 0i64 || rw <= 0i64 || rh <= 0i64 {
+        return
+    }
+    let x0 = if rx < 0i64 { 0i64 } else { rx }
+    let y0 = if ry < 0i64 { 0i64 } else { ry }
+    let x1 = if rx + rw > w { w } else { rx + rw }
+    let y1 = if ry + rh > h { h } else { ry + rh }
+    let y: i64 = y0
+    while y < y1 {
+        let x: i64 = x0
+        while x < x1 {
+            set_pixel_rgba(mut img, x, y, r, g, b, a)
+            x = x + 1i64
+        }
+        y = y + 1i64
+    }
+}
+
+@derive(std.Json, Copy)
+pub struct RedactRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub const REDACT_R: u8 = 17u8
+pub const REDACT_G: u8 = 24u8
+pub const REDACT_B: u8 = 39u8
+
+// Paint solid dark redaction rectangles over any visible password input boxes before writing PNG
+pub fn redact_password_boxes_png(
+    png_bytes: [u8],
+    boxes: Vec<RedactRect>,
+    vp: ViewportSpec,
+    full_page: bool,
+) -> Vec<u8> fails { BviewError } {
+    if boxes.is_empty() {
+        let out: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        let i: u64 = 0u64
+        while i < png_bytes.len() {
+            out.push(png_bytes[i])
+            i = i + 1u64
+        }
+        return out
+    }
+    let img = png_decode(png_bytes)?
+    let sx: f64 = if vp.width > 0u64 {
+        img.width.to_f64() / vp.width.to_f64()
+    } else {
+        1.0
+    }
+    let sy: f64 = if full_page {
+        sx
+    } else if vp.height > 0u64 {
+        img.height.to_f64() / vp.height.to_f64()
+    } else {
+        sx
+    }
+    let pad: i64 = if sx >= 2.0 { 4i64 } else { 2i64 }
+    for rect in boxes {
+        if rect.w > 0.0 && rect.h > 0.0 {
+            let rx = (rect.x * sx).to_i64() - pad
+            let ry = (rect.y * sy).to_i64() - pad
+            let rw = (rect.w * sx).to_i64() + pad * 2i64
+            let rh = (rect.h * sy).to_i64() + pad * 2i64
+            draw_filled_rect(mut img, rx, ry, rw, rh, REDACT_R, REDACT_G, REDACT_B, 255u8)
+        }
+    }
+    png_encode(img)?
+}
+
+pub fn count_redacted_pixels(img: RgbaImage) -> u64 {
+    let cnt: u64 = 0u64
+    let pv = img.pixels.view_of()
+    let n = pv.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if pv[i] == REDACT_R && pv[i + 1u64] == REDACT_G && pv[i + 2u64] == REDACT_B {
+            cnt = cnt + 1u64
+        }
+        i = i + 4u64
+    }
+    cnt
+}
+
+// Pure-Blood 5x7 bitmap pixel font for crisp callout tags (#1 CLIP, #2 OVL, #3 IMG, #4 LOAD)
+fn glyph_5x7(ch: u8) -> [u8; 7] {
+    if ch == 35u8 { // '#'
+        [0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8]
+    } else if ch == 48u8 { // '0'
+        [0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8]
+    } else if ch == 49u8 { // '1'
+        [0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8]
+    } else if ch == 50u8 { // '2'
+        [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8]
+    } else if ch == 51u8 { // '3'
+        [0x1Fu8, 0x02u8, 0x04u8, 0x02u8, 0x01u8, 0x11u8, 0x0Eu8]
+    } else if ch == 52u8 { // '4'
+        [0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8]
+    } else if ch == 53u8 { // '5'
+        [0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8]
+    } else if ch == 54u8 { // '6'
+        [0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8]
+    } else if ch == 55u8 { // '7'
+        [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8]
+    } else if ch == 56u8 { // '8'
+        [0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8]
+    } else if ch == 57u8 { // '9'
+        [0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8]
+    } else if ch == 65u8 { // 'A'
+        [0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8]
+    } else if ch == 66u8 { // 'B'
+        [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8]
+    } else if ch == 67u8 { // 'C'
+        [0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8]
+    } else if ch == 68u8 { // 'D'
+        [0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8]
+    } else if ch == 69u8 { // 'E'
+        [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8]
+    } else if ch == 70u8 { // 'F'
+        [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8]
+    } else if ch == 71u8 { // 'G'
+        [0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8]
+    } else if ch == 72u8 { // 'H'
+        [0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8]
+    } else if ch == 73u8 { // 'I'
+        [0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8]
+    } else if ch == 74u8 { // 'J'
+        [0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8]
+    } else if ch == 75u8 { // 'K'
+        [0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8]
+    } else if ch == 76u8 { // 'L'
+        [0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8]
+    } else if ch == 77u8 { // 'M'
+        [0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8]
+    } else if ch == 78u8 { // 'N'
+        [0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8]
+    } else if ch == 79u8 { // 'O'
+        [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8]
+    } else if ch == 80u8 { // 'P'
+        [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8]
+    } else if ch == 81u8 { // 'Q'
+        [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8]
+    } else if ch == 82u8 { // 'R'
+        [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8]
+    } else if ch == 83u8 { // 'S'
+        [0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8]
+    } else if ch == 84u8 { // 'T'
+        [0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8]
+    } else if ch == 85u8 { // 'U'
+        [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8]
+    } else if ch == 86u8 { // 'V'
+        [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8]
+    } else if ch == 87u8 { // 'W'
+        [0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8]
+    } else if ch == 88u8 { // 'X'
+        [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8]
+    } else if ch == 89u8 { // 'Y'
+        [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8]
+    } else if ch == 90u8 { // 'Z'
+        [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8]
+    } else if ch == 45u8 { // '-'
+        [0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8]
+    } else if ch == 58u8 { // ':'
+        [0x00u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8, 0x04u8, 0x00u8]
+    } else { // space / fallback
+        [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    }
+}
+
+fn draw_text_5x7(
+    mut img: RgbaImage,
+    x0: i64,
+    y0: i64,
+    text: str,
+    scale: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    let sc = if scale < 1i64 { 1i64 } else { scale }
+    let n = text.len()
+    let ci: u64 = 0u64
+    let cx = x0
+    while ci < n {
+        let raw_ch = text.byte(ci)
+        let ch = if raw_ch >= 97u8 && raw_ch <= 122u8 { raw_ch - 32u8 } else { raw_ch }
+        let rows = glyph_5x7(ch)
+        let row: u64 = 0u64
+        while row < 7u64 {
+            let bits = rows[row]
+            let col: u64 = 0u64
+            while col < 5u64 {
+                let mask = (16u8 >> col.to_u8())
+                if (bits & mask) != 0u8 {
+                    draw_filled_rect(
+                        mut img,
+                        cx + col.to_i64() * sc,
+                        y0 + row.to_i64() * sc,
+                        sc,
+                        sc,
+                        r,
+                        g,
+                        b,
+                        255u8,
+                    )
+                }
+                col = col + 1u64
+            }
+            row = row + 1u64
+        }
+        cx = cx + 6i64 * sc
+        ci = ci + 1u64
+    }
+}
+
+fn draw_line_crimson(mut img: RgbaImage, x0: i64, y0: i64, x1: i64, y1: i64, thickness: i64) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let steps = if dx >= dy { dx } else { dy }
+    let th = if thickness < 1i64 { 1i64 } else { thickness }
+    if steps == 0i64 {
+        draw_filled_rect(mut img, x0, y0, th, th, CRIMSON_R, CRIMSON_G, CRIMSON_B, CRIMSON_A)
+        return
+    }
+    let i: i64 = 0i64
+    while i <= steps {
+        let px = x0 + ((x1 - x0) * i) / steps
+        let py = y0 + ((y1 - y0) * i) / steps
+        draw_filled_rect(mut img, px - th / 2i64, py - th / 2i64, th, th, CRIMSON_R, CRIMSON_G, CRIMSON_B, CRIMSON_A)
+        i = i + 1i64
+    }
+}
+
+// Draw a crisp #F43F5E crimson rectangle border strictly OUTSIDE the flagged element (+3px outward padding)
+// Returns the outer box bounds (ox0, oy0, ox1, oy1) for callout placement.
+pub fn draw_crimson_rect_outward(
+    mut img: RgbaImage,
+    rx: i64,
+    ry: i64,
+    rw: i64,
+    rh: i64,
+    thickness: i64,
+    pad: i64,
+) -> (i64, i64, i64, i64) {
     let w = img.width.to_i64()
     let h = img.height.to_i64()
     if w <= 0i64 || h <= 0i64 {
-        return
+        return (0i64, 0i64, 0i64, 0i64)
     }
     let th = if thickness < 1i64 { 2i64 } else { thickness }
-    // Expand by 2px padding so the border frames the element cleanly
-    let x0 = if rx - 2i64 < 0i64 { 0i64 } else { rx - 2i64 }
-    let y0 = if ry - 2i64 < 0i64 { 0i64 } else { ry - 2i64 }
+    let pd = if pad < 0i64 { 3i64 } else { pad }
     let eff_w = if rw < 4i64 { 16i64 } else { rw }
     let eff_h = if rh < 4i64 { 16i64 } else { rh }
-    let x1_raw = rx + eff_w + 1i64
-    let y1_raw = ry + eff_h + 1i64
-    let x1 = if x1_raw >= w { w - 1i64 } else { x1_raw }
-    let y1 = if y1_raw >= h { h - 1i64 } else { y1_raw }
+
+    // Inner clear margin is [rx - pd, rx + eff_w + pd]; border strokes strictly OUTSIDE it!
+    let ox0_raw = rx - pd - th
+    let oy0_raw = ry - pd - th
+    let ox1_raw = rx + eff_w + pd + th - 1i64
+    let oy1_raw = ry + eff_h + pd + th - 1i64
+
+    let x0 = if ox0_raw < 0i64 { 0i64 } else { ox0_raw }
+    let y0 = if oy0_raw < 0i64 { 0i64 } else { oy0_raw }
+    let x1 = if ox1_raw >= w { w - 1i64 } else { ox1_raw }
+    let y1 = if oy1_raw >= h { h - 1i64 } else { oy1_raw }
     if x0 >= x1 || y0 >= y1 {
-        return
+        return (x0, y0, x1, y1)
     }
 
     let t: i64 = 0i64
@@ -457,6 +720,60 @@ pub fn draw_crimson_rect(mut img: RgbaImage, rx: i64, ry: i64, rw: i64, rh: i64,
         }
         t = t + 1i64
     }
+    (x0, y0, x1, y1)
+}
+
+pub fn draw_crimson_rect(mut img: RgbaImage, rx: i64, ry: i64, rw: i64, rh: i64, thickness: i64) {
+    let _ = draw_crimson_rect_outward(mut img, rx, ry, rw, rh, thickness, 3i64)
+}
+
+pub fn bug_callout_short_tag(kind: str) -> str {
+    if kind == "CLIPPED" {
+        "CLIP"
+    } else if kind == "HORIZONTAL_OVERFLOW" {
+        "OVF"
+    } else if kind == "OVERLAP" {
+        "OVL"
+    } else if kind == "OCCLUDED" {
+        "OCC"
+    } else if kind == "BROKEN_IMAGE" || kind == "EMPTY_IMAGE" {
+        "IMG"
+    } else if kind == "ZERO_SIZE_INTERACTIVE" {
+        "ZERO"
+    } else if kind == "ROW_MISALIGNMENT" {
+        "ROW"
+    } else if kind == "STUCK_LOADING" {
+        "LOAD"
+    } else if kind == "SLOW_PAGE" || kind == "SLOW_REQUEST" {
+        "SLOW"
+    } else if kind == "CONSOLE_ERROR" || kind == "JS_EXCEPTION" {
+        "ERR"
+    } else if kind == "HTTP_ERROR" || kind == "NETWORK_FAILED" {
+        "NET"
+    } else {
+        "BUG"
+    }
+}
+
+@derive(Copy)
+struct PlacedRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+fn rects_overlap_i64(a: PlacedRect, b: PlacedRect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+fn pill_collides(cand: PlacedRect, placed: Vec<PlacedRect>) -> bool {
+    for p in placed {
+        if rects_overlap_i64(cand, p) {
+            return true
+        }
+    }
+    false
 }
 
 fn abs_u8_diff(a: u8, b: u8) -> u64 {
@@ -729,33 +1046,129 @@ fn merge_nearby_regions(regions: Vec<DiffRegion>, pad: u32) -> Vec<DiffRegion> {
     out
 }
 
-pub fn annotate_bugs_png(
+pub fn annotate_bugs_png_opts(
     png_bytes: [u8],
     bugs: Vec<Bug>,
     vp: ViewportSpec,
+    full_page: bool,
 ) -> Vec<u8> fails { BviewError } {
     let img = png_decode(png_bytes)?
+    let img_w = img.width.to_i64()
+    let img_h = img.height.to_i64()
     let sx: f64 = if vp.width > 0u64 {
         img.width.to_f64() / vp.width.to_f64()
     } else {
         1.0
     }
-    let sy: f64 = if vp.height > 0u64 {
+    let sy: f64 = if full_page {
+        sx
+    } else if vp.height > 0u64 {
         img.height.to_f64() / vp.height.to_f64()
     } else {
-        1.0
+        sx
     }
-    let thickness: i64 = if sx >= 2.0 { 4i64 } else { 2i64 }
+    let scale: i64 = if sx >= 2.0 { 2i64 } else { 1i64 }
+    let thickness: i64 = 2i64 * scale
+    let pad: i64 = 3i64 * scale
+    let gap: i64 = 6i64 * scale
+
+    let placed_pills: Vec<PlacedRect> = Vec.new()
+    let callout_num: u64 = 0u64
+
     for b in bugs {
-        if b.w > 0.0 || b.h > 0.0 || b.kind == "ZERO_SIZE_INTERACTIVE" {
-            let bx = (b.x * sx).to_i64()
-            let by = (b.y * sy).to_i64()
-            let bw = if b.w > 0.0 { (b.w * sx).to_i64() } else { (16.0 * sx).to_i64() }
-            let bh = if b.h > 0.0 { (b.h * sy).to_i64() } else { (16.0 * sy).to_i64() }
-            draw_crimson_rect(mut img, bx, by, bw, bh, thickness)
+        let has_box = b.w > 0.0 || b.h > 0.0 || b.kind == "ZERO_SIZE_INTERACTIVE" || b.kind == "STUCK_LOADING"
+        if !has_box {
+            continue
         }
+        callout_num = callout_num + 1u64
+        let bx = (b.x * sx).to_i64()
+        let by = (b.y * sy).to_i64()
+        let bw = if b.w > 0.0 { (b.w * sx).to_i64() } else { (16.0 * sx).to_i64() }
+        let bh = if b.h > 0.0 { (b.h * sy).to_i64() } else { (16.0 * sy).to_i64() }
+        let (ox0, oy0, ox1, oy1) = draw_crimson_rect_outward(mut img, bx, by, bw, bh, thickness, pad)
+
+        // Draw crisp crimson callout pill (#1 CLIP, #2 OVL, #3 IMG, #4 LOAD) in open margin + short pointer arrow
+        let short_tag = bug_callout_short_tag(b.kind)
+        let label = "#${callout_num} ${short_tag}"
+        let text_w = label.len().to_i64() * 6i64 * scale - scale
+        let text_h = 7i64 * scale
+        let pill_w = text_w + 8i64 * scale
+        let pill_h = text_h + 6i64 * scale
+
+        let clamp_x = fn_clamp_i64(ox0, 2i64, if img_w > pill_w + 2i64 { img_w - pill_w - 2i64 } else { 2i64 })
+        let clamp_y = fn_clamp_i64(oy0, 2i64, if img_h > pill_h + 2i64 { img_h - pill_h - 2i64 } else { 2i64 })
+
+        // Candidate positions strictly outside the outer box: above, below, right, left
+        let cands: Vec<(i64, i64, i64, i64, i64, i64)> = [
+            // (pill_x, pill_y, arrow_from_x, arrow_from_y, arrow_to_x, arrow_to_y)
+            (clamp_x, oy0 - gap - pill_h, clamp_x + pill_w / 2i64, oy0 - gap, fn_clamp_i64(clamp_x + pill_w / 2i64, ox0, ox1), oy0),
+            (clamp_x, oy1 + gap + 1i64, clamp_x + pill_w / 2i64, oy1 + gap + 1i64, fn_clamp_i64(clamp_x + pill_w / 2i64, ox0, ox1), oy1),
+            (ox1 + gap + 1i64, clamp_y, ox1 + gap + 1i64, clamp_y + pill_h / 2i64, ox1, fn_clamp_i64(clamp_y + pill_h / 2i64, oy0, oy1)),
+            (ox0 - gap - pill_w, clamp_y, ox0 - gap, clamp_y + pill_h / 2i64, ox0, fn_clamp_i64(clamp_y + pill_h / 2i64, oy0, oy1)),
+        ]
+
+        let chosen_px = clamp_x
+        let chosen_py = if oy0 >= pill_h + gap + 2i64 { oy0 - gap - pill_h } else { fn_clamp_i64(oy1 + gap + 1i64, 2i64, if img_h > pill_h + 2i64 { img_h - pill_h - 2i64 } else { 2i64 }) }
+        let ax0 = chosen_px + pill_w / 2i64
+        let ay0 = chosen_py + pill_h / 2i64
+        let ax1 = fn_clamp_i64(ax0, ox0, ox1)
+        let ay1 = fn_clamp_i64(ay0, oy0, oy1)
+
+        for c in cands {
+            let px = c.0
+            let py = c.1
+            if px >= 2i64 && py >= 2i64 && px + pill_w <= img_w - 2i64 && py + pill_h <= img_h - 2i64 {
+                let rect = PlacedRect { x0: px - 2i64, y0: py - 2i64, x1: px + pill_w + 2i64, y1: py + pill_h + 2i64 }
+                if !pill_collides(rect, placed_pills) {
+                    chosen_px = px
+                    chosen_py = py
+                    ax0 = c.2
+                    ay0 = c.3
+                    ax1 = c.4
+                    ay1 = c.5
+                    break
+                }
+            }
+        }
+
+        // Draw short pointer arrow from pill to box
+        draw_line_crimson(mut img, ax0, ay0, ax1, ay1, scale)
+        // Small arrowhead tip at (ax1, ay1)
+        draw_filled_rect(mut img, ax1 - scale, ay1 - scale, scale * 3i64, scale * 3i64, CRIMSON_R, CRIMSON_G, CRIMSON_B, CRIMSON_A)
+
+        // Draw solid crimson pill with crisp white 5x7 pixel-font label
+        draw_filled_rect(mut img, chosen_px, chosen_py, pill_w, pill_h, CRIMSON_R, CRIMSON_G, CRIMSON_B, CRIMSON_A)
+        draw_text_5x7(mut img, chosen_px + 4i64 * scale, chosen_py + 3i64 * scale, label, scale, 255u8, 255u8, 255u8)
+
+        placed_pills.push(PlacedRect {
+            x0: chosen_px - 2i64,
+            y0: chosen_py - 2i64,
+            x1: chosen_px + pill_w + 2i64,
+            y1: chosen_py + pill_h + 2i64,
+        })
     }
     png_encode(img)?
+}
+
+fn fn_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if hi < lo {
+        return lo
+    }
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+pub fn annotate_bugs_png(
+    png_bytes: [u8],
+    bugs: Vec<Bug>,
+    vp: ViewportSpec,
+) -> Vec<u8> fails { BviewError } {
+    annotate_bugs_png_opts(png_bytes, bugs, vp, false)?
 }
 
 pub fn count_crimson_pixels(img: RgbaImage) -> u64 {

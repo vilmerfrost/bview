@@ -81,7 +81,7 @@ fn handle_daemon_request(
     st: DaemonState,
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
-) -> (DaemonResponse, bool) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) -> (DaemonResponse, bool) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
     if req.token != st.token {
         return (daemon_err("unauthorized", "invalid daemon auth token"), false)
     }
@@ -123,6 +123,7 @@ fn handle_daemon_request(
                     network_count: n_cnt,
                     last_used_ms: s.last_used_ms,
                     blind_locked: s.blind_locked,
+                    read_only: s.read_only,
                 })
             }
         }
@@ -143,6 +144,9 @@ fn handle_daemon_request(
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
+        if req.read_only {
+            sess.read_only = true
+        }
         let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
         let out = match nav_res {
             .Ok(_) => {
@@ -156,6 +160,7 @@ fn handle_daemon_request(
                     network_count: client.get_network(sess.cdp_session_id).len(),
                     last_used_ms: sess.last_used_ms,
                     blind_locked: sess.blind_locked,
+                    read_only: sess.read_only,
                 }
                 daemon_ok(std.json.encode(info))
             },
@@ -178,7 +183,7 @@ fn handle_daemon_request(
                 return (daemon_err(e.code, e.message), false)
             }
         }
-        let map_res = try { session_map(mut client, mut sess)? }
+        let map_res = try { session_map_opts(mut client, mut sess, req.include_elements)? }
         let out = match move map_res {
             .Ok(rep) => daemon_ok(std.json.encode(rep)),
             .Err(e) => daemon_err(e.code, e.message),
@@ -188,41 +193,157 @@ fn handle_daemon_request(
     }
 
     if cmd == "check" {
-        // Multi-viewport URL check runs in parallel isolated contexts directly against Chrome!
-        if !req.url.is_empty() && !req.viewports.is_empty() {
+        // Case A: Stateless multi-viewport URL check (no explicit session_id) runs in parallel isolated contexts!
+        if req.session_id.is_empty() && !req.url.is_empty() && !req.viewports.is_empty() {
             let vps_res = try { parse_viewports(req.viewports)? }
             let vps = match move vps_res {
                 .Ok(v) => move v,
                 .Err(e) => return (daemon_err(e.code, e.message), false),
             }
             let chk_res = try {
-                run_check_multi_viewport_settled(st.ws_url, req.url, vps, timeout, req.settle_ms, req.annotate_path)?
+                run_check_multi_viewport_full(
+                    st.ws_url,
+                    req.url,
+                    vps,
+                    timeout,
+                    req.settle_ms,
+                    req.warn_ms,
+                    req.annotate_path,
+                    req.full_page,
+                )?
             }
             return match move chk_res {
                 .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
                 .Err(e) => (daemon_err(e.code, e.message), false),
             }
         }
-        // Single-session check (with optional navigation + annotation)
+
+        // Case B: Multi-viewport sweep on an EXISTING (or explicit) session!
+        if !req.viewports.is_empty() {
+            let vps_res = try { parse_viewports(req.viewports)? }
+            let vps = match move vps_res {
+                .Ok(v) => move v,
+                .Err(e) => return (daemon_err(e.code, e.message), false),
+            }
+            let sess_res = try { get_or_create_session(mut client, mut sessions, sid, "")? }
+            let sess = match move sess_res {
+                .Ok(s) => move s,
+                .Err(e) => return (daemon_err(e.code, e.message), false),
+            }
+            if !req.url.is_empty() {
+                let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
+                if nav_res is .Err(e) {
+                    sessions.insert(sess.session_id.clone(), move sess)
+                    return (daemon_err(e.code, e.message), false)
+                }
+            } else if req.clear_errors {
+                client.clear_events(sess.cdp_session_id)
+            }
+            let chk_res = try {
+                session_check_multi_viewport_existing(
+                    mut client,
+                    mut sess,
+                    vps,
+                    req.settle_ms,
+                    req.warn_ms,
+                    req.annotate_path,
+                    req.full_page,
+                )?
+            }
+            let out = match move chk_res {
+                .Ok(rep) => daemon_ok(std.json.encode(rep)),
+                .Err(e) => daemon_err(e.code, e.message),
+            }
+            sessions.insert(sess.session_id.clone(), move sess)
+            return (out, false)
+        }
+
+        // Case C: Single-viewport check on a session
         let sess_res = try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
         let sess = match move sess_res {
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
+        let navigated = false
         if !req.url.is_empty() {
             let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
             if nav_res is .Err(e) {
                 sessions.insert(sess.session_id.clone(), move sess)
                 return (daemon_err(e.code, e.message), false)
             }
+            navigated = true
+        } else if req.clear_errors {
+            client.clear_events(sess.cdp_session_id)
         }
-        let chk_res = try { session_check_annotated(mut client, mut sess, req.annotate_path)? }
+        let chk_res = try {
+            session_check_opts(
+                mut client,
+                mut sess,
+                CheckOpts {
+                    settle_ms: req.settle_ms,
+                    warn_ms: req.warn_ms,
+                    annotate_path: req.annotate_path.clone(),
+                    full_page: req.full_page,
+                    run_settle: !navigated,
+                },
+            )?
+        }
         let out = match move chk_res {
             .Ok(rep) => daemon_ok(std.json.encode(rep)),
             .Err(e) => daemon_err(e.code, e.message),
         }
         sessions.insert(sess.session_id.clone(), move sess)
         return (out, false)
+    }
+
+    if cmd == "audit" {
+        let a_opts = AuditOptions {
+            urls_raw: if !req.urls_csv.is_empty() { req.urls_csv.clone() } else { req.url.clone() },
+            viewports_csv: if !req.viewports.is_empty() { req.viewports.clone() } else { req.viewport.clone() },
+            session_id: req.session_id.clone(),
+            timeout_ms: timeout,
+            settle_ms: req.settle_ms,
+            warn_ms: req.warn_ms,
+            annotate_path: req.annotate_path.clone(),
+            full_page: req.full_page,
+            baseline_path: req.baseline_path.clone(),
+            ignore_path: req.ignore_path.clone(),
+        }
+        let aud_res = try { run_site_audit(st.ws_url, mut client, mut sessions, a_opts)? }
+        return match move aud_res {
+            .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
+            .Err(e) => (daemon_err(e.code, e.message), false),
+        }
+    }
+
+    if cmd == "load" {
+        let sess_opt = sessions.remove(sid)
+        let .Some(sess) = sess_opt else {
+            return (daemon_err("no_session", "session '$sid' not found for signed-in load test"), false)
+        }
+        let cookie_res = try { extract_session_cookie_header_bytes(mut client, sess.cdp_session_id, req.url)? }
+        sessions.insert(sess.session_id.clone(), move sess)
+        let cookie_buf = match move cookie_res {
+            .Ok(b) => move b,
+            .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        defer zeroize_bytes(mut cookie_buf)
+        let load_opts = LoadOptions {
+            url: req.url.clone(),
+            users: if req.users == 0u64 { 10u64 } else { req.users },
+            duration_ms: if req.duration_ms == 0u64 { 2000u64 } else { req.duration_ms },
+            mode: "http",
+            max_error_pct: req.max_error_pct,
+            confirm_remote: req.confirm_remote,
+            timeout_ms: if req.timeout_ms == 0u64 { 3000u64 } else { req.timeout_ms },
+            ignore_status: req.ignore_status.clone(),
+        }
+        let load_res = try { run_load_http_with_cookie(load_opts, cookie_buf.view_of())? }
+        zeroize_bytes(mut cookie_buf)
+        return match move load_res {
+            .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
+            .Err(e) => (daemon_err(e.code, e.message), false),
+        }
     }
 
     if cmd == "auth-clone" {
@@ -250,7 +371,7 @@ fn handle_daemon_request(
     }
 
     let out = if cmd == "click" {
-        match try { session_click(mut client, mut sess, req.selector, req.ref_id, req.by_ref)? } {
+        match try { session_click_opts(mut client, mut sess, ClickOpts { selector: req.selector.clone(), ref_id: req.ref_id, by_ref: req.by_ref, read_only_override: req.read_only })? } {
             .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)}}"),
             .Err(e) => daemon_err(e.code, e.message),
         }
@@ -270,7 +391,15 @@ fn handle_daemon_request(
             .Err(e) => daemon_err(e.code, e.message),
         }
     } else if cmd == "wait" {
-        match try { session_wait(mut client, mut sess, req.selector, timeout)? } {
+        let w_opts = WaitOptions {
+            selector_or_ms: req.selector.clone(),
+            text: req.wait_text.clone(),
+            gone_text: req.gone_text.clone(),
+            gone_selector: req.gone_selector.clone(),
+            url_contains: req.url_contains.clone(),
+            timeout_ms: timeout,
+        }
+        match try { session_wait_opts(mut client, mut sess, w_opts)? } {
             .Ok(_) => daemon_ok("{\"waited\":true}"),
             .Err(e) => daemon_err(e.code, e.message),
         }
@@ -296,7 +425,7 @@ fn handle_daemon_request(
             daemon_ok(std.json.encode(entries))
         }
     } else if cmd == "login" {
-        match try { session_blind_login(mut client, mut sess, req.grant, req.config_path)? } {
+        match try { session_blind_login_opts(mut client, mut sess, req.grant, req.config_path, req.expect_selector)? } {
             .Ok(rep) => daemon_ok(std.json.encode(rep)),
             .Err(e) => daemon_err(e.code, e.message),
         }
@@ -318,7 +447,7 @@ fn handle_daemon_request(
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
-                match try { session_screenshot(mut client, mut sess, req.out_path)? } {
+                match try { session_screenshot_opts(mut client, mut sess, req.out_path, req.full_page)? } {
                     .Ok(nbytes) => daemon_ok("{\"saved\":true,\"path\":${json_quote(req.out_path)},\"bytes\":${nbytes}}"),
                     .Err(e) => daemon_err(e.code, e.message),
                 }
@@ -367,7 +496,7 @@ fn read_ipc_line(fd: std.os.Fd, timeout_ms: u64) -> Option<str> needs { std.sys.
     .Some(trimmed)
 }
 
-pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     if is_kill_switch_on() {
         return 78u8

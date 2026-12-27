@@ -1,0 +1,379 @@
+namespace bview
+
+// Part 4: Whole-Site Multi-Page Audit (`bview audit` + `bview_audit` MCP)
+// Runs ALL pages x ALL viewports in one call, supporting existing logged-in sessions,
+// baseline diffing (new_bugs[] only), ignore patterns, per-page timings, and clean+annotated PNGs.
+
+@derive(std.Json, std.Eq)
+pub struct AuditPageResult {
+    pub url: str,
+    pub ok: bool,
+    pub ready: bool,
+    pub status: str,
+    pub bug_count: u64,
+    pub load_ms: u64,
+    pub slowest_request_ms: u64,
+    @std.Json(omit_empty)
+    pub annotated_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub clean_files: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct AuditReport {
+    pub ok: bool,
+    pub pages_checked: u64,
+    pub viewports: Vec<str>,
+    pub pages: Vec<AuditPageResult>,
+    pub summary: CheckSummary,
+    pub bugs: Vec<Bug>,
+    pub grouped_bugs: Vec<GroupedBug>,
+    pub has_baseline: bool = false,
+    pub new_bugs: Vec<Bug> = [],
+    pub ignored_count: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub annotated_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub clean_files: Vec<str> = [],
+    pub elapsed_ms: u64,
+}
+
+pub struct AuditOptions {
+    pub urls_raw: str,
+    pub viewports_csv: str,
+    pub session_id: str,
+    pub timeout_ms: u64,
+    pub settle_ms: u64,
+    pub warn_ms: u64,
+    pub annotate_path: str,
+    pub full_page: bool,
+    pub baseline_path: str,
+    pub ignore_path: str,
+}
+
+pub fn parse_audit_urls(raw: str) -> Vec<str> fails { BviewError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail berr("invalid_urls", "audit requires at least one URL")
+    }
+    let raw_list: Vec<str> = Vec.new()
+    if trimmed.starts_with("[") {
+        let dec: Vec<str> = try { std.json.decode<Vec<str>>(trimmed)? } catch {
+            _ => fail berr("invalid_urls", "failed to decode JSON urls array")
+        }
+        for u in dec {
+            let t = u.trim()
+            if !t.is_empty() {
+                raw_list.push(t)
+            }
+        }
+    } else {
+        for part in trimmed.split(",") {
+            let t = part.trim()
+            if !t.is_empty() {
+                raw_list.push(t)
+            }
+        }
+    }
+    if raw_list.is_empty() {
+        fail berr("invalid_urls", "audit requires at least one URL")
+    }
+
+    // Resolve relative paths (e.g. "/settings") against the first full URL's origin
+    let base_origin = ""
+    for u in raw_list {
+        if u.starts_with("http://") || u.starts_with("https://") {
+            if try { parse_http_url(u)? } is .Ok(p) {
+                base_origin = p.origin
+                break
+            }
+        }
+    }
+    let resolved: Vec<str> = Vec.new()
+    for u in raw_list {
+        if u.starts_with("/") && !base_origin.is_empty() {
+            resolved.push("${base_origin}${u}")
+        } else {
+            resolved.push(u.clone())
+        }
+    }
+    resolved
+}
+
+fn load_ignore_patterns(ignore_path: str) -> Vec<str> needs { std.sys.Fs } fails { BviewError } {
+    let pats: Vec<str> = Vec.new()
+    if ignore_path.trim().is_empty() {
+        return pats
+    }
+    let text: str = try { std.sys.Fs.read_text(ignore_path.trim())? } catch {
+        _ => fail berr("ignore_read", "failed to read ignore file '${ignore_path}'")
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        pats.push(ascii_lower(line))
+    }
+    pats
+}
+
+fn bug_is_ignored(b: Bug, pats: Vec<str>) -> bool {
+    if pats.is_empty() {
+        return false
+    }
+    let combined = ascii_lower("${b.kind}:${b.selector} ${b.detail} ${b.label}")
+    for p in pats {
+        if combined.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+fn bug_baseline_signature(b: Bug) -> str {
+    let norm = normalize_bug_selector(b.selector)
+    "${b.kind}|${b.viewport}|${norm}"
+}
+
+fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sys.Fs } fails { BviewError } {
+    let sigs: Map<str, bool> = Map.new()
+    let path = baseline_path.trim()
+    if path.is_empty() {
+        return sigs
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail berr("baseline_read", "failed to read baseline JSON '${path}'")
+    }
+    // Accept either AuditReport or CheckReport JSON
+    if try { std.json.decode<AuditReport>(text)? } is .Ok(aud) {
+        for b in aud.bugs {
+            sigs.insert(bug_baseline_signature(b), true)
+        }
+        return sigs
+    }
+    if try { std.json.decode<CheckReport>(text)? } is .Ok(chk) {
+        for b in chk.bugs {
+            sigs.insert(bug_baseline_signature(b), true)
+        }
+        return sigs
+    }
+    fail berr("baseline_decode", "failed to parse baseline JSON '${path}' as AuditReport or CheckReport")
+}
+
+fn audit_page_annotate_path(base_path: str, page_idx: u64, multi_pages: bool) -> str {
+    if base_path.is_empty() {
+        return ""
+    }
+    if !multi_pages {
+        return base_path.clone()
+    }
+    let low = ascii_lower(base_path)
+    if low.ends_with(".png") && base_path.len() >= 4u64 {
+        let stem = str_slice_copy(base_path, 0u64, base_path.len() - 4u64)
+        let ext = str_slice_copy(base_path, base_path.len() - 4u64, base_path.len())
+        return "${stem}-p${page_idx + 1u64}${ext}"
+    }
+    std.path.join(base_path, "page-${page_idx + 1u64}.png")
+}
+
+pub fn run_site_audit(
+    ws_url: str,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    opts: AuditOptions,
+) -> AuditReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let urls = parse_audit_urls(opts.urls_raw)?
+    let vps = parse_viewports(if opts.viewports_csv.is_empty() { "desktop" } else { opts.viewports_csv })?
+    let ignore_pats = load_ignore_patterns(opts.ignore_path)?
+    let has_baseline = !opts.baseline_path.trim().is_empty()
+    let baseline_sigs = if has_baseline {
+        load_baseline_signatures(opts.baseline_path)?
+    } else {
+        Map.new()
+    }
+
+    let vp_names: Vec<str> = Vec.new()
+    for vp in vps {
+        vp_names.push(vp.name.clone())
+    }
+
+    let use_existing = !opts.session_id.is_empty()
+    let multi_pages = urls.len() > 1u64
+    let page_results: Vec<AuditPageResult> = Vec.new()
+    let all_bugs: Vec<Bug> = Vec.new()
+    let all_annot: Vec<str> = Vec.new()
+    let all_clean: Vec<str> = Vec.new()
+    let ignored_count: u64 = 0u64
+    let all_ready = true
+
+    if use_existing {
+        let sess = match sessions.remove(opts.session_id) {
+            .Some(existing) => move existing,
+            .None => session_create(mut client, opts.session_id, vps[0].clone())?,
+        }
+        let orig_vp = sess.viewport.clone()
+        let p_idx: u64 = 0u64
+        for u in urls {
+            let nav_res = try { session_navigate_settled(mut client, mut sess, u, opts.timeout_ms, opts.settle_ms)? }
+            if nav_res is .Err(e) {
+                match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                sessions.insert(sess.session_id.clone(), move sess)
+                fail e
+            }
+            let p_annot = audit_page_annotate_path(opts.annotate_path, p_idx, multi_pages)
+            let chk_res = try {
+                session_check_multi_viewport_existing(
+                    mut client,
+                    mut sess,
+                    vps,
+                    opts.settle_ms,
+                    opts.warn_ms,
+                    p_annot,
+                    opts.full_page,
+                )?
+            }
+            let rep = match move chk_res {
+                .Ok(r) => move r,
+                .Err(e) => {
+                    match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    sessions.insert(sess.session_id.clone(), move sess)
+                    fail e
+                },
+            }
+            let page_bugs: u64 = 0u64
+            for b in rep.bugs {
+                if bug_is_ignored(b, ignore_pats) {
+                    ignored_count = ignored_count + 1u64
+                } else {
+                    all_bugs.push(b.clone())
+                    page_bugs = page_bugs + 1u64
+                }
+            }
+            if !rep.ready {
+                all_ready = false
+            }
+            for af in rep.annotated_files {
+                all_annot.push(af.clone())
+            }
+            for cf in rep.clean_files {
+                all_clean.push(cf.clone())
+            }
+            page_results.push(AuditPageResult {
+                url: redact_text(u),
+                ok: rep.ready && page_bugs == 0u64,
+                ready: rep.ready,
+                status: if !rep.ready { "not_ready" } else if page_bugs == 0u64 { "ok" } else { "bugs_found" },
+                bug_count: page_bugs,
+                load_ms: rep.load_ms,
+                slowest_request_ms: rep.slowest_request_ms,
+                annotated_files: rep.annotated_files,
+                clean_files: rep.clean_files,
+            })
+            p_idx = p_idx + 1u64
+        }
+        match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        sessions.insert(sess.session_id.clone(), move sess)
+    } else {
+        let p_idx: u64 = 0u64
+        for u in urls {
+            let p_annot = audit_page_annotate_path(opts.annotate_path, p_idx, multi_pages)
+            let rep = run_check_multi_viewport_full(
+                ws_url,
+                u,
+                vps,
+                opts.timeout_ms,
+                opts.settle_ms,
+                opts.warn_ms,
+                p_annot,
+                opts.full_page,
+            )?
+            let page_bugs: u64 = 0u64
+            for b in rep.bugs {
+                if bug_is_ignored(b, ignore_pats) {
+                    ignored_count = ignored_count + 1u64
+                } else {
+                    all_bugs.push(b.clone())
+                    page_bugs = page_bugs + 1u64
+                }
+            }
+            if !rep.ready {
+                all_ready = false
+            }
+            for af in rep.annotated_files {
+                all_annot.push(af.clone())
+            }
+            for cf in rep.clean_files {
+                all_clean.push(cf.clone())
+            }
+            page_results.push(AuditPageResult {
+                url: redact_text(u),
+                ok: rep.ready && page_bugs == 0u64,
+                ready: rep.ready,
+                status: if !rep.ready { "not_ready" } else if page_bugs == 0u64 { "ok" } else { "bugs_found" },
+                bug_count: page_bugs,
+                load_ms: rep.load_ms,
+                slowest_request_ms: rep.slowest_request_ms,
+                annotated_files: rep.annotated_files,
+                clean_files: rep.clean_files,
+            })
+            p_idx = p_idx + 1u64
+        }
+    }
+
+    let new_bugs: Vec<Bug> = Vec.new()
+    if has_baseline {
+        for b in all_bugs {
+            let sig = bug_baseline_signature(b)
+            if !baseline_sigs.contains(sig) {
+                new_bugs.push(b.clone())
+            }
+        }
+    }
+
+    let summary = summarize_bugs(all_bugs)
+    let grouped = group_bugs(all_bugs)
+    let overall_ok = if has_baseline {
+        all_ready && new_bugs.is_empty()
+    } else {
+        all_ready && summary.total_bugs == 0u64
+    }
+
+    AuditReport {
+        ok: overall_ok,
+        pages_checked: page_results.len(),
+        viewports: move vp_names,
+        pages: move page_results,
+        summary,
+        bugs: move all_bugs,
+        grouped_bugs: move grouped,
+        has_baseline,
+        new_bugs: move new_bugs,
+        ignored_count,
+        annotated_files: move all_annot,
+        clean_files: move all_clean,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+test "audit URL parsing and relative path resolution" {
+    let u1 = parse_audit_urls("http://127.0.0.1:8080/home,/about,/pricing")?
+    assert u1.len() == 3u64
+    assert u1[0] == "http://127.0.0.1:8080/home"
+    assert u1[1] == "http://127.0.0.1:8080/about"
+    assert u1[2] == "http://127.0.0.1:8080/pricing"
+
+    let u2 = parse_audit_urls("[\"http://127.0.0.1:8080/a\",\"/b\"]")?
+    assert u2.len() == 2u64
+    assert u2[1] == "http://127.0.0.1:8080/b"
+}

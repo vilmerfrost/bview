@@ -124,7 +124,7 @@ fn run_warm_watch_check(
     changed_file: str,
     run_count: u64,
     timeout_ms: u64,
-) -> WatchStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+) -> WatchStatus needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let timer = std.time.Timer.start()
     let all_bugs: Vec<Bug> = Vec.new()
     let vp_names: Vec<str> = Vec.new()
