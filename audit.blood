@@ -1,8 +1,13 @@
 namespace bview
 
-// Part 4: Whole-Site Multi-Page Audit (`bview audit` + `bview_audit` MCP)
-// Runs ALL pages x ALL viewports in one call, supporting existing logged-in sessions,
-// baseline diffing (new_bugs[] only), ignore patterns, per-page timings, and clean+annotated PNGs.
+// Part 4 + Slice 5: Whole-Site Multi-Page Audit (`bview audit`, `bview audit-status`, `bview_audit`, `bview_audit_status`)
+// Features:
+// - Runs ALL pages x ALL viewports in one call (existing session or ephemeral)
+// - Page-by-page persistence into /tmp/bview-runs/<run-id>/ (0700 dir, 0600 JSON files)
+// - `bview audit --resume <run_dir>` retries ONLY failed/uncompleted pages & merges back
+// - Async background jobs (`--async` + `bview audit-status <job_id>`) reporting live "7 of 12 pages done"
+// - Cross-page `repeat_slow_apis[]`, per-page `unique_bug_count`, `content_ready_ms`, semantic `<slug>-<vp>.png`
+// - Baseline diffing (`new_bugs[]`), structured ignore rules, and zero-CDN offline HTML report hooks
 
 @derive(std.Json, std.Eq)
 pub struct AuditPageResult {
@@ -13,11 +18,16 @@ pub struct AuditPageResult {
     @std.Json(omit_empty)
     pub network_error: str = "",
     pub bug_count: u64,
+    pub unique_bug_count: u64 = 0u64,
     pub page_load_ms: u64 = 0u64,
-    pub load_ms: u64 = 0u64,
+    pub content_ready_ms: u64 = 0u64,
     pub settle_ms_used: u64 = 0u64,
     pub settle_capped: bool = false,
     pub slowest_request_ms: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub slow_requests: Vec<SlowRequestInfo> = [],
+    @std.Json(omit_empty)
+    pub run_timings: Option<RunTimingStats> = .None,
     @std.Json(omit_empty)
     pub viewport_results: Vec<ViewportCheckResult> = [],
     @std.Json(omit_empty)
@@ -33,6 +43,12 @@ pub struct AuditReport {
     pub status: str = "pass",
     @std.Json(omit_empty)
     pub network_error: str = "",
+    @std.Json(omit_empty)
+    pub run_dir: str = "",
+    @std.Json(omit_empty)
+    pub audit_job_id: str = "",
+    @std.Json(omit_empty)
+    pub html_report_path: str = "",
     pub pages_checked: u64,
     pub viewports: Vec<str>,
     pub pages: Vec<AuditPageResult>,
@@ -45,6 +61,8 @@ pub struct AuditReport {
     @std.Json(omit_empty)
     pub raw_bugs_path: str = "",
     pub grouped_bugs: Vec<GroupedBug>,
+    @std.Json(omit_empty)
+    pub repeat_slow_apis: Vec<RepeatSlowApi> = [],
     pub has_baseline: bool = false,
     @std.Json(omit_empty)
     pub new_bugs: Vec<Bug> = [],
@@ -54,6 +72,67 @@ pub struct AuditReport {
     @std.Json(omit_empty)
     pub clean_files: Vec<str> = [],
     pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct AuditRunMeta {
+    pub run_id: str,
+    pub run_dir: str,
+    pub urls: Vec<str>,
+    pub viewports_csv: str,
+    pub session_id: str = "",
+    pub browser_context_id: str = "",
+    pub timeout_ms: u64 = 10000u64,
+    pub settle_ms: u64 = DEFAULT_SETTLE_MS,
+    pub warn_ms: u64 = DEFAULT_WARN_MS,
+    pub annotate_path: str = "",
+    pub full_page: bool = false,
+    pub baseline_path: str = "",
+    pub ignore_path: str = "",
+    pub include_raw_bugs: bool = false,
+    pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+    pub a11y: bool = true,
+    pub runs: u64 = 1u64,
+    pub steps_json: str = "",
+    pub html_report_path: str = "",
+}
+
+@derive(std.Json)
+pub struct AuditPageSnapshot {
+    pub index: u64,
+    pub url: str,
+    pub completed: bool,
+    pub failed: bool,
+    pub page_result: AuditPageResult,
+    pub bugs: Vec<Bug>,
+    pub slow_requests: Vec<SlowRequestInfo>,
+    pub annotated_files: Vec<str>,
+    pub clean_files: Vec<str>,
+    pub ignored_count: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct AuditJobStatus {
+    pub ok: bool,
+    pub audit_job_id: str,
+    pub status: str,
+    pub progress: str,
+    pub pages_done: u64,
+    pub pages_total: u64,
+    pub started_ms: u64 = 0u64,
+    pub elapsed_ms: u64 = 0u64,
+    pub run_dir: str,
+    @std.Json(omit_empty)
+    pub report_path: str = "",
+    @std.Json(omit_empty)
+    pub html_report_path: str = "",
+    @std.Json(omit_empty)
+    pub error: str = "",
+    @std.Json(omit_empty)
+    pub pages: Vec<AuditPageResult> = [],
+    @std.Json(omit_empty)
+    pub report: Option<AuditReport> = .None,
 }
 
 pub struct AuditOptions {
@@ -69,6 +148,66 @@ pub struct AuditOptions {
     pub ignore_path: str,
     pub include_raw_bugs: bool = false,
     pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+    pub a11y: bool = true,
+    pub runs: u64 = 1u64,
+    pub steps_json: str = "",
+    pub resume_dir: str = "",
+    pub html_report_path: str = "",
+    pub state_dir: str = "",
+    pub daemon_pid: u32 = 0u32,
+}
+
+pub fn make_audit_run_dir() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { BviewError } {
+    let base = default_runs_dir()
+    ensure_dir_0700(base)
+    let rnd: Vec<u8> = match try { std.sys.Random.bytes(4u64)? } {
+        .Ok(v) => v,
+        .Err(_) => [0x42u8, 0x56u8, 0x01u8, 0x02u8],
+    }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let pid = std.sys.Process.pid()
+    let ts = now_ms()
+    let run_id = "run-${ts}-${pid}-${hex}"
+    let run_dir = std.path.join(base, run_id)
+    try {
+        std.sys.Fs.create_dir_mode(run_dir, 0o700u32)?
+    } catch {
+        e => fail berr("run_dir", "failed to create audit run dir: ${e.path}")
+    }
+    (run_id, run_dir)
+}
+
+fn write_json_0600_atomic(path: str, content: str) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    match try { std.sys.Fs.write_atomic(path, b.view_of())? } {
+        .Ok(_) => set_file_0600_quiet(path),
+        .Err(_) => {
+            match try { std.sys.write_text(path, content)? } {
+                .Ok(_) => set_file_0600_quiet(path),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
+pub fn compute_audit_ipc_timeout_ms(urls_raw: str, viewports_csv: str, timeout_ms: u64, settle_ms: u64, runs: u64) -> u64 {
+    let page_cnt: u64 = match try { parse_audit_urls(urls_raw)? } {
+        .Ok(u) => if u.is_empty() { 1u64 } else { u.len() },
+        .Err(_) => 1u64,
+    }
+    let vp_cnt: u64 = match try { parse_viewports(if viewports_csv.is_empty() { "desktop" } else { viewports_csv })? } {
+        .Ok(v) => if v.is_empty() { 1u64 } else { v.len() },
+        .Err(_) => 1u64,
+    }
+    let eff_runs = if runs == 0u64 { 1u64 } else { runs }
+    let eff_to = if timeout_ms == 0u64 { 10000u64 } else { timeout_ms }
+    let eff_settle = if settle_ms == 0u64 { 1000u64 } else { settle_ms }
+    // Dynamic scaling: pages * runs * (nav timeout + settle + viewports * 4000ms) + 30s buffer
+    let per_page = eff_to + eff_settle + vp_cnt * 4000u64
+    let scaled = page_cnt * eff_runs * per_page + 30000u64
+    if scaled < 45000u64 { 45000u64 } else if scaled > 1800000u64 { 1800000u64 } else { scaled }
 }
 
 pub fn parse_audit_urls(raw: str) -> Vec<str> fails { BviewError } {
@@ -138,12 +277,45 @@ fn load_ignore_patterns(ignore_path: str) -> Vec<str> needs { std.sys.Fs } fails
     pats
 }
 
-fn bug_is_ignored(b: Bug, pats: Vec<str>) -> bool {
+pub fn bug_is_ignored(b: Bug, pats: Vec<str>) -> bool {
     if pats.is_empty() {
         return false
     }
+    let b_kind = ascii_lower(b.kind)
+    let b_page = ascii_lower(b.page)
     let combined = ascii_lower("${b.kind}:${b.selector} ${b.detail} ${b.label}")
     for p in pats {
+        // Support structured page|kind:pattern or page|pattern rules
+        if try { p.find("|")? } is .Ok(bar) {
+            let page_pat = str_slice_copy(p, 0u64, bar).trim()
+            let rest = str_slice_copy(p, bar + 1u64, p.len()).trim()
+            if !page_pat.is_empty() && !b_page.contains(page_pat) {
+                continue
+            }
+            if rest.is_empty() {
+                return true
+            }
+            if try { rest.find(":")? } is .Ok(col) {
+                let kpat = str_slice_copy(rest, 0u64, col).trim()
+                let spat = str_slice_copy(rest, col + 1u64, rest.len()).trim()
+                if (kpat.is_empty() || b_kind == kpat) && (spat.is_empty() || combined.contains(spat)) {
+                    return true
+                }
+            } else if combined.contains(rest) {
+                return true
+            }
+            continue
+        }
+        // Support kind:pattern rule
+        if try { p.find(":")? } is .Ok(col) {
+            let kpat = str_slice_copy(p, 0u64, col).trim()
+            let spat = str_slice_copy(p, col + 1u64, p.len()).trim()
+            if !kpat.is_empty() && !kpat.contains("/") && !kpat.contains(" ") {
+                if b_kind == kpat && (spat.is_empty() || combined.contains(spat)) {
+                    return true
+                }
+            }
+        }
         if combined.contains(p) {
             return true
         }
@@ -153,7 +325,7 @@ fn bug_is_ignored(b: Bug, pats: Vec<str>) -> bool {
 
 fn bug_baseline_signature(b: Bug) -> str {
     let norm = normalize_bug_selector(b.selector)
-    "${b.kind}|${b.viewport}|${norm}"
+    "${b.page}|${b.kind}|${b.viewport}|${norm}"
 }
 
 fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sys.Fs } fails { BviewError } {
@@ -165,11 +337,11 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
     let text: str = try { std.sys.Fs.read_text(path)? } catch {
         _ => fail berr("baseline_read", "failed to read baseline JSON '${path}'")
     }
-    // Accept either AuditReport or CheckReport JSON (supports compact grouped_bugs + raw_bugs_path!)
     if try { std.json.decode<AuditReport>(text)? } is .Ok(aud) {
         if !aud.bugs.is_empty() {
             for b in aud.bugs {
                 sigs.insert(bug_baseline_signature(b), true)
+                sigs.insert("|${b.kind}|${b.viewport}|${normalize_bug_selector(b.selector)}", true)
             }
             return sigs
         }
@@ -179,6 +351,7 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
                 if try { std.json.decode<Vec<Bug>>(raw_txt)? } is .Ok(raw_list) {
                     for b in raw_list {
                         sigs.insert(bug_baseline_signature(b), true)
+                        sigs.insert("|${b.kind}|${b.viewport}|${normalize_bug_selector(b.selector)}", true)
                     }
                     return sigs
                 }
@@ -186,7 +359,8 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
         }
         for g in aud.grouped_bugs {
             for vp in g.viewports {
-                sigs.insert("${g.kind}|${vp}|${g.pattern}", true)
+                sigs.insert("${g.page}|${g.kind}|${vp}|${g.pattern}", true)
+                sigs.insert("|${g.kind}|${vp}|${g.pattern}", true)
             }
         }
         return sigs
@@ -195,6 +369,7 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
         if !chk.bugs.is_empty() {
             for b in chk.bugs {
                 sigs.insert(bug_baseline_signature(b), true)
+                sigs.insert("|${b.kind}|${b.viewport}|${normalize_bug_selector(b.selector)}", true)
             }
             return sigs
         }
@@ -204,6 +379,7 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
                 if try { std.json.decode<Vec<Bug>>(raw_txt)? } is .Ok(raw_list) {
                     for b in raw_list {
                         sigs.insert(bug_baseline_signature(b), true)
+                        sigs.insert("|${b.kind}|${b.viewport}|${normalize_bug_selector(b.selector)}", true)
                     }
                     return sigs
                 }
@@ -211,7 +387,8 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
         }
         for g in chk.grouped_bugs {
             for vp in g.viewports {
-                sigs.insert("${g.kind}|${vp}|${g.pattern}", true)
+                sigs.insert("${g.page}|${g.kind}|${vp}|${g.pattern}", true)
+                sigs.insert("|${g.kind}|${vp}|${g.pattern}", true)
             }
         }
         return sigs
@@ -219,46 +396,126 @@ fn load_baseline_signatures(baseline_path: str) -> Map<str, bool> needs { std.sy
     fail berr("baseline_decode", "failed to parse baseline JSON '${path}' as AuditReport or CheckReport")
 }
 
-fn audit_page_annotate_path(base_path: str, page_idx: u64, multi_pages: bool) -> str {
+// Semantic route-slug PNG base path (e.g. products-1440x900.png inside run_dir or requested dir)
+pub fn audit_page_annotate_path(base_path: str, url: str, run_dir: str, page_idx: u64, seen_slugs: Map<str, u64>) -> str {
     if base_path.is_empty() {
         return ""
     }
-    if !multi_pages {
-        return base_path.clone()
+    let slug = route_slug(url)
+    let eff_slug = match seen_slugs.get_view(slug) {
+        .Some(cnt) if cnt > 0u64 => "${slug}-${page_idx + 1u64}",
+        _ => slug,
+    }
+    if base_path == "auto" {
+        return std.path.join(run_dir, "${eff_slug}.png")
     }
     let low = ascii_lower(base_path)
-    if low.ends_with(".png") && base_path.len() >= 4u64 {
-        let stem = str_slice_copy(base_path, 0u64, base_path.len() - 4u64)
-        let ext = str_slice_copy(base_path, base_path.len() - 4u64, base_path.len())
-        return "${stem}-p${page_idx + 1u64}${ext}"
+    if low.ends_with(".png") {
+        let dir = match try { std.path.parent(base_path)? } {
+            .Ok(p) if !p.is_empty() => p,
+            _ => run_dir.clone(),
+        }
+        return std.path.join(dir, "${eff_slug}.png")
     }
-    std.path.join(base_path, "page-${page_idx + 1u64}.png")
+    std.path.join(base_path, "${eff_slug}.png")
 }
 
-pub fn run_site_audit(
-    _ws_url: str,
-    mut client: CdpClient,
-    mut sessions: Map<str, BrowserSession>,
-    opts: AuditOptions,
-) -> AuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let timer = std.time.Timer.start()
-    let urls = parse_audit_urls(opts.urls_raw)?
-    let vps = parse_viewports(if opts.viewports_csv.is_empty() { "desktop" } else { opts.viewports_csv })?
-    let ignore_pats = load_ignore_patterns(opts.ignore_path)?
-    let has_baseline = !opts.baseline_path.trim().is_empty()
-    let baseline_sigs = if has_baseline {
-        load_baseline_signatures(opts.baseline_path)?
-    } else {
-        Map.new()
+pub fn compute_repeat_slow_apis(pages: Vec<AuditPageResult>) -> Vec<RepeatSlowApi> {
+    let counts: Map<str, u64> = Map.new()
+    let max_durs: Map<str, u64> = Map.new()
+    let sum_durs: Map<str, u64> = Map.new()
+    let occ_counts: Map<str, u64> = Map.new()
+
+    for p in pages {
+        let seen_on_page: Map<str, bool> = Map.new()
+        for sr in p.slow_requests {
+            let path = url_path_only(sr.url)
+            if !seen_on_page.contains(path) {
+                seen_on_page.insert(path.clone(), true)
+                let prev_c: u64 = counts.lookup(path) ?? 0u64
+                counts.insert(path.clone(), prev_c + 1u64)
+            }
+            let prev_max: u64 = max_durs.lookup(path) ?? 0u64
+            if sr.duration_ms > prev_max {
+                max_durs.insert(path.clone(), sr.duration_ms)
+            }
+            let prev_sum: u64 = sum_durs.lookup(path) ?? 0u64
+            sum_durs.insert(path.clone(), prev_sum + sr.duration_ms)
+            let prev_occ: u64 = occ_counts.lookup(path) ?? 0u64
+            occ_counts.insert(path.clone(), prev_occ + 1u64)
+        }
     }
 
-    let vp_names: Vec<str> = Vec.new()
-    for vp in vps {
-        vp_names.push(vp.name.clone())
+    let out: Vec<RepeatSlowApi> = Vec.new()
+    for path in counts.keys_view() {
+        let p_cnt: u64 = counts.lookup(path) ?? 0u64
+        if p_cnt >= 2u64 {
+            let max_d: u64 = max_durs.lookup(path) ?? 0u64
+            let sum_d: u64 = sum_durs.lookup(path) ?? 0u64
+            let occ: u64 = occ_counts.lookup(path) ?? 1u64
+            let avg_d = if occ > 0u64 { sum_d / occ } else { max_d }
+            out.push(RepeatSlowApi {
+                path: path.clone(),
+                pages_affected: p_cnt,
+                max_duration_ms: max_d,
+                avg_duration_ms: avg_d,
+                summary: "${path} slowed ${p_cnt} pages (max ${max_d}ms, avg ${avg_d}ms)",
+            })
+        }
     }
 
-    let use_existing = !opts.session_id.is_empty()
-    let multi_pages = urls.len() > 1u64
+    // Sort by pages_affected DESC, then max_duration_ms DESC
+    let m = out.len()
+    let i: u64 = 1u64
+    while i < m {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let swap = (cur.pages_affected > prev.pages_affected)
+                || (cur.pages_affected == prev.pages_affected && cur.max_duration_ms > prev.max_duration_ms)
+            if !swap {
+                break
+            }
+            out[j] = prev.clone()
+            j = j - 1u64
+        }
+        out[j] = move cur
+        i = i + 1u64
+    }
+    out
+}
+
+fn page_snapshot_path(run_dir: str, page_idx: u64) -> str {
+    std.path.join(run_dir, "page-${page_idx}.json")
+}
+
+fn load_page_snapshot(run_dir: str, page_idx: u64) -> Option<AuditPageSnapshot> needs { std.sys.Fs } {
+    let p = page_snapshot_path(run_dir, page_idx)
+    if !fs_exists_ok(p) {
+        return .None
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(p)? }
+    let .Some(text) = text_opt else { return .None }
+    try { std.json.decode<AuditPageSnapshot>(text)? }
+}
+
+fn save_page_snapshot(run_dir: str, snap: AuditPageSnapshot) needs { std.sys.Fs } {
+    let p = page_snapshot_path(run_dir, snap.index)
+    write_json_0600_atomic(p, std.json.encode(snap))
+}
+
+priv fn build_audit_report_from_snapshots(
+    run_id: str,
+    run_dir: str,
+    vp_names: Vec<str>,
+    snaps: Vec<AuditPageSnapshot>,
+    has_baseline: bool,
+    baseline_sigs: Map<str, bool>,
+    include_raw_bugs: bool,
+    elapsed_ms: u64,
+    html_report_path: str,
+) -> AuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let page_results: Vec<AuditPageResult> = Vec.new()
     let all_bugs: Vec<Bug> = Vec.new()
     let all_annot: Vec<str> = Vec.new()
@@ -268,15 +525,277 @@ pub fn run_site_audit(
     let any_settle_capped = false
     let first_net_err = ""
 
-    // Acquire either the explicitly requested existing session (NEVER silently spawn about:blank!)
-    // or a single isolated ephemeral session so each page is loaded ONCE and swept across all viewports.
+    for sn in snaps {
+        page_results.push(sn.page_result.clone())
+        ignored_count = ignored_count + sn.ignored_count
+        if !sn.page_result.ready {
+            all_ready = false
+        }
+        if sn.page_result.settle_capped {
+            any_settle_capped = true
+        }
+        if first_net_err.is_empty() && !sn.page_result.network_error.is_empty() {
+            first_net_err = sn.page_result.network_error.clone()
+        }
+        for b in sn.bugs {
+            all_bugs.push(b.clone())
+        }
+        for af in sn.annotated_files {
+            all_annot.push(af.clone())
+        }
+        for cf in sn.clean_files {
+            all_clean.push(cf.clone())
+        }
+    }
+
+    let new_bugs: Vec<Bug> = Vec.new()
+    if has_baseline {
+        for b in all_bugs {
+            let sig = bug_baseline_signature(b)
+            let legacy_sig = "|${b.kind}|${b.viewport}|${normalize_bug_selector(b.selector)}"
+            if !baseline_sigs.contains(sig) && !baseline_sigs.contains(legacy_sig) {
+                new_bugs.push(b.clone())
+            }
+        }
+    }
+
+    let summary = summarize_bugs(all_bugs)
+    let grouped = group_bugs(all_bugs)
+    let repeat_slow = compute_repeat_slow_apis(page_results)
+    let eff_ready = first_net_err.is_empty() && all_ready
+    let status_sum = if has_baseline { summarize_bugs(new_bugs) } else { summary }
+    let overall_status = compute_check_status(eff_ready, first_net_err, status_sum)
+    let overall_ok = overall_status == "pass"
+    let unique_cnt = grouped.len()
+    let total_inst = summary.total_bugs
+
+    let raw_bugs_path = ""
+    let out_bugs: Vec<Bug> = if include_raw_bugs || all_bugs.is_empty() {
+        move all_bugs
+    } else {
+        if try { write_raw_bugs_sidecar(all_bugs)? } is .Ok(p) {
+            raw_bugs_path = p
+            Vec.new()
+        } else {
+            move all_bugs
+        }
+    }
+
+    AuditReport {
+        ok: overall_ok,
+        ready: eff_ready,
+        status: overall_status,
+        network_error: first_net_err,
+        run_dir: run_dir.clone(),
+        audit_job_id: run_id.clone(),
+        html_report_path: html_report_path.clone(),
+        pages_checked: page_results.len(),
+        viewports: vp_names.clone(),
+        pages: move page_results,
+        unique_bug_count: unique_cnt,
+        total_bug_instances: total_inst,
+        settle_capped: any_settle_capped,
+        summary,
+        bugs: move out_bugs,
+        raw_bugs_path,
+        grouped_bugs: move grouped,
+        repeat_slow_apis: move repeat_slow,
+        has_baseline,
+        new_bugs: move new_bugs,
+        ignored_count,
+        annotated_files: move all_annot,
+        clean_files: move all_clean,
+        elapsed_ms,
+    }
+}
+
+fn update_job_and_busy_progress(
+    state_dir: str,
+    daemon_pid: u32,
+    run_id: str,
+    run_dir: str,
+    started_ms: u64,
+    pages_done: u64,
+    pages_total: u64,
+    status: str,
+    err_msg: str,
+    pages: Vec<AuditPageResult>,
+    move report_opt: Option<AuditReport>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let progress = "${pages_done} of ${pages_total} pages done"
+    let now = now_ms()
+    let el = if now >= started_ms { now - started_ms } else { 0u64 }
+    let rep_path = std.path.join(run_dir, "report.json")
+    let html_p = match report_opt {
+        .Some(r) => r.html_report_path.clone(),
+        .None => "",
+    }
+    let jst = AuditJobStatus {
+        ok: status != "error",
+        audit_job_id: run_id.clone(),
+        status: status.clone(),
+        progress: progress.clone(),
+        pages_done,
+        pages_total,
+        started_ms,
+        elapsed_ms: el,
+        run_dir: run_dir.clone(),
+        report_path: if fs_exists_ok(rep_path) { rep_path } else { "" },
+        html_report_path: html_p,
+        error: err_msg.clone(),
+        pages: pages.clone(),
+        report: move report_opt,
+    }
+    write_json_0600_atomic(std.path.join(run_dir, "job.json"), std.json.encode(jst))
+    if !state_dir.is_empty() && daemon_pid > 0u32 && status == "running" {
+        write_daemon_busy(state_dir, DaemonBusyState {
+            busy: true,
+            daemon_pid,
+            active_op: "audit",
+            started_ms,
+            progress,
+            run_dir: run_dir.clone(),
+        })
+    }
+}
+
+pub fn read_audit_job_status(job_id_or_dir: str) -> AuditJobStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BviewError } {
+    let trimmed = job_id_or_dir.trim()
+    if trimmed.is_empty() {
+        fail berr("invalid_job_id", "audit-status requires a job_id or run_dir")
+    }
+    let run_dir = if trimmed.contains("/") {
+        trimmed.clone()
+    } else {
+        std.path.join(default_runs_dir(), trimmed)
+    }
+    let job_file = std.path.join(run_dir, "job.json")
+    if !fs_exists_ok(job_file) {
+        fail berr("job_not_found", "audit job not found: ${trimmed}")
+    }
+    let text: str = try { std.sys.Fs.read_text(job_file)? } catch {
+        _ => fail berr("job_read", "failed to read job status: ${job_file}")
+    }
+    let st: AuditJobStatus = try { std.json.decode<AuditJobStatus>(text)? } catch {
+        _ => fail berr("job_decode", "failed to parse job status JSON: ${job_file}")
+    }
+    if st.status == "running" && st.started_ms > 0u64 {
+        let now = now_ms()
+        if now >= st.started_ms {
+            st.elapsed_ms = now - st.started_ms
+        }
+    }
+    st
+}
+
+pub fn run_site_audit(
+    _ws_url: str,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    opts: AuditOptions,
+) -> AuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let started_ms = now_ms()
+    let is_resume = !opts.resume_dir.trim().is_empty()
+
+    let run_id = ""
+    let run_dir = ""
+    let urls: Vec<str> = Vec.new()
+    let vp_csv = opts.viewports_csv.clone()
+    let eff_opts = opts
+
+    if is_resume {
+        run_dir = eff_opts.resume_dir.trim()
+        let meta_path = std.path.join(run_dir, "meta.json")
+        let meta_txt: str = try { std.sys.Fs.read_text(meta_path)? } catch {
+            _ => fail berr("resume_read", "failed to read audit meta.json from '${run_dir}'")
+        }
+        let meta: AuditRunMeta = try { std.json.decode<AuditRunMeta>(meta_txt)? } catch {
+            _ => fail berr("resume_decode", "invalid meta.json in '${run_dir}'")
+        }
+        run_id = meta.run_id.clone()
+        urls = meta.urls.clone()
+        if vp_csv.is_empty() {
+            vp_csv = meta.viewports_csv.clone()
+        }
+        if eff_opts.annotate_path.is_empty() {
+            eff_opts.annotate_path = meta.annotate_path.clone()
+        }
+        if eff_opts.baseline_path.is_empty() {
+            eff_opts.baseline_path = meta.baseline_path.clone()
+        }
+        if eff_opts.ignore_path.is_empty() {
+            eff_opts.ignore_path = meta.ignore_path.clone()
+        }
+        if eff_opts.session_id.is_empty() {
+            eff_opts.session_id = meta.session_id.clone()
+        }
+        if eff_opts.html_report_path.is_empty() {
+            eff_opts.html_report_path = meta.html_report_path.clone()
+        }
+        if eff_opts.steps_json.is_empty() {
+            eff_opts.steps_json = meta.steps_json.clone()
+        }
+        eff_opts.settle_ms = meta.settle_ms
+        eff_opts.warn_ms = meta.warn_ms
+        eff_opts.timeout_ms = meta.timeout_ms
+        eff_opts.full_page = meta.full_page
+        eff_opts.detect_placeholders = meta.detect_placeholders
+        eff_opts.flag_ellipsis = meta.flag_ellipsis
+        eff_opts.a11y = meta.a11y
+        eff_opts.runs = meta.runs
+    } else {
+        urls = parse_audit_urls(eff_opts.urls_raw)?
+        let (rid, rdir) = make_audit_run_dir()?
+        run_id = rid
+        run_dir = rdir
+        let meta = AuditRunMeta {
+            run_id: run_id.clone(),
+            run_dir: run_dir.clone(),
+            urls: urls.clone(),
+            viewports_csv: if vp_csv.is_empty() { "desktop" } else { vp_csv.clone() },
+            session_id: eff_opts.session_id.clone(),
+            browser_context_id: "",
+            timeout_ms: eff_opts.timeout_ms,
+            settle_ms: eff_opts.settle_ms,
+            warn_ms: eff_opts.warn_ms,
+            annotate_path: eff_opts.annotate_path.clone(),
+            full_page: eff_opts.full_page,
+            baseline_path: eff_opts.baseline_path.clone(),
+            ignore_path: eff_opts.ignore_path.clone(),
+            include_raw_bugs: eff_opts.include_raw_bugs,
+            detect_placeholders: eff_opts.detect_placeholders,
+            flag_ellipsis: eff_opts.flag_ellipsis,
+            a11y: eff_opts.a11y,
+            runs: eff_opts.runs,
+            steps_json: eff_opts.steps_json.clone(),
+            html_report_path: eff_opts.html_report_path.clone(),
+        }
+        write_json_0600_atomic(std.path.join(run_dir, "meta.json"), std.json.encode(meta))
+    }
+
+    let vps = parse_viewports(if vp_csv.is_empty() { "desktop" } else { vp_csv })?
+    let ignore_pats = load_ignore_patterns(eff_opts.ignore_path)?
+    let has_baseline = !eff_opts.baseline_path.trim().is_empty()
+    let baseline_sigs = if has_baseline {
+        load_baseline_signatures(eff_opts.baseline_path)?
+    } else {
+        Map.new()
+    }
+
+    let vp_names: Vec<str> = Vec.new()
+    for vp in vps {
+        vp_names.push(vp.name.clone())
+    }
+
+    let use_existing = !eff_opts.session_id.is_empty()
     let sess = if use_existing {
-        let .Some(existing) = sessions.remove(opts.session_id) else {
-            fail berr("session_lost", "session '${opts.session_id}' does not exist or was closed")
+        let .Some(existing) = sessions.remove(eff_opts.session_id) else {
+            fail berr("session_lost", "session '${eff_opts.session_id}' does not exist or was closed")
         }
         if !session_is_alive(mut client, existing) {
             session_close(mut client, existing)
-            fail berr("session_lost", "session '${opts.session_id}' browser target closed or crashed")
+            fail berr("session_lost", "session '${eff_opts.session_id}' browser target closed or crashed")
         }
         move existing
     } else {
@@ -284,34 +803,165 @@ pub fn run_site_audit(
     }
     let orig_vp = sess.viewport.clone()
 
+    let snaps: Vec<AuditPageSnapshot> = Vec.new()
+    let completed_pages_preview: Vec<AuditPageResult> = Vec.new()
+    let seen_slugs: Map<str, u64> = Map.new()
+    let total_pages = urls.len()
+
+    update_job_and_busy_progress(
+        eff_opts.state_dir,
+        eff_opts.daemon_pid,
+        run_id,
+        run_dir,
+        started_ms,
+        0u64,
+        total_pages,
+        "running",
+        "",
+        completed_pages_preview,
+        .None,
+    )
+
     let p_idx: u64 = 0u64
     for u in urls {
-        let nav_res = try { session_navigate_settled(mut client, mut sess, u, opts.timeout_ms, opts.settle_ms)? }
-        if nav_res is .Err(e) {
-            if use_existing {
-                match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
-                    .Ok(_) => (),
-                    .Err(_) => (),
+        let slug = route_slug(u)
+        let prev_sc: u64 = seen_slugs.lookup(slug) ?? 0u64
+
+        // On `--resume`, reuse previously completed non-failed pages without re-navigating!
+        if is_resume {
+            if load_page_snapshot(run_dir, p_idx) is .Some(prev_snap) {
+                if prev_snap.completed && !prev_snap.failed && prev_snap.page_result.network_error.is_empty() {
+                    seen_slugs.insert(slug, prev_sc + 1u64)
+                    completed_pages_preview.push(prev_snap.page_result.clone())
+                    snaps.push(move prev_snap)
+                    p_idx = p_idx + 1u64
+                    update_job_and_busy_progress(
+                        eff_opts.state_dir,
+                        eff_opts.daemon_pid,
+                        run_id,
+                        run_dir,
+                        started_ms,
+                        p_idx,
+                        total_pages,
+                        "running",
+                        "",
+                        completed_pages_preview,
+                        .None,
+                    )
+                    continue
                 }
-                sessions.insert(sess.session_id.clone(), move sess)
-            } else {
-                session_close(mut client, sess)
             }
-            fail e
         }
-        let p_annot = audit_page_annotate_path(opts.annotate_path, p_idx, multi_pages)
+
+        let p_annot = audit_page_annotate_path(eff_opts.annotate_path, u, run_dir, p_idx, seen_slugs)
+        seen_slugs.insert(slug, prev_sc + 1u64)
+
+        let nav_res = try { session_navigate_settled(mut client, mut sess, u, eff_opts.timeout_ms, eff_opts.settle_ms)? }
+        if nav_res is .Err(e) {
+            // Record failed page snapshot and continue so zero completed pages are lost!
+            let fail_bug = Bug {
+                kind: "NETWORK_FAILED",
+                severity: "critical",
+                viewport: vps[0].name.clone(),
+                page: url_path_only(u),
+                selector: clean_network_url(u),
+                label: e.code.clone(),
+                detail: e.message.clone(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            }
+            let pr = AuditPageResult {
+                url: clean_network_url(u),
+                ok: false,
+                ready: false,
+                status: "network_error",
+                network_error: e.code.clone(),
+                bug_count: 1u64,
+                unique_bug_count: 1u64,
+                page_load_ms: 0u64,
+                content_ready_ms: 0u64,
+                settle_ms_used: 0u64,
+                settle_capped: false,
+                slowest_request_ms: 0u64,
+                slow_requests: Vec.new(),
+                run_timings: .None,
+                viewport_results: Vec.new(),
+                annotated_files: Vec.new(),
+                clean_files: Vec.new(),
+            }
+            let fsnap = AuditPageSnapshot {
+                index: p_idx,
+                url: clean_network_url(u),
+                completed: false,
+                failed: true,
+                page_result: pr.clone(),
+                bugs: [fail_bug],
+                slow_requests: Vec.new(),
+                annotated_files: Vec.new(),
+                clean_files: Vec.new(),
+                ignored_count: 0u64,
+            }
+            save_page_snapshot(run_dir, fsnap)
+            completed_pages_preview.push(pr)
+            snaps.push(move fsnap)
+            p_idx = p_idx + 1u64
+            let partial_rep = build_audit_report_from_snapshots(
+                run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
+            )
+            write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
+            update_job_and_busy_progress(
+                eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
+            )
+            continue
+        }
+
+        let load_samples: Vec<u64> = [sess.last_page_load_ms]
+        let ready_samples: Vec<u64> = [if sess.last_content_ready_ms >= sess.last_page_load_ms { sess.last_content_ready_ms } else { sess.last_page_load_ms + sess.last_settle_ms_used }]
+        let eff_runs = if eff_opts.runs <= 1u64 { 1u64 } else { eff_opts.runs }
+        let ri: u64 = 1u64
+        while ri < eff_runs {
+            if try { session_navigate_settled(mut client, mut sess, u, eff_opts.timeout_ms, eff_opts.settle_ms)? } is .Ok(_) {
+                load_samples.push(sess.last_page_load_ms)
+                let cr = if sess.last_content_ready_ms >= sess.last_page_load_ms { sess.last_content_ready_ms } else { sess.last_page_load_ms + sess.last_settle_ms_used }
+                ready_samples.push(cr)
+            }
+            ri = ri + 1u64
+        }
+
+        if !eff_opts.steps_json.is_empty() {
+            let st_res = try { execute_pre_check_steps(mut client, mut sess, eff_opts.steps_json, u, eff_opts.settle_ms)? }
+            if st_res is .Err(e) {
+                if use_existing {
+                    match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    sessions.insert(sess.session_id.clone(), move sess)
+                } else {
+                    session_close(mut client, sess)
+                }
+                fail e
+            }
+        }
+
         let chk_res = try {
             session_check_multi_viewport_existing(
                 mut client,
                 mut sess,
                 vps,
                 MultiCheckOpts {
-                    timeout_ms: opts.timeout_ms,
-                    settle_ms: opts.settle_ms,
-                    warn_ms: opts.warn_ms,
+                    timeout_ms: eff_opts.timeout_ms,
+                    settle_ms: eff_opts.settle_ms,
+                    warn_ms: eff_opts.warn_ms,
                     annotate_path: p_annot,
-                    full_page: opts.full_page,
-                    detect_placeholders: opts.detect_placeholders,
+                    full_page: eff_opts.full_page,
+                    detect_placeholders: eff_opts.detect_placeholders,
+                    flag_ellipsis: eff_opts.flag_ellipsis,
+                    a11y: eff_opts.a11y,
+                    steps_json: "",
+                    always_vp_suffix: true,
                 },
             )?
         }
@@ -330,29 +980,15 @@ pub fn run_site_audit(
                 fail e
             },
         }
+
         let page_kept_bugs: Vec<Bug> = Vec.new()
+        let page_ignored: u64 = 0u64
         for b in rep.bugs {
             if bug_is_ignored(b, ignore_pats) {
-                ignored_count = ignored_count + 1u64
+                page_ignored = page_ignored + 1u64
             } else {
-                all_bugs.push(b.clone())
                 page_kept_bugs.push(b.clone())
             }
-        }
-        if !rep.ready {
-            all_ready = false
-        }
-        if rep.settle_capped {
-            any_settle_capped = true
-        }
-        if first_net_err.is_empty() && !rep.network_error.is_empty() {
-            first_net_err = rep.network_error.clone()
-        }
-        for af in rep.annotated_files {
-            all_annot.push(af.clone())
-        }
-        for cf in rep.clean_files {
-            all_clean.push(cf.clone())
         }
         let compact_vrs: Vec<ViewportCheckResult> = Vec.new()
         for vr in rep.viewport_results {
@@ -362,24 +998,52 @@ pub fn run_site_audit(
             compact_vrs.push(move cv)
         }
         let page_sum = summarize_bugs(page_kept_bugs)
+        let page_grouped = group_bugs(page_kept_bugs)
         let page_status = compute_check_status(rep.ready, rep.network_error, page_sum)
-        page_results.push(AuditPageResult {
+        let pr = AuditPageResult {
             url: clean_network_url(u),
             ok: page_status == "pass",
             ready: rep.ready,
             status: page_status,
             network_error: rep.network_error.clone(),
             bug_count: page_kept_bugs.len(),
+            unique_bug_count: page_grouped.len(),
             page_load_ms: rep.page_load_ms,
-            load_ms: rep.page_load_ms,
+            content_ready_ms: rep.content_ready_ms,
             settle_ms_used: rep.settle_ms_used,
             settle_capped: rep.settle_capped,
             slowest_request_ms: rep.slowest_request_ms,
+            slow_requests: rep.slow_requests.clone(),
+            run_timings: if load_samples.len() > 1u64 { .Some(compute_run_timing_stats(load_samples, ready_samples)) } else { rep.run_timings.clone() },
             viewport_results: move compact_vrs,
             annotated_files: Vec.new(),
             clean_files: Vec.new(),
-        })
+        }
+        let snap = AuditPageSnapshot {
+            index: p_idx,
+            url: clean_network_url(u),
+            completed: rep.network_error.is_empty(),
+            failed: !rep.network_error.is_empty(),
+            page_result: pr.clone(),
+            bugs: move page_kept_bugs,
+            slow_requests: rep.slow_requests.clone(),
+            annotated_files: rep.annotated_files.clone(),
+            clean_files: rep.clean_files.clone(),
+            ignored_count: page_ignored,
+        }
+        // Persist page-by-page immediately so zero completed pages are ever lost!
+        save_page_snapshot(run_dir, snap)
+        completed_pages_preview.push(pr)
+        snaps.push(move snap)
         p_idx = p_idx + 1u64
+
+        let partial_rep = build_audit_report_from_snapshots(
+            run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
+        )
+        write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
+        update_job_and_busy_progress(
+            eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
+        )
     }
 
     if use_existing {
@@ -392,62 +1056,191 @@ pub fn run_site_audit(
         session_close(mut client, sess)
     }
 
-    let new_bugs: Vec<Bug> = Vec.new()
-    if has_baseline {
-        for b in all_bugs {
-            let sig = bug_baseline_signature(b)
-            if !baseline_sigs.contains(sig) {
-                new_bugs.push(b.clone())
-            }
-        }
-    }
-
-    let summary = summarize_bugs(all_bugs)
-    let grouped = group_bugs(all_bugs)
-    let eff_ready = first_net_err.is_empty() && all_ready
-    let status_sum = if has_baseline { summarize_bugs(new_bugs) } else { summary }
-    let overall_status = compute_check_status(eff_ready, first_net_err, status_sum)
-    let overall_ok = overall_status == "pass"
-    let unique_cnt = grouped.len()
-    let total_inst = summary.total_bugs
-
-    let raw_bugs_path = ""
-    let out_bugs: Vec<Bug> = if opts.include_raw_bugs || all_bugs.is_empty() {
-        move all_bugs
+    let final_html_path = if !eff_opts.html_report_path.trim().is_empty() {
+        eff_opts.html_report_path.trim()
     } else {
-        if try { write_raw_bugs_sidecar(all_bugs)? } is .Ok(p) {
-            raw_bugs_path = p
-            Vec.new()
-        } else {
-            move all_bugs
+        std.path.join(run_dir, "report.html")
+    }
+    let final_rep = build_audit_report_from_snapshots(
+        run_id,
+        run_dir,
+        vp_names,
+        snaps,
+        has_baseline,
+        baseline_sigs,
+        eff_opts.include_raw_bugs,
+        timer.elapsed_ms(),
+        final_html_path,
+    )
+    // Auto-generate zero-CDN offline HTML report in run_dir (and at --html-report if specified!)
+    let run_html = std.path.join(run_dir, "report.html")
+    match try { generate_offline_html_report(final_rep, run_html)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    if final_html_path != run_html {
+        match try { generate_offline_html_report(final_rep, final_html_path)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
         }
     }
+    write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(final_rep))
+    update_job_and_busy_progress(
+        eff_opts.state_dir,
+        eff_opts.daemon_pid,
+        run_id,
+        run_dir,
+        started_ms,
+        total_pages,
+        total_pages,
+        "done",
+        "",
+        completed_pages_preview,
+        .Some(final_rep.clone()),
+    )
+    final_rep
+}
 
-    AuditReport {
-        ok: overall_ok,
-        ready: eff_ready,
-        status: overall_status,
-        network_error: first_net_err,
-        pages_checked: page_results.len(),
-        viewports: move vp_names,
-        pages: move page_results,
-        unique_bug_count: unique_cnt,
-        total_bug_instances: total_inst,
-        settle_capped: any_settle_capped,
-        summary,
-        bugs: move out_bugs,
-        raw_bugs_path,
-        grouped_bugs: move grouped,
-        has_baseline,
-        new_bugs: move new_bugs,
-        ignored_count,
-        annotated_files: move all_annot,
-        clean_files: move all_clean,
-        elapsed_ms: timer.elapsed_ms(),
+// Launch an async background audit job that persists page-by-page into /tmp/bview-runs/<run-id>/
+// and connects directly to Chrome CDP without blocking the daemon IPC loop!
+pub fn start_async_audit_job(
+    state_dir: str,
+    opts: AuditOptions,
+    browser_context_id: str,
+) -> AuditJobStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let urls = parse_audit_urls(opts.urls_raw)?
+    let (run_id, run_dir) = make_audit_run_dir()?
+    let started_ms = now_ms()
+    let meta = AuditRunMeta {
+        run_id: run_id.clone(),
+        run_dir: run_dir.clone(),
+        urls: urls.clone(),
+        viewports_csv: if opts.viewports_csv.is_empty() { "desktop" } else { opts.viewports_csv.clone() },
+        session_id: "",
+        browser_context_id: browser_context_id.clone(),
+        timeout_ms: opts.timeout_ms,
+        settle_ms: opts.settle_ms,
+        warn_ms: opts.warn_ms,
+        annotate_path: opts.annotate_path.clone(),
+        full_page: opts.full_page,
+        baseline_path: opts.baseline_path.clone(),
+        ignore_path: opts.ignore_path.clone(),
+        include_raw_bugs: opts.include_raw_bugs,
+        detect_placeholders: opts.detect_placeholders,
+        flag_ellipsis: opts.flag_ellipsis,
+        a11y: opts.a11y,
+        runs: opts.runs,
+        steps_json: opts.steps_json.clone(),
+        html_report_path: opts.html_report_path.clone(),
+    }
+    write_json_0600_atomic(std.path.join(run_dir, "meta.json"), std.json.encode(meta))
+    let init_status = AuditJobStatus {
+        ok: true,
+        audit_job_id: run_id.clone(),
+        status: "running",
+        progress: "0 of ${urls.len()} pages done",
+        pages_done: 0u64,
+        pages_total: urls.len(),
+        started_ms,
+        elapsed_ms: 0u64,
+        run_dir: run_dir.clone(),
+        report_path: "",
+        html_report_path: "",
+        error: "",
+        pages: Vec.new(),
+        report: .None,
+    }
+    write_json_0600_atomic(std.path.join(run_dir, "job.json"), std.json.encode(init_status))
+
+    let self_bin: str = try { std.sys.Process.self_path()? } catch {
+        e => fail berr("self_path", "failed to resolve bview binary: ${e.path}")
+    }
+    let cmd = std.sys.Command {
+        program: self_bin,
+        args: ["__audit_job", "--resume", run_dir.clone(), "--state-dir", state_dir.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        e => fail berr("audit_job_spawn", "failed to spawn background audit job: ${e.path}")
+    }
+    let det = std.sys.IoChild.detach(move child)
+    match move det {
+        .Ok(_) => (),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: fc, error: _ } = move de
+            std.sys.IoChild.abort(move fc)
+            fail berr("audit_job_detach", "failed to detach background audit job")
+        },
+    }
+    init_status
+}
+
+pub fn run_audit_job_worker(run_dir: str, state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    std.sys.Process.ignore_sigpipe()
+    let meta_txt_opt: Option<str> = try { std.sys.Fs.read_text(std.path.join(run_dir, "meta.json"))? }
+    let .Some(meta_txt) = meta_txt_opt else { return 1u8 }
+    let meta_opt: Option<AuditRunMeta> = try { std.json.decode<AuditRunMeta>(meta_txt)? }
+    let .Some(meta) = meta_opt else { return 1u8 }
+
+    let st_opt = load_daemon_state(state_dir)
+    let .Some(st) = st_opt else {
+        update_job_and_busy_progress("", 0u32, meta.run_id, run_dir, now_ms(), 0u64, meta.urls.len(), "error", "daemon is not running", Vec.new(), .None)
+        return 1u8
+    }
+    let cdp_res = try { CdpClient.connect(st.ws_url, 8000u64)? }
+    let client = match move cdp_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            update_job_and_busy_progress("", 0u32, meta.run_id, run_dir, now_ms(), 0u64, meta.urls.len(), "error", e.message, Vec.new(), .None)
+            return 1u8
+        },
+    }
+    let sessions: Map<str, BrowserSession> = Map.new()
+    let opts = AuditOptions {
+        urls_raw: "",
+        viewports_csv: meta.viewports_csv.clone(),
+        session_id: "",
+        timeout_ms: meta.timeout_ms,
+        settle_ms: meta.settle_ms,
+        warn_ms: meta.warn_ms,
+        annotate_path: meta.annotate_path.clone(),
+        full_page: meta.full_page,
+        baseline_path: meta.baseline_path.clone(),
+        ignore_path: meta.ignore_path.clone(),
+        include_raw_bugs: meta.include_raw_bugs,
+        detect_placeholders: meta.detect_placeholders,
+        flag_ellipsis: meta.flag_ellipsis,
+        a11y: meta.a11y,
+        runs: meta.runs,
+        steps_json: meta.steps_json.clone(),
+        resume_dir: run_dir.clone(),
+        html_report_path: meta.html_report_path.clone(),
+        state_dir: "",
+        daemon_pid: 0u32,
+    }
+    let res = try { run_site_audit(st.ws_url, mut client, mut sessions, opts)? }
+    CdpClient.close(move client)
+    match move res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            update_job_and_busy_progress("", 0u32, meta.run_id, run_dir, now_ms(), 0u64, meta.urls.len(), "error", e.message, Vec.new(), .None)
+            1u8
+        },
     }
 }
 
-test "audit URL parsing and relative path resolution" {
+test "audit URL parsing, relative paths, and structured ignore rules" {
     let u1 = parse_audit_urls("http://127.0.0.1:8080/home,/about,/pricing")?
     assert u1.len() == 3u64
     assert u1[0] == "http://127.0.0.1:8080/home"
@@ -457,4 +1250,20 @@ test "audit URL parsing and relative path resolution" {
     let u2 = parse_audit_urls("[\"http://127.0.0.1:8080/a\",\"/b\"]")?
     assert u2.len() == 2u64
     assert u2[1] == "http://127.0.0.1:8080/b"
+
+    let b = Bug {
+        kind: "CLIPPED",
+        severity: "high",
+        viewport: "desktop",
+        page: "/products",
+        selector: "#promo-badge",
+        label: "Promo",
+        detail: "clipped",
+        x: 0.0, y: 0.0, w: 40.0, h: 20.0,
+    }
+    assert bug_is_ignored(b, ["clipped:#promo-badge"])
+    assert bug_is_ignored(b, ["/products|clipped:#promo-badge"])
+    assert !bug_is_ignored(b, ["/settings|clipped:#promo-badge"])
+    assert route_slug("https://example.com/products?tab=all") == "products"
+    assert route_slug("https://example.com/") == "index"
 }

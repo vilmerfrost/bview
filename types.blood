@@ -338,6 +338,78 @@ pub struct ConsoleEntry {
     pub is_exception: bool,
 }
 
+pub fn default_runs_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BVIEW_RUNS_DIR") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => std.path.join(std.sys.temp_dir(), "bview-runs"),
+    }
+}
+
+pub fn route_slug(url: str) -> str {
+    let trimmed = url.trim()
+    let path_part = trimmed.clone()
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let off: u64 = if trimmed.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest = str_slice_copy(trimmed, off, trimmed.len())
+        path_part = match try { rest.find("/")? } {
+            .Ok(p) => str_slice_copy(rest, p, rest.len()),
+            .Err(_) => "/",
+        }
+    }
+    if try { path_part.find("?")? } is .Ok(qp) {
+        path_part = str_slice_copy(path_part, 0u64, qp)
+    }
+    if try { path_part.find("#")? } is .Ok(hp) {
+        path_part = str_slice_copy(path_part, 0u64, hp)
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let prev_dash = true
+    let n = path_part.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < 48u64 {
+        let b = path_part.byte(i)
+        let is_alnum = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if is_alnum {
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lb)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i = i + 1u64
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end = end - 1u64
+    }
+    let clean = str_slice_copy(s, 0u64, end)
+    if clean.is_empty() { "index" } else { clean }
+}
+
+pub fn url_path_only(url: str) -> str {
+    let trimmed = url.trim()
+    let path_part = trimmed.clone()
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let off: u64 = if trimmed.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest = str_slice_copy(trimmed, off, trimmed.len())
+        path_part = match try { rest.find("/")? } {
+            .Ok(p) => str_slice_copy(rest, p, rest.len()),
+            .Err(_) => "/",
+        }
+    }
+    if try { path_part.find("?")? } is .Ok(qp) {
+        path_part = str_slice_copy(path_part, 0u64, qp)
+    }
+    if try { path_part.find("#")? } is .Ok(hp) {
+        path_part = str_slice_copy(path_part, 0u64, hp)
+    }
+    if path_part.is_empty() { "/" } else { path_part }
+}
+
 @derive(std.Json, std.Eq)
 pub struct NetworkEntry {
     pub url: str,
@@ -348,6 +420,58 @@ pub struct NetworkEntry {
     pub resource_type: str,
     pub duration_ms: u64 = 0u64,
     pub from_cache: bool = false,
+    pub unfinished: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct SlowRequestInfo {
+    pub url: str,
+    pub method: str,
+    pub status: i64,
+    pub duration_ms: u64,
+    pub unfinished: bool = false,
+    pub resource_type: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct RepeatSlowApi {
+    pub path: str,
+    pub pages_affected: u64,
+    pub max_duration_ms: u64,
+    pub avg_duration_ms: u64,
+    pub summary: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RunTimingStats {
+    pub runs: u64,
+    pub median_ms: u64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub content_ready_median_ms: u64 = 0u64,
+    pub content_ready_min_ms: u64 = 0u64,
+    pub content_ready_max_ms: u64 = 0u64,
+    pub samples_ms: Vec<u64> = [],
+}
+
+fn is_static_asset_url(url: str) -> bool {
+    let path = ascii_lower(url_path_only(url))
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".css")
+        || path.ends_with(".map")
+        || path.ends_with(".woff")
+        || path.ends_with(".woff2")
+        || path.ends_with(".ttf")
+        || path.ends_with(".otf")
+        || path.ends_with(".eot")
+        || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".gif")
+        || path.ends_with(".webp")
+        || path.ends_with(".svg")
+        || path.ends_with(".ico")
 }
 
 pub fn filter_network_entries(entries: Vec<NetworkEntry>, include_all: bool) -> Vec<NetworkEntry> {
@@ -356,7 +480,29 @@ pub fn filter_network_entries(entries: Vec<NetworkEntry>, include_all: bool) -> 
     }
     let out: Vec<NetworkEntry> = Vec.new()
     for e in entries {
-        if e.ok && (e.status == 304i64 || e.from_cache) {
+        // Always include failures (4xx/5xx/network errors)
+        if !e.ok || e.status >= 400i64 {
+            out.push(e.clone())
+            continue
+        }
+        // Hide 304 / cache hits by default
+        if e.status == 304i64 || e.from_cache {
+            continue
+        }
+        // Hide static asset chatter unless it's an API call or XHR/Fetch
+        let rt = ascii_lower(e.resource_type)
+        let is_xhr_fetch = rt == "xhr" || rt == "fetch"
+        let low_u = ascii_lower(e.url)
+        let is_api_url = low_u.contains("/api/") || low_u.ends_with("/api") || low_u.contains("/graphql")
+        if is_xhr_fetch || is_api_url {
+            out.push(e.clone())
+            continue
+        }
+        if is_static_asset_url(e.url) || rt == "stylesheet" || rt == "script" || rt == "image" || rt == "font" || rt == "media" || rt == "manifest" {
+            continue
+        }
+        // Also skip document shell unless slow/failed
+        if rt == "document" && e.duration_ms < 1000u64 {
             continue
         }
         out.push(e.clone())
@@ -370,6 +516,12 @@ pub struct MapElement {
     pub tag: str,
     pub role: str,
     pub label: str,
+    @std.Json(omit_empty)
+    pub aria_description: str = "",
+    @std.Json(omit_empty)
+    pub href: str = "",
+    @std.Json(omit_empty)
+    pub r#region: str = "main",
     pub selector: str,
     pub input_type: str,
     pub x: f64,
@@ -382,6 +534,8 @@ pub struct MapElement {
 @derive(std.Json)
 pub struct MapReport {
     pub ok: bool,
+    pub ready: bool = true,
+    pub status: str = "pass",
     pub session_id: str,
     pub url: str,
     pub viewport: str,
@@ -396,10 +550,22 @@ pub struct MapReport {
 }
 
 @derive(std.Json, std.Eq)
+pub struct PreCheckStep {
+    pub action: str,
+    pub selector: str = "",
+    pub value: str = "",
+    pub text: str = "",
+    pub timeout_ms: u64 = 5000u64,
+    pub url: str = "",
+}
+
+@derive(std.Json, std.Eq)
 pub struct Bug {
     pub kind: str,
     pub severity: str,
     pub viewport: str,
+    @std.Json(omit_empty)
+    pub page: str = "",
     pub selector: str,
     pub label: str,
     pub detail: str,
@@ -413,6 +579,8 @@ pub struct Bug {
 pub struct GroupedBug {
     pub kind: str,
     pub severity: str,
+    @std.Json(omit_empty)
+    pub page: str = "",
     pub pattern: str,
     pub count: u64,
     pub viewports: Vec<str>,
@@ -453,7 +621,15 @@ pub struct CheckSummary {
     pub empty_image: u64 = 0u64,
     pub empty_placeholder: u64 = 0u64,
     pub row_misalignment: u64 = 0u64,
+    pub touching_controls: u64 = 0u64,
+    pub uneven_spacing: u64 = 0u64,
+    pub duplicate_truncated_label: u64 = 0u64,
+    pub low_contrast: u64 = 0u64,
+    pub clipped_focus_outline: u64 = 0u64,
+    pub missing_a11y_name: u64 = 0u64,
+    pub small_target: u64 = 0u64,
     pub stuck_loading: u64 = 0u64,
+    pub still_fetching: u64 = 0u64,
     pub slow_page: u64 = 0u64,
     pub slow_request: u64 = 0u64,
     pub zero_size_interactive: u64,
@@ -474,7 +650,15 @@ pub fn empty_summary() -> CheckSummary {
         empty_image: 0u64,
         empty_placeholder: 0u64,
         row_misalignment: 0u64,
+        touching_controls: 0u64,
+        uneven_spacing: 0u64,
+        duplicate_truncated_label: 0u64,
+        low_contrast: 0u64,
+        clipped_focus_outline: 0u64,
+        missing_a11y_name: 0u64,
+        small_target: 0u64,
         stuck_loading: 0u64,
+        still_fetching: 0u64,
         slow_page: 0u64,
         slow_request: 0u64,
         zero_size_interactive: 0u64,
@@ -523,10 +707,14 @@ pub struct CheckReport {
     pub viewport_results: Vec<ViewportCheckResult> = [],
     pub summary: CheckSummary,
     pub page_load_ms: u64 = 0u64,
-    pub load_ms: u64 = 0u64,
+    pub content_ready_ms: u64 = 0u64,
     pub settle_ms_used: u64 = 0u64,
     pub settle_capped: bool = false,
     pub slowest_request_ms: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub slow_requests: Vec<SlowRequestInfo> = [],
+    @std.Json(omit_empty)
+    pub run_timings: Option<RunTimingStats> = .None,
     pub raw_dom_bytes: u64,
     pub compact_bytes: u64,
     pub bytes_saved_pct: f64,
@@ -545,6 +733,13 @@ pub struct SessionInfo {
     pub target_id: str,
     pub context_id: str,
     pub url: str,
+    @std.Json(omit_empty)
+    pub final_url: str = "",
+    @std.Json(omit_empty)
+    pub title: str = "",
+    pub http_status: i64 = 0i64,
+    pub ready: bool = true,
+    pub status: str = "pass",
     pub viewport: str,
     pub console_count: u64,
     pub network_count: u64,
@@ -575,6 +770,19 @@ pub struct DoctorReport {
     pub daemon_running: bool,
     pub pool_state: str = "ready_on_demand",
     pub state_dir: str,
+    pub cleaned_daemons: u64 = 0u64,
+    pub cleaned_chrome: u64 = 0u64,
+    pub stale_state_removed: bool = false,
+}
+
+@derive(std.Json)
+pub struct DaemonBusyState {
+    pub busy: bool,
+    pub daemon_pid: u32,
+    pub active_op: str,
+    pub started_ms: u64,
+    pub progress: str = "",
+    pub run_dir: str = "",
 }
 
 @derive(std.Json)
@@ -610,6 +818,9 @@ pub struct DaemonRequest {
     pub include_elements: bool = false,
     pub include_raw_bugs: bool = false,
     pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+    pub a11y: bool = false,
+    pub runs: u64 = 1u64,
     pub all_network: bool = false,
     pub clear_errors: bool = false,
     pub read_only: bool = false,
@@ -623,17 +834,30 @@ pub struct DaemonRequest {
     pub gone_text: str = "",
     pub gone_selector: str = "",
     pub url_contains: str = "",
-    // Whole-site audit options
+    // Pre-check steps & audit/async/resume/discover/role-diff options
+    pub steps_json: str = "",
     pub urls_csv: str = "",
     pub baseline_path: str = "",
     pub ignore_path: str = "",
+    pub async_mode: bool = false,
+    pub resume_dir: str = "",
+    pub job_id: str = "",
+    pub from_repo: str = "",
+    pub base_url: str = "",
+    pub include_mutating: bool = false,
+    pub crawl: bool = false,
+    pub params_csv: str = "",
+    pub html_report_path: str = "",
+    pub role_sessions: str = "",
     // Signed-in load options
     pub users: u64 = 10u64,
     pub duration_ms: u64 = 2000u64,
+    pub ramp_ms: i64 = -1i64,
     pub mode: str = "http",
     pub max_error_pct: u64 = 15u64,
     pub ignore_status: str = "401",
     pub confirm_remote: bool = false,
+    pub load_urls: str = "",
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
@@ -657,6 +881,9 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         include_elements: false,
         include_raw_bugs: false,
         detect_placeholders: false,
+        flag_ellipsis: false,
+        a11y: false,
+        runs: 1u64,
         all_network: false,
         clear_errors: false,
         read_only: false,
@@ -669,15 +896,28 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         gone_text: "",
         gone_selector: "",
         url_contains: "",
+        steps_json: "",
         urls_csv: "",
         baseline_path: "",
         ignore_path: "",
+        async_mode: false,
+        resume_dir: "",
+        job_id: "",
+        from_repo: "",
+        base_url: "",
+        include_mutating: false,
+        crawl: false,
+        params_csv: "",
+        html_report_path: "",
+        role_sessions: "",
         users: 10u64,
         duration_ms: 2000u64,
+        ramp_ms: -1i64,
         mode: "http",
         max_error_pct: 15u64,
         ignore_status: "401",
         confirm_remote: false,
+        load_urls: "",
     }
 }
 

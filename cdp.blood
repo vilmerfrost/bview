@@ -9,14 +9,20 @@ pub struct PendingNetReq {
     pub method: str,
     pub resource_type: str,
     pub start_ms: u64,
+    pub start_ts: f64,
+    pub has_ts: bool,
+    pub received_response: bool,
 }
 
 pub struct CdpEventBucket {
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetworkEntry>,
+    pub network_req_ids: Vec<str>,
     pub pending: Map<str, PendingNetReq>,
     pub in_flight: Map<str, u64>,
     pub last_net_activity_ms: u64,
+    pub latest_ts: f64,
+    pub has_latest_ts: bool,
     pub slowest_request_ms: u64,
     pub slowest_request_url: str,
     pub load_count: u64,
@@ -26,9 +32,12 @@ pub fn CdpEventBucket.new() -> CdpEventBucket {
     CdpEventBucket {
         console: Vec.new(),
         network: Vec.new(),
+        network_req_ids: Vec.new(),
         pending: Map.new(),
         in_flight: Map.new(),
         last_net_activity_ms: 0u64,
+        latest_ts: 0.0,
+        has_latest_ts: false,
         slowest_request_ms: 0u64,
         slowest_request_url: "",
         load_count: 0u64,
@@ -50,19 +59,29 @@ pub fn CdpEventBucket.push_console(mut b: CdpEventBucket, move entry: ConsoleEnt
     b.console.push(move entry)
 }
 
-pub fn CdpEventBucket.push_network(mut b: CdpEventBucket, move entry: NetworkEntry) {
+pub fn CdpEventBucket.push_network_with_id(mut b: CdpEventBucket, req_id: str, move entry: NetworkEntry) {
     if b.network.len() >= RING_CAP {
         let trimmed: Vec<NetworkEntry> = Vec.new()
+        let trimmed_ids: Vec<str> = Vec.new()
         let i: u64 = 1u64
         while i < b.network.len() {
             if b.network.get_cloned(i) is .Some(e) {
                 trimmed.push(move e)
             }
+            if b.network_req_ids.get_cloned(i) is .Some(rid) {
+                trimmed_ids.push(move rid)
+            }
             i = i + 1u64
         }
         b.network = move trimmed
+        b.network_req_ids = move trimmed_ids
     }
     b.network.push(move entry)
+    b.network_req_ids.push(req_id.clone())
+}
+
+pub fn CdpEventBucket.push_network(mut b: CdpEventBucket, move entry: NetworkEntry) {
+    b.push_network_with_id("", move entry)
 }
 
 pub struct WsConn {
@@ -629,11 +648,76 @@ pub fn CdpClient.get_console(client: CdpClient, sid: str) -> Vec<ConsoleEntry> {
     }
 }
 
-pub fn CdpClient.get_network(client: CdpClient, sid: str) -> Vec<NetworkEntry> {
+pub fn CdpClient.get_network(client: CdpClient, sid: str) -> Vec<NetworkEntry> needs { std.sys.Clock } {
     match client.buckets.get_view(sid) {
-        .Some(b) => b.network.clone(),
+        .Some(b) => {
+            let out = b.network.clone()
+            let cur_ms = std.sys.Clock.now() / 1000000u64
+            // Include any still-in-flight requests that haven't even received responseReceived yet
+            for rid in b.in_flight.keys_view() {
+                if b.pending.get_view(rid) is .Some(p) {
+                    if !p.received_response {
+                        let dt = if p.has_ts && b.has_latest_ts && b.latest_ts >= p.start_ts {
+                            let d_ts = ((b.latest_ts - p.start_ts) * 1000.0 + 0.5).to_u64()
+                            let d_wall = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
+                            if d_wall > d_ts { d_wall } else { d_ts }
+                        } else if cur_ms >= p.start_ms {
+                            cur_ms - p.start_ms
+                        } else {
+                            0u64
+                        }
+                        out.push(NetworkEntry {
+                            url: p.url.clone(),
+                            method: p.method.clone(),
+                            status: 0i64,
+                            ok: true,
+                            error_text: "",
+                            resource_type: p.resource_type.clone(),
+                            duration_ms: dt,
+                            from_cache: false,
+                            unfinished: true,
+                        })
+                    }
+                }
+            }
+            out
+        },
         .None => Vec.new(),
     }
+}
+
+pub fn CdpClient.get_slow_requests(client: CdpClient, sid: str, warn_ms: u64) -> Vec<SlowRequestInfo> needs { std.sys.Clock } {
+    let out: Vec<SlowRequestInfo> = Vec.new()
+    if warn_ms == 0u64 {
+        return out
+    }
+    let entries = client.get_network(sid)
+    for e in entries {
+        if !e.from_cache && e.duration_ms > warn_ms {
+            out.push(SlowRequestInfo {
+                url: e.url.clone(),
+                method: e.method.clone(),
+                status: e.status,
+                duration_ms: e.duration_ms,
+                unfinished: e.unfinished,
+                resource_type: e.resource_type.clone(),
+            })
+        }
+    }
+    // Sort slowest first
+    let m = out.len()
+    let i: u64 = 1u64
+    while i < m {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].duration_ms < cur.duration_ms {
+            out[j] = out[j - 1u64].clone()
+            j = j - 1u64
+        }
+        out[j] = move cur
+        i = i + 1u64
+    }
+    out
 }
 
 pub fn CdpClient.load_count(client: CdpClient, sid: str) -> u64 {
@@ -690,6 +774,29 @@ fn cur_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
         .Ok(v) => v,
         .Err(_) => .None,
     }
+}
+
+fn cur_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(fc) = cur_opt_field(c, key) else { return .None }
+    let raw = cur_raw_str(fc, "")
+    if raw.is_empty() {
+        return .None
+    }
+    match try { std.num.parse_f64(raw.trim())? } {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn compute_cdp_dur_ms(p: PendingNetReq, end_ts_opt: Option<f64>, cur_ms: u64) -> u64 {
+    if p.has_ts {
+        if end_ts_opt is .Some(end_ts) {
+            if end_ts >= p.start_ts {
+                return ((end_ts - p.start_ts) * 1000.0 + 0.5).to_u64()
+            }
+        }
+    }
+    if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
 }
 
 fn cur_i64_or(c: std.json.Cursor, key: str, fb: i64) -> i64 {
@@ -837,6 +944,15 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
     } else if method == "Network.requestWillBeSent" {
         let req_id = cur_str_or(params, "requestId", "")
         let rtype = cur_str_or(params, "type", "")
+        let ts_opt = cur_opt_f64(params, "timestamp")
+        let (has_ts, start_ts): (bool, f64) = match ts_opt {
+            .Some(v) => {
+                bucket.latest_ts = v
+                bucket.has_latest_ts = true
+                (true, v)
+            },
+            .None => (false, 0.0),
+        }
         if !req_id.is_empty() && cur_opt_field(params, "request") is .Some(req_c) {
             let raw_url = cur_str_or(req_c, "url", "")
             let meth = cur_str_or(req_c, "method", "GET")
@@ -845,6 +961,9 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 method: meth,
                 resource_type: rtype.clone(),
                 start_ms: cur_ms,
+                start_ts,
+                has_ts,
+                received_response: false,
             })
             if rtype != "WebSocket" && rtype != "EventSource" && !raw_url.starts_with("data:") {
                 bucket.in_flight.insert(req_id, cur_ms)
@@ -854,6 +973,11 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
     } else if method == "Network.responseReceived" {
         let req_id = cur_str_or(params, "requestId", "")
         let rtype = cur_str_or(params, "type", "")
+        let ts_opt = cur_opt_f64(params, "timestamp")
+        if ts_opt is .Some(v) {
+            bucket.latest_ts = v
+            bucket.has_latest_ts = true
+        }
         if cur_opt_field(params, "response") is .Some(rc) {
             let raw_url = cur_str_or(rc, "url", "")
             let status = cur_i64_or(rc, "status", 0i64)
@@ -861,22 +985,26 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
             let from_disk = cur_bool_or(rc, "fromDiskCache", false)
             let from_prefetch = cur_bool_or(rc, "fromPrefetchCache", false)
             let from_cache = (status == 304i64) || from_disk || from_prefetch
-            let (meth, dur_ms) = match bucket.pending.get_view(req_id) {
+            let (meth, dur_ms) = match bucket.pending.remove(req_id) {
                 .Some(p) => {
-                    let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
-                    (p.method.clone(), dt)
+                    let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
+                    let m = p.method.clone()
+                    p.received_response = true
+                    bucket.pending.insert(req_id.clone(), move p)
+                    (m, dt)
                 },
                 .None => ("GET", 0u64),
             }
             let clean_url = clean_network_url(raw_url)
             let is_ok = status >= 200i64 && status < 400i64
             let err_txt = if is_ok { "" } else { redact_text(status_text) }
-            if dur_ms > bucket.slowest_request_ms {
+            if !from_cache && dur_ms > bucket.slowest_request_ms {
                 bucket.slowest_request_ms = dur_ms
                 bucket.slowest_request_url = clean_url.clone()
             }
             bucket.last_net_activity_ms = cur_ms
-            bucket.push_network(NetworkEntry {
+            let still_unfinished = !from_cache && bucket.in_flight.contains(req_id)
+            bucket.push_network_with_id(req_id, NetworkEntry {
                 url: clean_url,
                 method: meth,
                 status,
@@ -885,15 +1013,34 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 resource_type: rtype,
                 duration_ms: dur_ms,
                 from_cache,
+                unfinished: still_unfinished,
             })
         }
     } else if method == "Network.loadingFinished" {
         let req_id = cur_str_or(params, "requestId", "")
+        let ts_opt = cur_opt_f64(params, "timestamp")
+        if ts_opt is .Some(v) {
+            bucket.latest_ts = v
+            bucket.has_latest_ts = true
+        }
         if !req_id.is_empty() {
             let _ = bucket.in_flight.remove(req_id)
             if bucket.pending.get_view(req_id) is .Some(p) {
-                let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
-                if dt > bucket.slowest_request_ms {
+                let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
+                let updated_from_cache = false
+                let ni = bucket.network.len()
+                while ni > 0u64 {
+                    ni = ni - 1u64
+                    if ni < bucket.network_req_ids.len() && bucket.network_req_ids[ni] == req_id {
+                        let e = bucket.network[ni].clone()
+                        updated_from_cache = e.from_cache
+                        e.duration_ms = dt
+                        e.unfinished = false
+                        bucket.network[ni] = move e
+                        break
+                    }
+                }
+                if !updated_from_cache && dt > bucket.slowest_request_ms {
                     bucket.slowest_request_ms = dt
                     bucket.slowest_request_url = p.url.clone()
                 }
@@ -905,6 +1052,11 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
         let rtype = cur_str_or(params, "type", "")
         let err_txt = cur_str_or(params, "errorText", "loadingFailed")
         let canceled = cur_bool_or(params, "canceled", false)
+        let ts_opt = cur_opt_f64(params, "timestamp")
+        if ts_opt is .Some(v) {
+            bucket.latest_ts = v
+            bucket.has_latest_ts = true
+        }
         if !req_id.is_empty() {
             let _ = bucket.in_flight.remove(req_id)
             bucket.last_net_activity_ms = cur_ms
@@ -912,21 +1064,42 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
         if !canceled {
             let (url, meth, dur_ms) = match bucket.pending.get_view(req_id) {
                 .Some(p) => {
-                    let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
+                    let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
                     (p.url.clone(), p.method.clone(), dt)
                 },
                 .None => ("", "GET", 0u64),
             }
-            bucket.push_network(NetworkEntry {
-                url: clean_network_url(url),
-                method: meth,
-                status: 0i64,
-                ok: false,
-                error_text: redact_text(err_txt),
-                resource_type: rtype,
-                duration_ms: dur_ms,
-                from_cache: false,
-            })
+            // Mark any existing responseReceived entry as finished, otherwise push failed entry
+            let found_existing = false
+            let ni = bucket.network.len()
+            while ni > 0u64 {
+                ni = ni - 1u64
+                if ni < bucket.network_req_ids.len() && bucket.network_req_ids[ni] == req_id {
+                    let e = bucket.network[ni].clone()
+                    e.duration_ms = dur_ms
+                    e.unfinished = false
+                    e.ok = false
+                    if e.error_text.is_empty() {
+                        e.error_text = redact_text(err_txt)
+                    }
+                    bucket.network[ni] = move e
+                    found_existing = true
+                    break
+                }
+            }
+            if !found_existing {
+                bucket.push_network_with_id(req_id, NetworkEntry {
+                    url: clean_network_url(url),
+                    method: meth,
+                    status: 0i64,
+                    ok: false,
+                    error_text: redact_text(err_txt),
+                    resource_type: rtype,
+                    duration_ms: dur_ms,
+                    from_cache: false,
+                    unfinished: false,
+                })
+            }
         }
     }
 

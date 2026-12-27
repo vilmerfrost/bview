@@ -17,12 +17,15 @@ pub struct BrowserSession {
     pub login_grant: str,
     pub read_only: bool,
     pub last_page_load_ms: u64,
-    pub last_load_ms: u64,
+    pub last_content_ready_ms: u64,
     pub last_settle_ms_used: u64,
     pub last_settle_capped: bool,
     pub last_settle_ready: bool,
     pub last_settle_reason: str,
     pub last_network_error: str,
+    pub last_title: str,
+    pub last_final_url: str,
+    pub last_http_status: i64,
     pub last_stuck_selector: str,
     pub last_stuck_x: f64,
     pub last_stuck_y: f64,
@@ -118,12 +121,15 @@ pub fn session_create(
         login_grant: "",
         read_only: false,
         last_page_load_ms: 0u64,
-        last_load_ms: 0u64,
+        last_content_ready_ms: 0u64,
         last_settle_ms_used: 0u64,
         last_settle_capped: false,
         last_settle_ready: true,
         last_settle_reason: "",
         last_network_error: "",
+        last_title: "",
+        last_final_url: "about:blank",
+        last_http_status: 0i64,
         last_stuck_selector: "",
         last_stuck_x: 0.0,
         last_stuck_y: 0.0,
@@ -313,7 +319,7 @@ const CHECK_PAGE_READY_JS: str = r#"(() => {
     if (!img.getAttribute('src') && !img.getAttribute('srcset')) continue;
     const r = img.getBoundingClientRect();
     const isLazy = (img.getAttribute('loading') || '').toLowerCase() === 'lazy' || img.hasAttribute('data-src') || img.hasAttribute('data-lazy');
-    const offscreen = r.bottom < -50 || r.top > vh + 50 || r.right < -50 || r.left > vw + 50;
+    const offscreen = r.bottom <= 1 || r.top >= vh - 1 || r.right <= 1 || r.left >= vw - 1;
     if (isLazy && offscreen) continue;
     return JSON.stringify({ ready: false, reason: 'image_loading', selector: cssPath(img), x: r.left, y: r.top, w: r.width, h: r.height });
   }
@@ -537,7 +543,7 @@ pub fn session_navigate_settled(
         sess.url = url.clone()
         sess.refs.clear()
         sess.last_page_load_ms = load_ms
-        sess.last_load_ms = load_ms
+        sess.last_content_ready_ms = load_ms
         sess.last_settle_ms_used = 0u64
         sess.last_settle_capped = false
         sess.last_settle_ready = false
@@ -559,10 +565,11 @@ pub fn session_navigate_settled(
     let _ = client.wait_for_load(sess.cdp_session_id, prev_loads, timeout_ms)?
     let page_load_ms = load_timer.elapsed_ms()
     let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
+    let content_ready_ms = load_timer.elapsed_ms()
     sess.url = url.clone()
     sess.refs.clear()
     sess.last_page_load_ms = page_load_ms
-    sess.last_load_ms = page_load_ms
+    sess.last_content_ready_ms = content_ready_ms
     sess.last_settle_ms_used = sr.elapsed_ms
     sess.last_settle_capped = sr.capped
     sess.last_settle_ready = sr.ready
@@ -573,7 +580,180 @@ pub fn session_navigate_settled(
     sess.last_stuck_y = sr.stuck_y
     sess.last_stuck_w = sr.stuck_w
     sess.last_stuck_h = sr.stuck_h
+    // Capture page title, final_url, and Document HTTP status for upgraded open/map reports
+    let meta_js = "JSON.stringify({title:(document.title||'').slice(0,200),url:location.href||''})"
+    if try { session_eval_raw(mut client, sess.cdp_session_id, meta_js, 2000u64)? } is .Ok(mraw) {
+        if json_get_str_field(mraw, "title") is .Some(t) {
+            sess.last_title = redact_text(t)
+        }
+        if json_get_str_field(mraw, "url") is .Some(fu) {
+            if !fu.is_empty() {
+                sess.last_final_url = clean_network_url(fu)
+            }
+        }
+    } else {
+        sess.last_final_url = clean_network_url(url)
+    }
+    let doc_status: i64 = 0i64
+    let net_list = client.get_network(sess.cdp_session_id)
+    for ne in net_list {
+        if ne.resource_type == "Document" && ne.status > 0i64 {
+            doc_status = ne.status
+        }
+    }
+    sess.last_http_status = doc_status
     sess.last_used_ms = now_ms()
+}
+
+pub fn session_hover(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    selector: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); const r = el.getBoundingClientRect(); el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:false,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2}); })()"
+    let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    if out == "NOT_FOUND" {
+        fail berr("not_found", "element not found for hover: $selector")
+    }
+    let mb = std.bytes.Bytes.with_capacity(out.len())
+    mb.push_str(out)
+    let cur = std.json.Cursor.new(mb.view_of())
+    let hx = cur_opt_f64(cur, "x") ?? 0.0
+    let hy = cur_opt_f64(cur, "y") ?? 0.0
+    let mp = "{\"type\":\"mouseMoved\",\"x\":${hx.to_i64()},\"y\":${hy.to_i64()}}"
+    match try { client.call(sess.cdp_session_id, "Input.dispatchMouseEvent", mp, 3000u64)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    client.drain_events(30u64)?
+    sess.last_used_ms = now_ms()
+    selector.clone()
+}
+
+pub fn parse_pre_check_steps(raw: str) -> Vec<PreCheckStep> fails { BviewError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Vec.new()
+    }
+    if trimmed.starts_with("[") {
+        let dec: Vec<PreCheckStep> = try { std.json.decode<Vec<PreCheckStep>>(trimmed)? } catch {
+            e => fail berr("invalid_steps", "failed to decode --steps JSON array: ${e.format()}")
+        }
+        return dec
+    }
+    if trimmed.starts_with("{") {
+        let one: PreCheckStep = try { std.json.decode<PreCheckStep>(trimmed)? } catch {
+            e => fail berr("invalid_steps", "failed to decode --steps JSON object: ${e.format()}")
+        }
+        return [one]
+    }
+    // Compact shorthand: "click:#tab-roles,wait:150"
+    let out: Vec<PreCheckStep> = Vec.new()
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        let col: u64 = match try { p.find(":")? } {
+            .Ok(c) => c,
+            .Err(_) => fail berr("invalid_steps", "invalid step shorthand '${p}' (expected action:arg or JSON array)"),
+        }
+        let act = ascii_lower(str_slice_copy(p, 0u64, col).trim())
+        let arg = str_slice_copy(p, col + 1u64, p.len()).trim()
+        if act == "click" || act == "hover" {
+            out.push(PreCheckStep { action: act, selector: arg })
+        } else if act == "wait" {
+            out.push(PreCheckStep { action: "wait", selector: arg })
+        } else if act == "press" {
+            out.push(PreCheckStep { action: "press", value: arg })
+        } else if act == "fill" {
+            if try { arg.find("=")? } is .Ok(eq) {
+                let sel = str_slice_copy(arg, 0u64, eq).trim()
+                let val = str_slice_copy(arg, eq + 1u64, arg.len())
+                out.push(PreCheckStep { action: "fill", selector: sel, value: val })
+            } else {
+                fail berr("invalid_steps", "fill shorthand requires fill:selector=value")
+            }
+        } else {
+            fail berr("invalid_steps", "unsupported step action '${act}'")
+        }
+    }
+    out
+}
+
+pub fn execute_pre_check_steps(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    steps_json: str,
+    page_url: str,
+    settle_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if steps_json.trim().is_empty() {
+        return
+    }
+    let steps = parse_pre_check_steps(steps_json)?
+    if steps.is_empty() {
+        return
+    }
+    let ran_any = false
+    let cur_path = url_path_only(page_url)
+    for st in steps {
+        // Optional per-route filter in `audit`: skip step if `url` is specified and doesn't match this page
+        if !st.url.trim().is_empty() {
+            let want = st.url.trim()
+            if !page_url.contains(want) && cur_path != want {
+                continue
+            }
+        }
+        let act = ascii_lower(st.action.trim())
+        let to = if st.timeout_ms == 0u64 { 5000u64 } else { st.timeout_ms }
+        if act == "click" {
+            let _ = session_click_opts(mut client, mut sess, ClickOpts {
+                selector: st.selector.clone(),
+                ref_id: 0u64,
+                by_ref: false,
+                read_only_override: false,
+            })?
+            ran_any = true
+        } else if act == "fill" {
+            let _ = session_fill(mut client, mut sess, st.selector, 0u64, false, st.value)?
+            ran_any = true
+        } else if act == "hover" {
+            let _ = session_hover(mut client, mut sess, st.selector)?
+            ran_any = true
+        } else if act == "press" {
+            let key = if !st.value.is_empty() { st.value.clone() } else { st.selector.clone() }
+            session_press(mut client, mut sess, key)?
+            ran_any = true
+        } else if act == "wait" {
+            let _ = session_wait_opts(mut client, mut sess, WaitOptions {
+                selector_or_ms: st.selector.clone(),
+                text: st.text.clone(),
+                gone_text: "",
+                gone_selector: "",
+                url_contains: "",
+                timeout_ms: to,
+            })?
+            ran_any = true
+        } else {
+            fail berr("invalid_step_action", "unsupported pre-check step action '${act}'")
+        }
+    }
+    if ran_any {
+        let re_settle = if settle_ms == 0u64 { 150u64 } else if settle_ms > 2000u64 { 2000u64 } else { settle_ms }
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, re_settle)?
+        sess.last_settle_ready = sr.ready
+        sess.last_settle_reason = sr.reason
+        sess.last_settle_capped = sr.capped
+        if !sr.network_error.is_empty() {
+            sess.last_network_error = sr.network_error
+        }
+        sess.last_stuck_selector = sr.stuck_selector
+        sess.last_stuck_x = sr.stuck_x
+        sess.last_stuck_y = sr.stuck_y
+        sess.last_stuck_w = sr.stuck_w
+        sess.last_stuck_h = sr.stuck_h
+    }
 }
 
 pub fn session_navigate(
@@ -594,6 +774,15 @@ pub fn session_map_opts(
     let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_MAP_JS, 8000u64)?
     let elapsed = t.elapsed_ms()
     let (report, full_elements) = build_map_report_opts(raw_json, sess.session_id, sess.viewport.name, elapsed, include_elements)?
+    let map_ready = sess.last_network_error.is_empty() && sess.last_settle_ready
+    report.ready = map_ready
+    report.status = if !sess.last_network_error.is_empty() {
+        "network_error"
+    } else if !map_ready {
+        "not_ready"
+    } else {
+        "pass"
+    }
     sess.refs = move full_elements
     sess.last_used_ms = now_ms()
     report
@@ -636,6 +825,8 @@ pub struct CheckOpts {
     pub full_page: bool,
     pub run_settle: bool,
     pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+    pub a11y: bool = false,
     pub is_resize_sweep: bool = false,
     pub emit_slow_page: bool = true,
 }
@@ -740,13 +931,38 @@ pub fn session_check_opts(
     let console_logs = client.get_console(sess.cdp_session_id)
     let network_logs = client.get_network(sess.cdp_session_id)
     let bugs = if net_err.is_empty() {
-        classify_geometry_bugs(snap, sess.viewport.name, console_logs, network_logs, opts.detect_placeholders)
+        classify_geometry_bugs_opts(snap, sess.viewport.name, console_logs, network_logs, GeomClassifyOpts { detect_placeholders: opts.detect_placeholders, flag_ellipsis: opts.flag_ellipsis })
     } else {
         Vec.new()
     }
 
-    let (slowest_req_ms, slowest_req_url) = client.slowest_request(sess.cdp_session_id)
+    // Pure-Blood WCAG 2.1 + A11y checks (--a11y / enabled in audit)
+    if opts.a11y && net_err.is_empty() {
+        if try { session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_A11Y_JS, 6000u64)? } is .Ok(a11y_raw) {
+            if try { std.json.decode<A11ySnapshot>(a11y_raw)? } is .Ok(a11y_snap) {
+                let a11y_bugs = classify_a11y_bugs(a11y_snap, sess.viewport.name, url_path_only(page_url))
+                for ab in a11y_bugs {
+                    bugs.push(ab.clone())
+                }
+            }
+        }
+    }
+
+    let (slowest_req_ms, _slowest_req_url) = client.slowest_request(sess.cdp_session_id)
+    let slow_reqs = if net_err.is_empty() && warn_ms > 0u64 {
+        client.get_slow_requests(sess.cdp_session_id, warn_ms)
+    } else {
+        Vec.new()
+    }
+    if !slow_reqs.is_empty() && slow_reqs[0].duration_ms > slowest_req_ms {
+        slowest_req_ms = slow_reqs[0].duration_ms
+    }
     let page_load_ms = sess.last_page_load_ms
+    let content_ready_ms = if sess.last_content_ready_ms >= page_load_ms {
+        sess.last_content_ready_ms
+    } else {
+        page_load_ms + sess.last_settle_ms_used
+    }
     let settle_used = sess.last_settle_ms_used
     let settle_capped = sess.last_settle_capped
 
@@ -764,22 +980,57 @@ pub fn session_check_opts(
             h: 0.0,
         })
     } else if !sess.last_settle_ready {
-        bugs.push(Bug {
-            kind: "STUCK_LOADING",
-            severity: "critical",
-            viewport: sess.viewport.name.clone(),
-            selector: if sess.last_stuck_selector.is_empty() { "document" } else { sess.last_stuck_selector.clone() },
-            label: "not_ready",
-            detail: "page still loading/spinning after ${settle_ms}ms (${sess.last_settle_reason})",
-            x: sess.last_stuck_x,
-            y: sess.last_stuck_y,
-            w: sess.last_stuck_w,
-            h: sess.last_stuck_h,
-        })
+        let is_spinner_blocked = sess.last_settle_reason == "loading_indicator"
+            || sess.last_settle_reason == "loading_text"
+        let stuck_sel = if sess.last_stuck_selector.is_empty() { "document" } else { sess.last_stuck_selector.clone() }
+        // Merge co-occurring EMPTY_IMAGE + STILL_FETCHING/STUCK_LOADING for the same slow image into 1 clean finding!
+        let merged_into_img = false
+        if sess.last_settle_reason == "image_loading" || (!is_spinner_blocked && stuck_sel != "document") {
+            let bi: u64 = 0u64
+            while bi < bugs.len() {
+                if bugs[bi].kind == "EMPTY_IMAGE" && (bugs[bi].selector == stuck_sel || sess.last_settle_reason == "image_loading") {
+                    let mb = bugs[bi].clone()
+                    mb.detail = "${mb.detail}; still fetching after ${settle_ms}ms (${sess.last_settle_reason})"
+                    bugs[bi] = move mb
+                    merged_into_img = true
+                    break
+                }
+                bi = bi + 1u64
+            }
+        }
+        if !merged_into_img {
+            if is_spinner_blocked {
+                bugs.push(Bug {
+                    kind: "STUCK_LOADING",
+                    severity: "critical",
+                    viewport: sess.viewport.name.clone(),
+                    selector: stuck_sel,
+                    label: "not_ready",
+                    detail: "page blocked by spinner/skeleton after ${settle_ms}ms (${sess.last_settle_reason})",
+                    x: sess.last_stuck_x,
+                    y: sess.last_stuck_y,
+                    w: sess.last_stuck_w,
+                    h: sess.last_stuck_h,
+                })
+            } else {
+                bugs.push(Bug {
+                    kind: "STILL_FETCHING",
+                    severity: "medium",
+                    viewport: sess.viewport.name.clone(),
+                    selector: stuck_sel,
+                    label: "still_fetching",
+                    detail: "request/media still fetching after ${settle_ms}ms (${sess.last_settle_reason})",
+                    x: sess.last_stuck_x,
+                    y: sess.last_stuck_y,
+                    w: sess.last_stuck_w,
+                    h: sess.last_stuck_h,
+                })
+            }
+        }
     }
 
-    if warn_ms > 0u64 && net_err.is_empty() {
-        if opts.emit_slow_page && page_load_ms > warn_ms {
+    if warn_ms > 0u64 && net_err.is_empty() && opts.emit_slow_page {
+        if page_load_ms > warn_ms {
             bugs.push(Bug {
                 kind: "SLOW_PAGE",
                 severity: "medium",
@@ -793,20 +1044,34 @@ pub fn session_check_opts(
                 h: 0.0,
             })
         }
-        if slowest_req_ms > warn_ms {
+        // Emit ALL slow requests exceeding warn_ms ONCE per page (not duplicated x4 viewports!)
+        for sr_item in slow_reqs {
+            let uf_note = if sr_item.unfinished { ", unfinished" } else { "" }
             bugs.push(Bug {
                 kind: "SLOW_REQUEST",
                 severity: "medium",
                 viewport: sess.viewport.name.clone(),
-                selector: if slowest_req_url.is_empty() { page_url.clone() } else { clean_network_url(slowest_req_url) },
-                label: "slowest_request_ms",
-                detail: "slowest request took ${slowest_req_ms}ms (warn_ms=${warn_ms}ms)",
+                selector: sr_item.url.clone(),
+                label: "${sr_item.method} ${sr_item.duration_ms}ms",
+                detail: "request took ${sr_item.duration_ms}ms (warn_ms=${warn_ms}ms${uf_note})",
                 x: 0.0,
                 y: 0.0,
                 w: 0.0,
                 h: 0.0,
             })
         }
+    }
+
+    // Stamp page path on every bug so multi-page grouping NEVER merges bugs across different pages!
+    let page_label = url_path_only(page_url)
+    let bi_p: u64 = 0u64
+    while bi_p < bugs.len() {
+        if bugs[bi_p].page.is_empty() {
+            let b_up = bugs[bi_p].clone()
+            b_up.page = page_label.clone()
+            bugs[bi_p] = move b_up
+        }
+        bi_p = bi_p + 1u64
     }
 
     let grouped = group_bugs(bugs)
@@ -874,10 +1139,12 @@ pub fn session_check_opts(
         viewport_results: [vp_res],
         summary,
         page_load_ms,
-        load_ms: page_load_ms,
+        content_ready_ms,
         settle_ms_used: settle_used,
         settle_capped,
         slowest_request_ms: slowest_req_ms,
+        slow_requests: if opts.emit_slow_page { move slow_reqs } else { Vec.new() },
+        run_timings: .None,
         raw_dom_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
@@ -898,6 +1165,31 @@ pub fn session_check_opts(
     report.bytes_saved_pct = saved_pct
     sess.last_used_ms = now_ms()
     report
+}
+
+pub fn compute_run_timing_stats(load_samples: Vec<u64>, ready_samples: Vec<u64>) -> RunTimingStats {
+    let ls = load_samples.clone()
+    let rs = ready_samples.clone()
+    ls.sort()
+    rs.sort()
+    let n = ls.len()
+    let med = if n > 0u64 { ls[n / 2u64] } else { 0u64 }
+    let min_v = if n > 0u64 { ls[0] } else { 0u64 }
+    let max_v = if n > 0u64 { ls[n - 1u64] } else { 0u64 }
+    let rn = rs.len()
+    let rmed = if rn > 0u64 { rs[rn / 2u64] } else { 0u64 }
+    let rmin = if rn > 0u64 { rs[0] } else { 0u64 }
+    let rmax = if rn > 0u64 { rs[rn - 1u64] } else { 0u64 }
+    RunTimingStats {
+        runs: n,
+        median_ms: med,
+        min_ms: min_v,
+        max_ms: max_v,
+        content_ready_median_ms: rmed,
+        content_ready_min_ms: rmin,
+        content_ready_max_ms: rmax,
+        samples_ms: load_samples.clone(),
+    }
 }
 
 pub fn session_check(
@@ -934,6 +1226,10 @@ pub struct MultiCheckOpts {
     pub annotate_path: str = "",
     pub full_page: bool = false,
     pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+    pub a11y: bool = false,
+    pub steps_json: str = "",
+    pub always_vp_suffix: bool = false,
 }
 
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
@@ -953,7 +1249,7 @@ pub fn session_check_multi_viewport_existing(
     let detect_placeholders = opts.detect_placeholders
     let t = std.time.Timer.start()
     let orig_vp = sess.viewport.clone()
-    let multi = viewports.len() > 1u64
+    let multi = viewports.len() > 1u64 || opts.always_vp_suffix
 
     let all_bugs: Vec<Bug> = Vec.new()
     let vp_names: Vec<str> = Vec.new()
@@ -962,9 +1258,15 @@ pub fn session_check_multi_viewport_existing(
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
     let page_load_ms: u64 = sess.last_page_load_ms
+    let content_ready_ms: u64 = if sess.last_content_ready_ms >= page_load_ms {
+        sess.last_content_ready_ms
+    } else {
+        page_load_ms + sess.last_settle_ms_used
+    }
     let total_settle_ms: u64 = sess.last_settle_ms_used
     let any_settle_capped: bool = sess.last_settle_capped
     let max_slow_req: u64 = 0u64
+    let page_slow_reqs: Vec<SlowRequestInfo> = Vec.new()
     let all_ready = true
     let first_net_err = sess.last_network_error.clone()
     let final_url = clean_network_url(sess.url)
@@ -1002,9 +1304,19 @@ pub fn session_check_multi_viewport_existing(
             full_page,
             run_settle: true,
             detect_placeholders,
+            flag_ellipsis: opts.flag_ellipsis,
+            a11y: opts.a11y,
             is_resize_sweep: true,
             emit_slow_page: emit_slow,
         })?
+        if emit_slow {
+            for sri in rep.slow_requests {
+                page_slow_reqs.push(sri.clone())
+            }
+            if rep.content_ready_ms > content_ready_ms {
+                content_ready_ms = rep.content_ready_ms
+            }
+        }
         vp_names.push(vp.name.clone())
         if !rep.ready {
             all_ready = false
@@ -1072,10 +1384,12 @@ pub fn session_check_multi_viewport_existing(
         viewport_results: move vp_results,
         summary,
         page_load_ms,
-        load_ms: page_load_ms,
+        content_ready_ms,
         settle_ms_used: total_settle_ms,
         settle_capped: any_settle_capped,
         slowest_request_ms: max_slow_req,
+        slow_requests: move page_slow_reqs,
+        run_timings: .None,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
@@ -1119,6 +1433,14 @@ priv fn check_single_viewport_isolated(
         CdpClient.close(move client)
         fail e
     }
+    if !opts.steps_json.is_empty() {
+        let step_res = try { execute_pre_check_steps(mut client, mut sess, opts.steps_json, url, opts.settle_ms)? }
+        if step_res is .Err(e) {
+            session_close(mut client, sess)
+            CdpClient.close(move client)
+            fail e
+        }
+    }
     let chk_res = try {
         session_check_opts(mut client, mut sess, CheckOpts {
             settle_ms: opts.settle_ms,
@@ -1127,6 +1449,8 @@ priv fn check_single_viewport_isolated(
             full_page: opts.full_page,
             run_settle: false,
             detect_placeholders: opts.detect_placeholders,
+            flag_ellipsis: opts.flag_ellipsis,
+            a11y: opts.a11y,
         })?
     }
     session_close(mut client, sess)
@@ -1169,9 +1493,12 @@ pub fn run_check_multi_viewport_opts(
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
     let max_load_ms: u64 = 0u64
+    let max_content_ready_ms: u64 = 0u64
     let max_settle_used: u64 = 0u64
     let any_settle_capped = false
     let max_slow_req: u64 = 0u64
+    let merged_slow_reqs: Vec<SlowRequestInfo> = Vec.new()
+    let seen_slow_urls: Map<str, bool> = Map.new()
     let all_ready = true
     let first_net_err = ""
     let final_url = clean_network_url(url)
@@ -1208,8 +1535,17 @@ pub fn run_check_multi_viewport_opts(
         if rep.page_load_ms > max_load_ms {
             max_load_ms = rep.page_load_ms
         }
+        if rep.content_ready_ms > max_content_ready_ms {
+            max_content_ready_ms = rep.content_ready_ms
+        }
         if rep.slowest_request_ms > max_slow_req {
             max_slow_req = rep.slowest_request_ms
+        }
+        for sri in rep.slow_requests {
+            if !seen_slow_urls.contains(sri.url) {
+                seen_slow_urls.insert(sri.url.clone(), true)
+                merged_slow_reqs.push(sri.clone())
+            }
         }
         if !rep.url.is_empty() {
             final_url = rep.url.clone()
@@ -1243,10 +1579,12 @@ pub fn run_check_multi_viewport_opts(
         viewport_results: move vp_results,
         summary,
         page_load_ms: max_load_ms,
-        load_ms: max_load_ms,
+        content_ready_ms: max_content_ready_ms,
         settle_ms_used: max_settle_used,
         settle_capped: any_settle_capped,
         slowest_request_ms: max_slow_req,
+        slow_requests: move merged_slow_reqs,
+        run_timings: .None,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,

@@ -1,49 +1,53 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + 20/20 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 (Complete Production Platform — Waves 1 + 2 + 3) + 26/26 Adversarial Torture Suite
 
 ## Completed Capabilities
 
 ### Slice 1 — Invisible Multi-Agent Chrome Pool + Pure-Blood CDP + CLI + MCP
 - [x] Auto-detection of Chrome/Chromium/Brave/Edge on macOS and Linux (`BVIEW_CHROME_BIN` override) with `<1 s` fail-fast launch diagnostics.
 - [x] Single shared background `--headless=new` browser strictly on `127.0.0.1:<ephemeral>` with `0700` isolated `--user-data-dir`.
-- [x] Lightweight detached Blood daemon (`bview up`, `bview down`, `bview status`, `bview doctor` with `pool_state: "running" | "ready_on_demand"`) with idle context TTL reaping and zero-orphan cleanup.
-- [x] Pure-Blood HTTP/1.1 + RFC 6455 WebSocket client + flattened CDP JSON-RPC multiplexer with per-request timing and in-flight tracking (`Network.requestWillBeSent` / `loadingFinished` / `loadingFailed`).
+- [x] Lightweight detached Blood daemon (`bview up`, `bview down`, `bview status`, `bview doctor [--cleanup]`) with idle context TTL reaping, busy-daemon protection, and zero-orphan cleanup.
+- [x] Pure-Blood HTTP/1.1 + RFC 6455 WebSocket client + flattened CDP JSON-RPC multiplexer with Chrome monotonic `timestamp` request durations and in-flight tracking.
 - [x] Per-session `Target.createBrowserContext` isolation (cookies, `localStorage`, viewport, bounded console & network ring buffers).
-- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 16 tools (`bview_check`, `bview_audit`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`).
+- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 19 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
 - [x] Global kill switch (`BVIEW_OFF=1`) and automatic secret/password redaction across all outputs, logs, and screenshots.
 
 ### Slice 2 — Compact Interactive Map + Pure-Blood Geometry & Visual-QA Engine
-- [x] Ultra-compact interactive map (`bview map`) with stable integer refs (`[1]`, `[2]`, ...) cached per session for `<5 ms` `--ref` clicks and fills, compact default JSON (omitting `elements[]` unless `--full` / `include_elements: true`) and honest total-JSON `bytes_saved_pct` (`-98.94%`).
-- [x] Pure-Blood deterministic geometry & QA bug classifier (`CLIPPED`, `HORIZONTAL_OVERFLOW`, `OVERLAP`, `OCCLUDED`, `BROKEN_IMAGE`, `EMPTY_IMAGE`, `ROW_MISALIGNMENT`, `STUCK_LOADING`, `SLOW_PAGE`, `SLOW_REQUEST`, `ZERO_SIZE_INTERACTIVE`, `CONSOLE_ERROR`, `JS_EXCEPTION`, `HTTP_ERROR`, `NETWORK_FAILED`).
-- [x] Zero-false-positive exemptions for `overflow-x: auto|scroll` carousels, `text-overflow: ellipsis` table/list cells, `display: none` hidden nodes, input adornments, open modal dialogs & full-viewport fixed overlays, `1×1`/`<=2px` `sr-only`/`visually-hidden` text, `<= 24×24` custom checkboxes/radios, positioned overlay action buttons on thumbnail cards, and elements scrolled outside ancestor clip rects.
-- [x] Grouped deduplication (`grouped_bugs[]`) across repeated list rows and viewports with calibrated severity tiers (`critical` / `high` / `medium` / `low`).
+- [x] Ultra-compact region-grouped interactive map (`bview map`) with stable integer refs (`[1]`, `[2]`, ...), `href` on links, visible text + distinct aria descriptions, `ready`/`status`, and `-98.82%` total-JSON compression.
+- [x] Pure-Blood deterministic geometry & visual-QA bug classifier with zero-FP exemptions and per-page deduplicated `grouped_bugs[]`.
 
 ### Slice 3 — Safe Stress Tester + Pure-Blood PNG Diff/Annotate + Zero-Knowledge 1Password Blind Login + Live Visual Watcher
-- [x] **Pillar 3A (`load.blood`):** Pure-Blood HTTP/HTTPS TLS 1.3 (`tls.io`) virtual-user stress tester (`--mode http` + `--mode browser`), strict loopback-only safety lock (`--confirm-remote` / `load-allowlist.toml`), `--ignore-status` (default `401`) with explicit `status_401` reporting, signed-in RAM-only `--session <id>` cookie injection (`GET`-only, zeroized), and automatic circuit breaker (`--max-error-pct`, default `15%`).
-- [x] **Pillar 3B (`png_diff.blood`):** Pure-Blood PNG decoder/encoder (IHDR/PLTE/tRNS/IDAT/IEND + RFC 1950/1951 zlib + None/Sub/Up/Average/Paeth scanline filters + IEEE CRC32), exact pixel-diff with merged changed-region bounding boxes, outward-padded (`+3 px`) crimson bug boxes, embedded 5×7 bitmap pixel-font callout pills + pointer arrows (`#1 CLIP`, `#2 OVL`, `#3 IMG`, `#4 LOAD`), automatic `*-clean.png` pairs, `--full-page` capture, and solid dark password-box redaction on all screenshots.
-- [x] **Pillar 3C (`vault_login.blood`):** Zero-knowledge 1Password blind login (`bview login` + `bview_login` MCP) with strict `0600` allowlist enforcement, live CDP `window.location.origin` verification, smart submit selection (never clicking `"Show password"`), mandatory 4-way login proof (`logged_in: false, reason: "login_not_verified"` + immediate password wipe on failure), automatic post-login stale error clearing, `blind_locked` eval/redaction guard, and `<5 ms` pure-RAM `bview auth-clone`.
-- [x] **Pillar 3D (`watch.blood`):** Live background visual QA watcher (`bview watch`) tracking `.vue/.ts/.tsx/.js/.jsx/.css/.html/.svelte` edits, running cache-bypassed warm re-checks in `<500 ms`, and atomically writing `watch_status.json`.
+- [x] **Pillar 3A (`load.blood`):** Pure-Blood HTTP/1.1 + HTTPS TLS 1.3 (`tls.io`) Keep-Alive virtual-user stress tester (`--mode http` + `--mode browser`), loopback safety lock, signed-in RAM-only cookies, gradual ramp-up, multi-URL scenarios, exact `status_codes`, latency histograms, and automatic circuit breaker.
+- [x] **Pillar 3B (`png_diff.blood`):** Pure-Blood PNG decoder/encoder, exact pixel-diff with merged changed-region bounding boxes, dedicated `28 px` top banner strip for page-level flags (`LOAD`, `SLOW`, `ERR`, `NET`) with zero logo overlap, outward-padded (`+3 px`) crimson boxes, grouped non-overlapping 5×7 pixel-font callouts, semantic `<slug>-<vp>.png` + `*-clean.png` pairs, `--full-page`, and solid dark password-box redaction.
+- [x] **Pillar 3C (`vault_login.blood`):** Zero-knowledge 1Password blind login (`60 s` Touch ID IPC timeout, strict `0600` allowlist, origin lock, smart submit selection, mandatory login proof, `login-status`, `blind_locked` eval guard, and `<5–10 ms` RAM-only `auth-clone`).
+- [x] **Pillar 3D (`watch.blood`):** Live background visual QA watcher (`bview watch`) with `<500 ms` warm cache-bypassed re-checks and atomic `watch_status.json`.
 
-### Slice 4 — Production-Grade QA Hardening, Existing-Session Multi-Viewport Sweeps, Smart Waits, Read-Only Guard & Whole-Site Audit
-- [x] Real polling async SPA `settle_ms` barrier (`3000–15000 ms`, `>= 250 ms` network quiet window) with `STUCK_LOADING` (`ready: false, status: "not_ready"`) detection.
-- [x] Multi-`viewports` sweeps on existing logged-in sessions (`Emulation.setDeviceMetricsOverride` + layout settle + per-viewport clean & callout-annotated PNGs + original viewport restore).
-- [x] Whole-site multi-page × multi-viewport audit (`audit.blood` — `bview audit` + `bview_audit` MCP) with baseline diffing (`new_bugs[]`), ignore patterns, per-page timings, and clean+annotated PNGs.
-- [x] Smarter waits (`--text`, `--gone-text`, `--gone-selector`, `--url-contains`) and `--read-only` / `read_only: true` destructive/billing click guard.
+### Slice 4 + 4.1 — Smart Settle, Multi-Viewport Existing Sessions, Whole-Site Audit & Zero-FP Signal
+- [x] Real polling async SPA `settle_ms` barrier (`3000–15000 ms`, `>= 250 ms` network quiet window), `STUCK_LOADING` (`critical`) vs `STILL_FETCHING` (`medium`), merged slow-image findings, strict `session_lost` detection, and offline/interstitial `network_error` detection.
+- [x] Smarter waits (`--text`, `--gone-text`, `--gone-selector`, `--url-contains`), `--read-only` destructive click guard, compact `grouped_bugs[]` + `0600` `raw_bugs_path` sidecars, and timeout-separated `ok_p50`/`ok_p95`/`ok_p99` percentiles.
 
-### Slice 4.1 — Trust, Zero-FP Signal & Ergonomics Polish (All Field Findings)
-- [x] **Touch ID Timeout & `login-status`:** `60,000 ms` daemon IPC timeout (`55 s` `op` timeout) specifically for `login`, plus `bview login-status --session <id>` and MCP `bview_login_status` (`logged_in`, `blind_locked`, `origin`, `url`, `0` secrets exposed).
-- [x] **Strict Lost-Session Detection:** Every session-operating command other than `open` checks session presence + live Chrome target liveness and returns `ok: false, status: "session_lost", error_code: "session_lost"` instead of silently spawning `about:blank`.
-- [x] **Zero-FP Clipping & Offscreen Lazy Images:** Never flags `CLIPPED` on checkboxes/switches/radios, elements with no visible text, empty `::before`/`::after` click-area expanders, or non-text thumbnail wrappers with `<= 8 px` overflow; skips `EMPTY_IMAGE`/`BROKEN_IMAGE` and settle waits for offscreen `loading="lazy"` / unintersected images (`> 50 px` outside viewport); waits up to `max(1000 ms, settle_ms / 2)` after viewport resize.
-- [x] **Offline & Chrome Interstitial Detection:** Detects `chrome-error://` and `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED` / `ERR_NAME_NOT_RESOLVED` / `ERR_CONNECTION_REFUSED` / `ERR_TIMED_OUT` / `ERR_SSL_*`, returning `ok: false, ready: false, status: "network_error", network_error: "ERR_..."`.
-- [x] **Honest Once-Per-Page Timings, Unique Bug Counts & Compact Output:** Reports `page_load_ms` once per page, `resize_settle_ms` per viewport, `settle_ms_used` + `settle_capped`, `unique_bug_count` alongside `total_bug_instances`, compact `grouped_bugs[]` (`< 10 KB`) + `0600` `raw_bugs_path` sidecar by default (`--full-bugs` / `include_raw_bugs: true` to inline `bugs[]`), and unambiguous `status` enum (`pass | visual_bugs | slow_only | not_ready | network_error | session_lost | tool_error`).
-- [x] **Load Percentile Separation, Grouped Non-Overlapping Callouts, Clean Network Logs & Optional Placeholders:** Adds `ok_p50_ms`/`ok_p95_ms`/`ok_p99_ms` + `p95_capped`/`p99_capped` in `bview load`; collapses repeating PNG bug callouts into `CLIP x10`/`OVL x4` with collision-avoidance offsets; hides `304`/`fromDiskCache`/`fromPrefetchCache` hits by default (`--all-network`) and truncates `> 120`-char query strings; adds `--detect-placeholders` / `detect_placeholders: true` (`EMPTY_PLACEHOLDER`).
+### Slice 5 — Complete Production Platform (Waves 1 + 2 + 3, All 45 Field Findings)
+- [x] **Wave 1 — Reliability, Real Chrome Timings, Zero Noise & Load 2.0:**
+  - Dynamic audit IPC timeout scaling (`pages * runs * viewports`), async background audit jobs (`--async` + `bview audit-status <job_id>` / `bview_audit_status`), page-by-page persistence into `/tmp/bview-runs/<run-id>/` (`0700`/`0600`), and `bview audit --resume <run_dir>` retrying ONLY failed/uncompleted pages.
+  - Busy-daemon protection (`busy.json`): concurrent commands receive structured `status: "busy"` (`elapsed_ms`, `active_op`, `progress`, `run_dir`, `still_running: true`) without ever killing or duplicating a busy daemon; `daemon_timeout` includes exact `elapsed_ms`, `still_running`, and `run_dir`; `bview doctor --cleanup` detects and stops zombied/orphaned/stale daemons.
+  - Real Chrome CDP monotonic `timestamp` request durations (`unfinished: true` for in-flight), `content_ready_ms` alongside `page_load_ms` (duplicate `load_ms` removed), `slow_requests[]` emitted once per page for ALL requests exceeding `warn_ms`, and cross-page `repeat_slow_apis[]`.
+  - `<button>` thumbnail `EMPTY_PLACEHOLDER` detection, CSS `line-clamp` exemption, opt-in `--flag-ellipsis`, `0.3 px` below-fold lazy image edge-case fix (`rect.top >= vh - 1`), `STILL_FETCHING` vs `STUCK_LOADING` separation & `EMPTY_IMAGE` merge, and per-page `page` + `unique_bug_count` grouping (never merging across pages).
+  - Load 2.0: HTTP/1.1 + HTTPS TLS 1.3 Keep-Alive connection reuse with separate `avg_connect_ms` & `connections_opened`, gradual `--ramp-ms` (default `min(1000, duration_ms / 3)`), exact `status_codes` map, `active_req_per_sec` & `wall_req_per_sec`, `small_sample_warning` (`< 30` ok) & `near_timeout_warning` (`> 80%` timeout), multi-URL `--urls` scenarios, and JSON + ASCII latency histograms.
+- [x] **Wave 2 — Instant `<5 ms` Codebase Discovery (`discover.blood`), Pre-Check Steps, Smarter Map & Clean Files:**
+  - `bview discover` + `bview_discover` MCP: pure-Blood `<1 ms` scanner for Vue Router, Nuxt, React Router, Next.js App/Pages, SvelteKit, FastAPI/Flask, Express/Hono/Fastify, Azure Functions, and Next/Nuxt `/api/**` — split into `ui_static[]`, `ui_param[]`, `api_get_safe[]`, and hidden `api_mutating[]` (`--include-mutating`), plus optional live `--crawl` & `:param` auto-resolution (`--param k=v`) and one-shot `bview audit --from-repo DIR --base-url URL`.
+  - Pre-check steps (`--steps` / `steps: [...]` on `check` & `audit`: `click`, `fill`, `wait`, `press`, `hover`, optional per-route `url` filter).
+  - Upgraded `bview map` (`href`, `ready`, `status`, visible text + aria description, `header`/`sidebar`/`main`/`modal`/`offscreen` regions), upgraded `bview open` (`title`, `http_status`, `final_url`, `ready`, `status`), API+failure-only default `bview network` (`--all-network` for static assets/cache), tightened MCP descriptions (`bview_discover` → `bview_audit`), `28 px` top banner strip on annotated PNGs, semantic `<slug>-<vp>.png` filenames, `bview clean`, and `bview ignore --add`.
+- [x] **Wave 3 — Power-User QA Suite (`a11y.blood`, `report.blood`, `geometry.blood`):**
+  - `TOUCHING_CONTROLS`, `UNEVEN_SPACING`, and `DUPLICATE_TRUNCATED_LABEL` (exact `Range` binary-search truncated prefix).
+  - Pure-Blood WCAG 2.1 contrast ratio (`LOW_CONTRAST`), `CLIPPED_FOCUS_OUTLINE`, `MISSING_A11Y_NAME`, and `SMALL_TARGET` (`--a11y`, enabled in `audit`).
+  - Repeat runs (`--runs N`: `median_ms`, `min_ms`, `max_ms`, `content_ready_*`, `samples_ms[]`), multi-role side-by-side comparison (`bview role-diff` / `bview_role_diff`), and self-contained zero-CDN offline HTML report (`--html-report` + auto-generated `<run_dir>/report.html`).
 
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`13/13` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`3.2 MB` native binary)
-- `./bview torture-check --all`: PASS (`20/20` real headless Chrome checks in `47,444 ms`, `0` leftover Chrome processes)
+- `blood test`: PASS (`15/15` unit tests passing)
+- `blood build --release -o ./bview`: PASS (`4.0 MB` native binary)
+- `./bview torture-check --all`: PASS (`26/26` real headless Chrome checks in `74,792 ms`, `0` leftover Chrome processes)

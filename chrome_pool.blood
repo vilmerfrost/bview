@@ -51,8 +51,58 @@ pub fn startup_error_file_path(state_dir: str) -> str {
     std.path.join(state_dir, "startup-error.json")
 }
 
+pub fn busy_file_path(state_dir: str) -> str {
+    std.path.join(state_dir, "busy.json")
+}
+
 pub fn daemon_log_file_path(state_dir: str) -> str {
     std.path.join(state_dir, "daemon-startup.log")
+}
+
+pub fn write_daemon_busy(state_dir: str, bs: DaemonBusyState) needs { std.sys.Fs } {
+    ensure_dir_0700(state_dir)
+    let path = busy_file_path(state_dir)
+    let encoded = std.json.encode(bs)
+    let b = std.bytes.Bytes.with_capacity(encoded.len())
+    b.push_str(encoded)
+    match try { std.sys.Fs.write_atomic(path, b.view_of())? } {
+        .Ok(_) => set_file_0600_quiet(path),
+        .Err(_) => {
+            match try { std.sys.write_text(path, encoded)? } {
+                .Ok(_) => set_file_0600_quiet(path),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
+pub fn clear_daemon_busy(state_dir: str) needs { std.sys.Fs } {
+    fs_remove_quiet(busy_file_path(state_dir))
+}
+
+pub fn read_daemon_busy(state_dir: str) -> Option<DaemonBusyState> needs { std.sys.Fs, std.sys.Process } {
+    let path = busy_file_path(state_dir)
+    if !fs_exists_ok(path) {
+        return .None
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text_opt else { return .None }
+    let dec_opt: Option<DaemonBusyState> = try { std.json.decode<DaemonBusyState>(text.trim())? }
+    let .Some(bs) = dec_opt else { return .None }
+    if !bs.busy || !pid_is_alive(bs.daemon_pid) {
+        return .None
+    }
+    .Some(bs)
+}
+
+pub fn load_daemon_state_raw(state_dir: str) -> Option<DaemonState> needs { std.sys.Fs } {
+    let path = state_file_path(state_dir)
+    if !fs_exists_ok(path) {
+        return .None
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text_opt else { return .None }
+    try { std.json.decode<DaemonState>(text)? }
 }
 
 fn ensure_dir_0700(dir: str) needs { std.sys.Fs } {
@@ -492,11 +542,13 @@ pub fn daemon_rpc(st: DaemonState, req: DaemonRequest, timeout_ms: u64) -> Daemo
     while true {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            fail berr("daemon_timeout", "timed out waiting for bview daemon response")
+            let el = (now_ns - start_ns) / 1000000u64
+            fail berr("daemon_timeout", "timed out after ${el}ms waiting for bview daemon response")
         }
         let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
         if !poll_readable(fd, rem_ms)? {
-            fail berr("daemon_timeout", "timed out polling bview daemon")
+            let el = (std.sys.Clock.now() - start_ns) / 1000000u64
+            fail berr("daemon_timeout", "timed out after ${el}ms polling bview daemon")
         }
         let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
             .Ok(got) => got,
@@ -528,10 +580,28 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         fail berr("bypassed", "BVIEW_OFF is active")
     }
     if load_daemon_state(state_dir) is .Some(st) {
+        // Never kill or spawn a duplicate daemon while the existing daemon PID is alive and busy!
+        if read_daemon_busy(state_dir) is .Some(bs) {
+            if bs.busy && bs.daemon_pid == st.daemon_pid {
+                let now = now_ms()
+                let el = if now >= bs.started_ms { now - bs.started_ms } else { 0u64 }
+                let prog_part = if bs.progress.is_empty() { "" } else { " (${bs.progress})" }
+                fail berr("busy", "bview daemon (pid ${st.daemon_pid}) is busy running '${bs.active_op}'${prog_part} for ${el}ms")
+            }
+        }
         let ping = empty_daemon_request(st.token, "status")
         let res = try { daemon_rpc(st, ping, 1500u64)? }
         if res.is_ok() {
             return st
+        }
+        // Double-check if daemon is STILL alive after ping timeout -> report busy instead of spawning a duplicate!
+        if pid_is_alive(st.daemon_pid) && pid_is_alive(st.chrome_pid) {
+            if read_daemon_busy(state_dir) is .Some(bs2) {
+                let now2 = now_ms()
+                let el2 = if now2 >= bs2.started_ms { now2 - bs2.started_ms } else { 0u64 }
+                fail berr("busy", "bview daemon (pid ${st.daemon_pid}) is busy running '${bs2.active_op}' for ${el2}ms")
+            }
+            fail berr("busy", "bview daemon (pid ${st.daemon_pid}) is alive and currently busy")
         }
     }
 
@@ -663,10 +733,126 @@ pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, 
         fs_remove_tree_quiet(st.user_data_dir)
     }
     remove_daemon_state(state_dir)
+    clear_daemon_busy(state_dir)
     true
 }
 
-pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn cleanup_stale_or_orphan_daemons(state_dir: str) -> (u64, u64, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let cleaned_daemons: u64 = 0u64
+    let cleaned_chrome: u64 = 0u64
+    let stale_removed = false
+    let my_pid = std.sys.Process.pid()
+
+    // 1. Inspect state_dir/state.json for half-dead, zombied-chrome, or stale daemon state
+    let raw_st_opt = load_daemon_state_raw(state_dir)
+    if raw_st_opt is .Some(st) {
+        let d_alive = pid_is_alive(st.daemon_pid)
+        let c_pid_alive = pid_is_alive(st.chrome_pid)
+        let c_responsive = c_pid_alive && st.chrome_port > 0u16
+            && (try { http_get_loopback(st.chrome_port, "/json/version", 400u64)? }).is_ok()
+        if !d_alive || !c_responsive {
+            if c_pid_alive {
+                kill_quiet(st.chrome_pid, std.os.SIGTERM)
+                std.time.sleep(std.time.millis(120i64))
+                if pid_is_alive(st.chrome_pid) {
+                    kill_quiet(st.chrome_pid, std.sys.SIGKILL)
+                }
+                cleaned_chrome = cleaned_chrome + 1u64
+            }
+            if d_alive && st.daemon_pid != my_pid {
+                kill_quiet(st.daemon_pid, std.os.SIGTERM)
+                std.time.sleep(std.time.millis(120i64))
+                if pid_is_alive(st.daemon_pid) {
+                    kill_quiet(st.daemon_pid, std.sys.SIGKILL)
+                }
+                cleaned_daemons = cleaned_daemons + 1u64
+            }
+            if !st.user_data_dir.is_empty() {
+                fs_remove_tree_quiet(st.user_data_dir)
+            }
+            remove_daemon_state(state_dir)
+            clear_daemon_busy(state_dir)
+            stale_removed = true
+        } else {
+            // Check if busy.json is stale (from a dead PID)
+            if fs_exists_ok(busy_file_path(state_dir)) && read_daemon_busy(state_dir).is_none() {
+                clear_daemon_busy(state_dir)
+                stale_removed = true
+            }
+        }
+    } else if fs_exists_ok(state_file_path(state_dir)) || fs_exists_ok(busy_file_path(state_dir)) {
+        remove_daemon_state(state_dir)
+        clear_daemon_busy(state_dir)
+        stale_removed = true
+    }
+
+    // 2. Scan `ps -eo pid,command` for orphaned `bview __daemon` processes whose state.json is missing/mismatched
+    let ps_cmd = std.sys.Command {
+        program: "/bin/ps",
+        args: ["-eo", "pid,command"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 3000u64 * 1000000u64,
+    }
+    let ps_out_opt: Option<std.sys.Output> = try { std.sys.Process.run(ps_cmd)? }
+    if ps_out_opt is .Some(out) {
+        let text = out.stdout
+        for raw_line in text.lines() {
+            let line = raw_line.trim()
+            if !line.contains("__daemon") || !line.contains("--state-dir") {
+                continue
+            }
+            // Extract PID (first whitespace-delimited token)
+            let sp: u64 = match try { line.find(" ")? } {
+                .Ok(p) => p,
+                .Err(_) => continue,
+            }
+            let pid_str = str_slice_copy(line, 0u64, sp).trim()
+            let pid_opt: Option<u64> = try { std.num.parse_u64(pid_str)? }
+            let .Some(p64) = pid_opt else { continue }
+            let pid = p64.to_u32()
+            if pid == 0u32 || pid == my_pid {
+                continue
+            }
+            // Extract --state-dir value
+            let sd_pos: u64 = match try { line.find("--state-dir")? } {
+                .Ok(p) => p + 11u64,
+                .Err(_) => continue,
+            }
+            let sd_dir = str_slice_copy(line, sd_pos, line.len()).trim()
+            if sd_dir.is_empty() {
+                continue
+            }
+            // A daemon is orphaned if its state_dir has no state.json, OR its state.json points to a different PID, OR its Chrome is dead!
+            let is_orphan = match load_daemon_state_raw(sd_dir) {
+                .Some(ds) => ds.daemon_pid != pid || !pid_is_alive(ds.chrome_pid),
+                .None => true,
+            }
+            if is_orphan {
+                kill_quiet(pid, std.os.SIGTERM)
+                std.time.sleep(std.time.millis(120i64))
+                if pid_is_alive(pid) {
+                    kill_quiet(pid, std.sys.SIGKILL)
+                }
+                cleaned_daemons = cleaned_daemons + 1u64
+            }
+        }
+    }
+
+    (cleaned_daemons, cleaned_chrome, stale_removed)
+}
+
+pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let cleaned_d: u64 = 0u64
+    let cleaned_c: u64 = 0u64
+    let stale_rem = false
+    if cleanup {
+        let (cd, cc, sr) = cleanup_stale_or_orphan_daemons(state_dir)
+        cleaned_d = cd
+        cleaned_c = cc
+        stale_rem = sr
+    }
     let bin_opt = find_chrome_binary()
     let (found, bin) = match bin_opt {
         .Some(b) => (true, b),
@@ -691,5 +877,12 @@ pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.F
         daemon_running: running,
         pool_state,
         state_dir: state_dir.clone(),
+        cleaned_daemons: cleaned_d,
+        cleaned_chrome: cleaned_c,
+        stale_state_removed: stale_rem,
     }
+}
+
+pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    run_doctor_opts(state_dir, false)
 }

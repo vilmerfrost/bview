@@ -1,0 +1,457 @@
+namespace bview
+
+// Slice 5 Phase C: Role Comparison (`bview role-diff` / `bview_role_diff`) & Zero-CDN Offline HTML Report (`--html-report`)
+
+@derive(std.Json, std.Eq)
+pub struct RoleSpec {
+    pub role: str,
+    pub session_id: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RolePageSnapshot {
+    pub role: str,
+    pub session_id: str,
+    pub url: str,
+    pub final_url: str,
+    pub redirected: bool,
+    pub http_status: i64,
+    pub ready: bool,
+    pub access_denied: bool,
+    pub title: str,
+    pub control_count: u64,
+    pub controls: Vec<str>,
+    pub headings: Vec<str>,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RolePageDiff {
+    pub url: str,
+    pub has_differences: bool,
+    pub access_denied_roles: Vec<str>,
+    pub status_diffs: Vec<str>,
+    pub only_in_roles: Map<str, Vec<str>>,
+    pub role_snapshots: Vec<RolePageSnapshot>,
+}
+
+@derive(std.Json)
+pub struct RoleDiffReport {
+    pub ok: bool,
+    pub roles: Vec<str>,
+    pub pages_compared: u64,
+    pub pages: Vec<RolePageDiff>,
+    pub elapsed_ms: u64,
+}
+
+pub fn parse_role_sessions(csv: str) -> Vec<RoleSpec> fails { BviewError } {
+    let out: Vec<RoleSpec> = Vec.new()
+    for part in csv.split(",") {
+        let t = part.trim()
+        if t.is_empty() {
+            continue
+        }
+        let col: u64 = match try { t.find(":")? } {
+            .Ok(c) => c,
+            .Err(_) => fail berr("invalid_role_sessions", "expected role:session_id pair, got '${t}'"),
+        }
+        let role = str_slice_copy(t, 0u64, col).trim()
+        let sid = str_slice_copy(t, col + 1u64, t.len()).trim()
+        if role.is_empty() || sid.is_empty() {
+            fail berr("invalid_role_sessions", "empty role or session_id in '${t}'")
+        }
+        out.push(RoleSpec { role, session_id: sid })
+    }
+    if out.len() < 2u64 {
+        fail berr("invalid_role_sessions", "role-diff requires at least 2 role:session_id pairs")
+    }
+    out
+}
+
+@derive(std.Json)
+struct RoleDomProbe {
+    title: str,
+    final_url: str,
+    body_head: str,
+    controls: Vec<str>,
+    headings: Vec<str>,
+}
+
+const EXTRACT_ROLE_PROBE_JS: str = r#"(() => {
+  function isHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  const controls = [];
+  const seenC = new Set();
+  for (const el of document.querySelectorAll('button,a[href],[role="button"],[role="tab"],[role="menuitem"],input[type="submit"]')) {
+    if (isHidden(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const lbl = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (lbl && !seenC.has(lbl)) { seenC.add(lbl); controls.push(lbl); }
+  }
+  const headings = [];
+  const seenH = new Set();
+  for (const h of document.querySelectorAll('h1,h2,h3')) {
+    if (isHidden(h)) continue;
+    const lbl = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (lbl && !seenH.has(lbl)) { seenH.add(lbl); headings.push(lbl); }
+  }
+  return JSON.stringify({
+    title: (document.title || '').slice(0, 160),
+    final_url: location.href || '',
+    body_head: (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ').trim().slice(0, 300),
+    controls: controls,
+    headings: headings
+  });
+})()"#
+
+pub fn run_role_diff(
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    urls_csv: str,
+    role_sessions_csv: str,
+    timeout_ms: u64,
+    settle_ms: u64,
+) -> RoleDiffReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let urls = parse_audit_urls(urls_csv)?
+    let roles = parse_role_sessions(role_sessions_csv)?
+
+    // Verify all requested role sessions exist & are alive up front!
+    for rs in roles {
+        if !sessions.contains(rs.session_id) {
+            fail berr("session_lost", "role-diff session '${rs.session_id}' (role '${rs.role}') does not exist")
+        }
+    }
+
+    let role_names: Vec<str> = Vec.new()
+    for rs in roles {
+        role_names.push(rs.role.clone())
+    }
+
+    let page_diffs: Vec<RolePageDiff> = Vec.new()
+    for u in urls {
+        let snaps: Vec<RolePageSnapshot> = Vec.new()
+        let denied_roles: Vec<str> = Vec.new()
+        let status_diffs: Vec<str> = Vec.new()
+
+        for rs in roles {
+            let .Some(sess) = sessions.remove(rs.session_id) else {
+                fail berr("session_lost", "session '${rs.session_id}' lost during role-diff")
+            }
+            if !session_is_alive(mut client, sess) {
+                session_close(mut client, sess)
+                fail berr("session_lost", "session '${rs.session_id}' browser target closed")
+            }
+            let nav_res = try { session_navigate_settled(mut client, mut sess, u, timeout_ms, settle_ms)? }
+            if nav_res is .Err(e) {
+                sessions.insert(sess.session_id.clone(), move sess)
+                fail e
+            }
+            let probe_raw = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_ROLE_PROBE_JS, 5000u64)?
+            let probe_opt: Option<RoleDomProbe> = try { std.json.decode<RoleDomProbe>(probe_raw)? }
+            let probe = match move probe_opt {
+                .Some(p) => move p,
+                .None => RoleDomProbe { title: sess.last_title.clone(), final_url: sess.last_final_url.clone(), body_head: "", controls: Vec.new(), headings: Vec.new() },
+            }
+            let req_path = url_path_only(u)
+            let fin_path = url_path_only(probe.final_url)
+            let redirected = !fin_path.is_empty() && fin_path != req_path
+            let low_body = ascii_lower(probe.body_head)
+            let low_fin = ascii_lower(fin_path)
+            let denied = sess.last_http_status == 401i64
+                || sess.last_http_status == 403i64
+                || (redirected && (low_fin.contains("login") || low_fin.contains("forbidden") || low_fin.contains("unauthorized")))
+                || low_body.contains("access denied")
+                || low_body.contains("403 forbidden")
+                || low_body.contains("unauthorized")
+            if denied {
+                denied_roles.push(rs.role.clone())
+            }
+            let snap = RolePageSnapshot {
+                role: rs.role.clone(),
+                session_id: rs.session_id.clone(),
+                url: clean_network_url(u),
+                final_url: clean_network_url(probe.final_url),
+                redirected,
+                http_status: sess.last_http_status,
+                ready: sess.last_network_error.is_empty() && sess.last_settle_ready,
+                access_denied: denied,
+                title: redact_text(probe.title),
+                control_count: probe.controls.len(),
+                controls: move probe.controls,
+                headings: move probe.headings,
+            }
+            snaps.push(move snap)
+            sessions.insert(sess.session_id.clone(), move sess)
+        }
+
+        // Compute status differences & per-role exclusive controls
+        let first_st = snaps[0].http_status
+        let status_varies = false
+        for sn in snaps {
+            if sn.http_status != first_st || sn.access_denied != snaps[0].access_denied || sn.redirected != snaps[0].redirected {
+                status_varies = true
+            }
+        }
+        if status_varies {
+            for sn in snaps {
+                let d_tag = if sn.access_denied { " denied" } else { "" }
+                let r_tag = if sn.redirected { " -> ${url_path_only(sn.final_url)}" } else { "" }
+                status_diffs.push("${sn.role}: HTTP ${sn.http_status}${d_tag}${r_tag}")
+            }
+        }
+
+        let only_in_roles: Map<str, Vec<str>> = Map.new()
+        let any_ctrl_diff = false
+        let si: u64 = 0u64
+        while si < snaps.len() {
+            let cur = snaps[si]
+            let exclusives: Vec<str> = Vec.new()
+            for ctrl in cur.controls {
+                let missing_elsewhere = false
+                let sj: u64 = 0u64
+                while sj < snaps.len() {
+                    if sj != si && !snaps[sj].controls.contains(ctrl) {
+                        missing_elsewhere = true
+                        break
+                    }
+                    sj = sj + 1u64
+                }
+                if missing_elsewhere {
+                    exclusives.push(redact_text(ctrl))
+                    any_ctrl_diff = true
+                }
+            }
+            if !exclusives.is_empty() {
+                only_in_roles.insert(cur.role.clone(), move exclusives)
+            }
+            si = si + 1u64
+        }
+
+        page_diffs.push(RolePageDiff {
+            url: clean_network_url(u),
+            has_differences: status_varies || any_ctrl_diff,
+            access_denied_roles: move denied_roles,
+            status_diffs: move status_diffs,
+            only_in_roles: move only_in_roles,
+            role_snapshots: move snaps,
+        })
+    }
+
+    RoleDiffReport {
+        ok: true,
+        roles: move role_names,
+        pages_compared: page_diffs.len(),
+        pages: move page_diffs,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+// Self-Contained Zero-CDN Offline HTML Report Generator (`--html-report <path.html>` + auto in `<run_dir>/report.html`)
+fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn file_to_png_data_uri(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || !fs_exists_ok(path) {
+        return ""
+    }
+    let bytes: Vec<u8> = match try { std.sys.Fs.read(path)? } {
+        .Ok(v) => move v,
+        .Err(_) => return "",
+    }
+    if bytes.is_empty() {
+        return ""
+    }
+    let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+    "data:image/png;base64,${b64}"
+}
+
+pub fn generate_offline_html_report(
+    rep: AuditReport,
+    out_path: str,
+) -> str needs { std.sys.Fs } fails { BviewError } {
+    let h = std.bytes.Bytes.with_capacity(16384u64)
+    h.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>bview Audit Report — ")
+    h.push_str(html_escape(rep.status))
+    h.push_str("</title>\n<style>\n")
+    h.push_str(":root{--bg:#0f172a;--panel:#1e293b;--border:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#f43f5e;--ok:#22c55e;--warn:#f59e0b;--info:#38bdf8}\n")
+    h.push_str("*{box-sizing:border-box}body{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}\n")
+    h.push_str("h1,h2,h3{margin:0 0 12px}h1{font-size:22px}h2{font-size:17px;margin-top:28px;border-bottom:1px solid var(--border);padding-bottom:6px}\n")
+    h.push_str(".kpi-row{display:flex;flex-wrap:wrap;gap:12px;margin:16px 0}.kpi{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 16px;min-width:130px}\n")
+    h.push_str(".kpi .val{font-size:20px;font-weight:700}.kpi .lbl{font-size:12px;color:var(--muted)}\n")
+    h.push_str(".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;text-transform:uppercase}\n")
+    h.push_str(".b-pass{background:#14532d;color:#86efac}.b-critical{background:#7f1d1d;color:#fca5a5}.b-high{background:#9a3412;color:#fdba74}.b-medium{background:#78350f;color:#fde047}.b-low{background:#1e3a5f;color:#93c5fd}\n")
+    h.push_str(".filters{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.fbtn{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}\n")
+    h.push_str(".fbtn.active{background:var(--accent);border-color:var(--accent);color:#fff}\n")
+    h.push_str("table{width:100%;border-collapse:collapse;margin-top:8px;background:var(--panel);border-radius:8px;overflow:hidden;font-size:13px}\n")
+    h.push_str("th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-weight:600;background:#0b1220}\n")
+    h.push_str("code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:#0b1220;padding:2px 5px;border-radius:4px}\n")
+    h.push_str(".shot-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:16px;margin-top:12px}\n")
+    h.push_str(".shot-card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px}\n")
+    h.push_str(".shot-card img{width:100%;height:auto;border-radius:4px;border:1px solid var(--border);display:block;margin-top:8px}\n")
+    h.push_str(".hidden{display:none!important}\n")
+    h.push_str("</style>\n</head>\n<body>\n")
+
+    // Header + KPIs
+    let status_cls = if rep.ok { "b-pass" } else { "b-critical" }
+    h.push_str("<h1>bview Visual QA Audit Report <span class=\"badge ${status_cls}\">${html_escape(rep.status)}</span></h1>\n")
+    h.push_str("<div class=\"kpi-row\">\n")
+    h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.pages_checked}</div><div class=\"lbl\">Pages Checked</div></div>\n")
+    h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.viewports.len()}</div><div class=\"lbl\">Viewports</div></div>\n")
+    h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.unique_bug_count}</div><div class=\"lbl\">Unique Bugs</div></div>\n")
+    h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.total_bug_instances}</div><div class=\"lbl\">Total Instances</div></div>\n")
+    h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.elapsed_ms} ms</div><div class=\"lbl\">Total Duration</div></div>\n")
+    if rep.has_baseline {
+        h.push_str("<div class=\"kpi\"><div class=\"val\">${rep.new_bugs.len()}</div><div class=\"lbl\">New vs Baseline</div></div>\n")
+    }
+    h.push_str("</div>\n")
+
+    // Pages timing & status table
+    h.push_str("<h2>Pages &amp; Real Chrome Timings</h2>\n<table><thead><tr><th>Page</th><th>Status</th><th>Page Load</th><th>Content Ready</th><th>Slowest API</th><th>Unique Bugs</th></tr></thead><tbody>\n")
+    for p in rep.pages {
+        let pc = if p.ok { "b-pass" } else { "b-high" }
+        let run_extra = match p.run_timings {
+            .Some(rt) => " (med ${rt.median_ms}ms / min ${rt.min_ms}ms / max ${rt.max_ms}ms, n=${rt.runs})",
+            .None => "",
+        }
+        h.push_str("<tr><td><code>${html_escape(p.url)}</code></td><td><span class=\"badge ${pc}\">${html_escape(p.status)}</span></td><td>${p.page_load_ms} ms${html_escape(run_extra)}</td><td>${p.content_ready_ms} ms</td><td>${p.slowest_request_ms} ms</td><td>${p.unique_bug_count} (${p.bug_count} total)</td></tr>\n")
+    }
+    h.push_str("</tbody></table>\n")
+
+    // Repeat Slow APIs table
+    if !rep.repeat_slow_apis.is_empty() {
+        h.push_str("<h2>Repeat Slow APIs Across Pages</h2>\n<table><thead><tr><th>API Path</th><th>Pages Affected</th><th>Max Duration</th><th>Avg Duration</th><th>Summary</th></tr></thead><tbody>\n")
+        for rsa in rep.repeat_slow_apis {
+            h.push_str("<tr><td><code>${html_escape(rsa.path)}</code></td><td>${rsa.pages_affected}</td><td>${rsa.max_duration_ms} ms</td><td>${rsa.avg_duration_ms} ms</td><td>${html_escape(rsa.summary)}</td></tr>\n")
+        }
+        h.push_str("</tbody></table>\n")
+    }
+
+    // Slowest individual API requests table
+    let any_slow = for p in rep.pages {
+        if !p.slow_requests.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if any_slow {
+        h.push_str("<h2>Slowest Requests (&gt; warn_ms)</h2>\n<table><thead><tr><th>Page</th><th>Method</th><th>Request URL</th><th>Status</th><th>Duration</th></tr></thead><tbody>\n")
+        for p in rep.pages {
+            for sr in p.slow_requests {
+                let uf = if sr.unfinished { " (unfinished)" } else { "" }
+                h.push_str("<tr><td><code>${html_escape(url_path_only(p.url))}</code></td><td>${html_escape(sr.method)}</td><td><code>${html_escape(sr.url)}</code></td><td>${sr.status}${uf}</td><td>${sr.duration_ms} ms</td></tr>\n")
+            }
+        }
+        h.push_str("</tbody></table>\n")
+    }
+
+    // Grouped findings with interactive Severity & Viewport filters
+    h.push_str("<h2>Grouped Findings</h2>\n<div class=\"filters\" id=\"sev-filters\">\n")
+    h.push_str("<button class=\"fbtn active\" data-sev=\"all\" onclick=\"filterSev('all',this)\">All Severities</button>\n")
+    h.push_str("<button class=\"fbtn\" data-sev=\"critical\" onclick=\"filterSev('critical',this)\">Critical</button>\n")
+    h.push_str("<button class=\"fbtn\" data-sev=\"high\" onclick=\"filterSev('high',this)\">High</button>\n")
+    h.push_str("<button class=\"fbtn\" data-sev=\"medium\" onclick=\"filterSev('medium',this)\">Medium</button>\n")
+    h.push_str("<button class=\"fbtn\" data-sev=\"low\" onclick=\"filterSev('low',this)\">Low</button>\n</div>\n")
+    h.push_str("<div class=\"filters\" id=\"vp-filters\">\n<button class=\"fbtn active\" data-vp=\"all\" onclick=\"filterVp('all',this)\">All Viewports</button>\n")
+    for vp in rep.viewports {
+        let evp = html_escape(vp)
+        h.push_str("<button class=\"fbtn\" data-vp=\"${evp}\" onclick=\"filterVp('${evp}',this)\">${evp}</button>\n")
+    }
+    h.push_str("</div>\n")
+
+    h.push_str("<table id=\"bugs-table\"><thead><tr><th>Severity</th><th>Page</th><th>Kind</th><th>Count</th><th>Viewports</th><th>Selector</th><th>Detail</th></tr></thead><tbody>\n")
+    for g in rep.grouped_bugs {
+        let vps_csv = std.text.join(g.viewports, ",")
+        let sev_cls = if g.severity == "critical" { "b-critical" } else if g.severity == "high" { "b-high" } else if g.severity == "medium" { "b-medium" } else { "b-low" }
+        h.push_str("<tr class=\"bug-row\" data-sev=\"${html_escape(g.severity)}\" data-vps=\"${html_escape(vps_csv)}\"><td><span class=\"badge ${sev_cls}\">${html_escape(g.severity)}</span></td><td><code>${html_escape(g.page)}</code></td><td><code>${html_escape(g.kind)}</code></td><td>${g.count}</td><td>${html_escape(vps_csv)}</td><td><code>${html_escape(g.sample_selector)}</code></td><td>${html_escape(g.sample_detail)}</td></tr>\n")
+    }
+    h.push_str("</tbody></table>\n")
+
+    // Baseline diff section
+    if rep.has_baseline {
+        h.push_str("<h2>Baseline Diff (New Regressions Only)</h2>\n")
+        if rep.new_bugs.is_empty() {
+            h.push_str("<p><span class=\"badge b-pass\">0 new regressions vs baseline</span></p>\n")
+        } else {
+            h.push_str("<table><thead><tr><th>Severity</th><th>Page</th><th>Viewport</th><th>Kind</th><th>Selector</th><th>Detail</th></tr></thead><tbody>\n")
+            for nb in rep.new_bugs {
+                h.push_str("<tr><td>${html_escape(nb.severity)}</td><td><code>${html_escape(nb.page)}</code></td><td>${html_escape(nb.viewport)}</td><td><code>${html_escape(nb.kind)}</code></td><td><code>${html_escape(nb.selector)}</code></td><td>${html_escape(nb.detail)}</td></tr>\n")
+            }
+            h.push_str("</tbody></table>\n")
+        }
+    }
+
+    // Embedded offline screenshots with Clean / Annotated switcher
+    if !rep.annotated_files.is_empty() {
+        h.push_str("<h2>Screenshots (Offline Embedded — Clean / Annotated Switcher)</h2>\n")
+        h.push_str("<div class=\"filters\"><button class=\"fbtn active\" id=\"mode-annot\" onclick=\"setShotMode('annotated')\">Annotated</button><button class=\"fbtn\" id=\"mode-clean\" onclick=\"setShotMode('clean')\">Clean</button></div>\n")
+        h.push_str("<div class=\"shot-grid\">\n")
+        let si: u64 = 0u64
+        while si < rep.annotated_files.len() {
+            let ap = rep.annotated_files[si]
+            let cp = if si < rep.clean_files.len() { rep.clean_files[si] } else { "" }
+            let a_uri = file_to_png_data_uri(ap)
+            let c_uri = file_to_png_data_uri(cp)
+            let base_name = match try { std.path.file_name(ap)? } {
+                .Ok(fn_s) => fn_s,
+                .Err(_) => ap.clone(),
+            }
+            if !a_uri.is_empty() {
+                h.push_str("<div class=\"shot-card\"><div><strong>${html_escape(base_name)}</strong></div>")
+                h.push_str("<img class=\"shot-annot\" src=\"${a_uri}\" alt=\"Annotated ${html_escape(base_name)}\">")
+                if !c_uri.is_empty() {
+                    h.push_str("<img class=\"shot-clean hidden\" src=\"${c_uri}\" alt=\"Clean ${html_escape(base_name)}\">")
+                }
+                h.push_str("</div>\n")
+            }
+            si = si + 1u64
+        }
+        h.push_str("</div>\n")
+    }
+
+    // Pure inline vanilla JS (ZERO external scripts / CDNs!)
+    h.push_str("<script>\n")
+    h.push_str("let curSev='all',curVp='all';\n")
+    h.push_str("function applyFilters(){for(const tr of document.querySelectorAll('.bug-row')){const s=tr.dataset.sev;const vps=(tr.dataset.vps||'').split(',');const okS=(curSev==='all'||s===curSev);const okV=(curVp==='all'||vps.includes(curVp));tr.classList.toggle('hidden',!(okS&&okV));}}\n")
+    h.push_str("function filterSev(s,btn){curSev=s;for(const b of document.querySelectorAll('#sev-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
+    h.push_str("function filterVp(v,btn){curVp=v;for(const b of document.querySelectorAll('#vp-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
+    h.push_str("function setShotMode(m){const showClean=(m==='clean');document.getElementById('mode-annot').classList.toggle('active',!showClean);document.getElementById('mode-clean').classList.toggle('active',showClean);for(const i of document.querySelectorAll('.shot-annot'))i.classList.toggle('hidden',showClean);for(const i of document.querySelectorAll('.shot-clean'))i.classList.toggle('hidden',!showClean);}\n")
+    h.push_str("</script>\n</body>\n</html>\n")
+
+    let content = std.text.from_utf8_lossy(h.view_of())
+    try {
+        std.sys.write_text(out_path, content)?
+    } catch {
+        e => fail berr("html_report_write", "failed to write HTML report '${out_path}': ${e.path}")
+    }
+    set_file_0600_quiet(out_path)
+    out_path.clone()
+}

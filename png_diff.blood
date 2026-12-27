@@ -752,7 +752,13 @@ pub fn bug_callout_short_tag(kind: str) -> str {
         "ZERO"
     } else if kind == "ROW_MISALIGNMENT" {
         "ROW"
-    } else if kind == "STUCK_LOADING" {
+    } else if kind == "TOUCHING_CONTROLS" || kind == "UNEVEN_SPACING" {
+        "GAP"
+    } else if kind == "DUPLICATE_TRUNCATED_LABEL" {
+        "DUP"
+    } else if kind == "LOW_CONTRAST" || kind == "CLIPPED_FOCUS_OUTLINE" || kind == "MISSING_A11Y_NAME" || kind == "SMALL_TARGET" {
+        "A11Y"
+    } else if kind == "STUCK_LOADING" || kind == "STILL_FETCHING" {
         "LOAD"
     } else if kind == "SLOW_PAGE" || kind == "SLOW_REQUEST" {
         "SLOW"
@@ -1303,6 +1309,58 @@ pub fn plan_callout_placements(
     placements
 }
 
+// Dedicated 28px (x scale) top banner strip color (#0F172A) for page-level flags (LOAD, SLOW, ERR, NET)
+pub const BANNER_R: u8 = 15u8
+pub const BANNER_G: u8 = 23u8
+pub const BANNER_B: u8 = 42u8
+pub const TOP_BANNER_BASE_PX: i64 = 28i64
+
+fn is_page_level_flag_bug(b: Bug) -> bool {
+    let has_box = b.w > 0.0 || b.h > 0.0
+    if has_box {
+        return false
+    }
+    b.kind == "STUCK_LOADING"
+        || b.kind == "STILL_FETCHING"
+        || b.kind == "SLOW_PAGE"
+        || b.kind == "SLOW_REQUEST"
+        || b.kind == "CONSOLE_ERROR"
+        || b.kind == "JS_EXCEPTION"
+        || b.kind == "HTTP_ERROR"
+        || b.kind == "NETWORK_FAILED"
+}
+
+fn prepend_top_banner_strip(img: RgbaImage, strip_h: u32) -> RgbaImage {
+    let w64 = img.width.to_u64()
+    let old_h64 = img.height.to_u64()
+    let sh64 = strip_h.to_u64()
+    let new_h64 = old_h64 + sh64
+    let new_pix = Vec.with_capacity<u8>(w64 * new_h64 * 4u64)
+
+    // Fill top banner strip with solid #0F172A dark slate
+    let banner_px = w64 * sh64
+    let bi: u64 = 0u64
+    while bi < banner_px {
+        new_pix.push(BANNER_R)
+        new_pix.push(BANNER_G)
+        new_pix.push(BANNER_B)
+        new_pix.push(255u8)
+        bi = bi + 1u64
+    }
+    // Copy original screenshot pixels strictly below the banner strip (ZERO overlap with top-left logo!)
+    let old_v = img.pixels.view_of()
+    let oi: u64 = 0u64
+    while oi < old_v.len() {
+        new_pix.push(old_v[oi])
+        oi = oi + 1u64
+    }
+    RgbaImage {
+        width: img.width,
+        height: (img.height + strip_h),
+        pixels: move new_pix,
+    }
+}
+
 pub fn annotate_bugs_png_opts(
     png_bytes: [u8],
     bugs: Vec<Bug>,
@@ -1310,8 +1368,6 @@ pub fn annotate_bugs_png_opts(
     full_page: bool,
 ) -> Vec<u8> fails { BviewError } {
     let img = png_decode(png_bytes)?
-    let img_w = img.width.to_i64()
-    let img_h = img.height.to_i64()
     let sx: f64 = if vp.width > 0u64 {
         img.width.to_f64() / vp.width.to_f64()
     } else {
@@ -1328,28 +1384,75 @@ pub fn annotate_bugs_png_opts(
     let thickness: i64 = 2i64 * scale
     let pad: i64 = 3i64 * scale
 
-    // 1. Draw crisp outward-padded crimson borders around every visual bug
+    // Collect page-level flags (LOAD, SLOW, ERR, NET) to render inside a dedicated 28px top banner strip
+    let banner_tags: Vec<str> = Vec.new()
+    let tag_counts: Map<str, u64> = Map.new()
     for b in bugs {
-        let has_box = b.w > 0.0 || b.h > 0.0 || b.kind == "ZERO_SIZE_INTERACTIVE" || b.kind == "STUCK_LOADING"
+        if is_page_level_flag_bug(b) {
+            let tg = bug_callout_short_tag(b.kind)
+            let prev: u64 = tag_counts.lookup(tg) ?? 0u64
+            if prev == 0u64 {
+                banner_tags.push(tg.clone())
+            }
+            tag_counts.insert(tg, prev + 1u64)
+        }
+    }
+
+    let strip_h: i64 = if banner_tags.is_empty() { 0i64 } else { TOP_BANNER_BASE_PX * scale }
+    if strip_h > 0i64 {
+        img = prepend_top_banner_strip(img, strip_h.to_u32())
+        // Draw bottom separator line under the top banner strip
+        draw_filled_rect(mut img, 0i64, strip_h - scale, img.width.to_i64(), scale, CRIMSON_R, CRIMSON_G, CRIMSON_B, 255u8)
+        // Render page-level flag pills cleanly side-by-side inside the dedicated banner strip
+        let cur_x: i64 = 8i64 * scale
+        let pill_h: i64 = 7i64 * scale + 6i64 * scale
+        let pill_y: i64 = (strip_h - pill_h) / 2i64
+        for tg in banner_tags {
+            let cnt: u64 = tag_counts.lookup(tg) ?? 1u64
+            let lbl = if cnt > 1u64 { "${tg} x${cnt}" } else { tg.clone() }
+            let text_w = lbl.len().to_i64() * 6i64 * scale - scale
+            let pill_w = text_w + 8i64 * scale
+            if cur_x + pill_w < img.width.to_i64() - 4i64 * scale {
+                draw_filled_rect(mut img, cur_x, pill_y, pill_w, pill_h, CRIMSON_R, CRIMSON_G, CRIMSON_B, CRIMSON_A)
+                draw_text_5x7(mut img, cur_x + 4i64 * scale, pill_y + 3i64 * scale, lbl, scale, 255u8, 255u8, 255u8)
+                cur_x = cur_x + pill_w + 8i64 * scale
+            }
+        }
+    }
+
+    let img_w = img.width.to_i64()
+    let img_h = img.height.to_i64()
+    let shifted_bugs: Vec<Bug> = Vec.new()
+    let shift_css_y = if sy > 0.0 { strip_h.to_f64() / sy } else { strip_h.to_f64() }
+
+    // 1. Draw crisp outward-padded crimson borders around every visual element bug (shifted below top strip!)
+    for b in bugs {
+        if is_page_level_flag_bug(b) {
+            continue
+        }
+        let has_box = b.w > 0.0 || b.h > 0.0 || b.kind == "ZERO_SIZE_INTERACTIVE"
         if !has_box {
             continue
         }
-        let bx = (b.x * sx).to_i64()
-        let by = (b.y * sy).to_i64()
-        let bw = if b.w > 0.0 { (b.w * sx).to_i64() } else { (16.0 * sx).to_i64() }
-        let bh = if b.h > 0.0 { (b.h * sy).to_i64() } else { (16.0 * sy).to_i64() }
+        let sb = b.clone()
+        sb.y = sb.y + shift_css_y
+        let bx = (sb.x * sx).to_i64()
+        let by = (sb.y * sy).to_i64()
+        let bw = if sb.w > 0.0 { (sb.w * sx).to_i64() } else { (16.0 * sx).to_i64() }
+        let bh = if sb.h > 0.0 { (sb.h * sy).to_i64() } else { (16.0 * sy).to_i64() }
         let _ = draw_crimson_rect_outward(mut img, bx, by, bw, bh, thickness, pad)
+        shifted_bugs.push(move sb)
     }
 
-    // 2. Plan grouped, collision-free callout pills (e.g. "CLIP x10", "OVL x4", "#1 IMG")
-    let placements = plan_callout_placements(bugs, img_w, img_h, sx, sy)
+    // 2. Plan grouped, collision-free callout pills for element bugs (kept strictly below the top banner strip)
+    let placements = plan_callout_placements(shifted_bugs, img_w, img_h, sx, sy)
     for pl in placements {
         let px = pl.pill_rect.x0
-        let py = pl.pill_rect.y0
+        let py = if pl.pill_rect.y0 < strip_h + 2i64 { strip_h + 2i64 } else { pl.pill_rect.y0 }
         let pw = pl.pill_rect.x1 - pl.pill_rect.x0
         let ph = pl.pill_rect.y1 - pl.pill_rect.y0
 
-        draw_line_crimson(mut img, pl.arrow_from_x, pl.arrow_from_y, pl.arrow_to_x, pl.arrow_to_y, scale)
+        draw_line_crimson(mut img, pl.arrow_from_x, py + ph / 2i64, pl.arrow_to_x, pl.arrow_to_y, scale)
         draw_filled_rect(
             mut img,
             pl.arrow_to_x - scale,

@@ -1,0 +1,534 @@
+namespace bview
+
+// Slice 5 Phase C: Pure-Blood Accessibility (WCAG 2.1 Contrast + Focus Clip + A11y Name + Target Size)
+// Zero external dependencies — exact sRGB linearization & WCAG 2.1 contrast math in pure Blood.
+
+@derive(std.Json)
+pub struct A11yTextSample {
+    pub selector: str,
+    pub label: str,
+    pub fg_r: u8,
+    pub fg_g: u8,
+    pub fg_b: u8,
+    pub bg_r: u8,
+    pub bg_g: u8,
+    pub bg_b: u8,
+    pub font_size_px: f64,
+    pub font_weight: i64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct A11yFocusSample {
+    pub selector: str,
+    pub label: str,
+    pub clip_ancestor: str,
+    pub min_clearance_px: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct A11yNameSample {
+    pub selector: str,
+    pub tag: str,
+    pub role: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct A11yTargetSample {
+    pub selector: str,
+    pub label: str,
+    pub tag: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct A11ySnapshot {
+    pub contrast_samples: Vec<A11yTextSample> = [],
+    pub clipped_focus: Vec<A11yFocusSample> = [],
+    pub missing_names: Vec<A11yNameSample> = [],
+    pub small_targets: Vec<A11yTargetSample> = [],
+}
+
+// Pure-Blood natural logarithm (14-digit precision via range reduction + atanh series)
+fn ln_f64(x_in: f64) -> f64 {
+    if x_in <= 0.0 {
+        return 0.0
+    }
+    let ln2 = 0.6931471805599453
+    let x = x_in
+    let k: i64 = 0i64
+    while x > 1.4142135623730951 {
+        x = x * 0.5
+        k = k + 1i64
+    }
+    while x < 0.7071067811865476 {
+        x = x * 2.0
+        k = k - 1i64
+    }
+    let u = (x - 1.0) / (x + 1.0)
+    let u2 = u * u
+    let term = u
+    let sum = term
+    let denom = 3.0
+    let step: u64 = 0u64
+    while step < 8u64 {
+        term = term * u2
+        sum = sum + term / denom
+        denom = denom + 2.0
+        step = step + 1u64
+    }
+    2.0 * sum + k.to_f64() * ln2
+}
+
+// Pure-Blood exponential exp(y) (14-digit precision via range reduction + Taylor series)
+fn exp_f64(y_in: f64) -> f64 {
+    let ln2 = 0.6931471805599453
+    let k_f = (y_in / ln2)
+    let k: i64 = if k_f >= 0.0 { (k_f + 0.5).to_i64() } else { (k_f - 0.5).to_i64() }
+    let r = y_in - k.to_f64() * ln2
+    let term = 1.0
+    let sum = 1.0
+    let i: u64 = 1u64
+    while i <= 12u64 {
+        term = (term * r) / i.to_f64()
+        sum = sum + term
+        i = i + 1u64
+    }
+    let scale: f64 = 1.0
+    if k > 0i64 {
+        let j: i64 = 0i64
+        while j < k {
+            scale = scale * 2.0
+            j = j + 1i64
+        }
+    } else if k < 0i64 {
+        let j: i64 = 0i64
+        while j > k {
+            scale = scale * 0.5
+            j = j - 1i64
+        }
+    }
+    sum * scale
+}
+
+pub fn pow_f64(base: f64, exponent: f64) -> f64 {
+    if base <= 0.0 {
+        return 0.0
+    }
+    if base == 1.0 || exponent == 0.0 {
+        return 1.0
+    }
+    exp_f64(exponent * ln_f64(base))
+}
+
+// WCAG 2.1 sRGB channel linearization (0..255 -> 0.0..1.0)
+pub fn wcag_linearize_channel(c: u8) -> f64 {
+    let s = c.to_f64() / 255.0
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        pow_f64((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn wcag_relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * wcag_linearize_channel(r)
+        + 0.7152 * wcag_linearize_channel(g)
+        + 0.0722 * wcag_linearize_channel(b)
+}
+
+pub fn wcag_contrast_ratio(fg_r: u8, fg_g: u8, fg_b: u8, bg_r: u8, bg_g: u8, bg_b: u8) -> f64 {
+    let lf = wcag_relative_luminance(fg_r, fg_g, fg_b)
+    let lb = wcag_relative_luminance(bg_r, bg_g, bg_b)
+    let lighter = if lf >= lb { lf } else { lb }
+    let darker = if lf < lb { lf } else { lb }
+    let ratio = (lighter + 0.05) / (darker + 0.05)
+    ((ratio * 100.0).to_i64().to_f64()) / 100.0
+}
+
+pub fn wcag_is_large_text(font_size_px: f64, font_weight: i64) -> bool {
+    font_size_px >= 24.0 || (font_size_px >= 18.66 && font_weight >= 700i64)
+}
+
+// Single fast JS probe collecting raw WCAG contrast colors, clipped focusable containers,
+// nameless interactive controls, and tiny click targets (<24x24px).
+pub const EXTRACT_A11Y_JS: str = r#"(() => {
+  function cssPath(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + CSS.escape(el.id);
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let tag = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+      let nth = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) nth++; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + nth + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join('>');
+  }
+  function isHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function isSrOnly(el, cs, r) {
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    if (cls.includes('sr-only') || cls.includes('visually-hidden')) return true;
+    if (r.width <= 2 && r.height <= 2 && (cs.overflow === 'hidden' || cs.position === 'absolute')) return true;
+    return false;
+  }
+  function parseRgba(s) {
+    if (!s || s === 'transparent') return [0, 0, 0, 0];
+    const m = s.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return [0, 0, 0, 0];
+    return [
+      Math.max(0, Math.min(255, Math.round(parseFloat(m[1])))),
+      Math.max(0, Math.min(255, Math.round(parseFloat(m[2])))),
+      Math.max(0, Math.min(255, Math.round(parseFloat(m[3])))),
+      m[4] !== undefined ? parseFloat(m[4]) : 1
+    ];
+  }
+  function blendOver(fg, bg) {
+    const a = Math.max(0, Math.min(1, fg[3]));
+    return [
+      Math.round(fg[0] * a + bg[0] * (1 - a)),
+      Math.round(fg[1] * a + bg[1] * (1 - a)),
+      Math.round(fg[2] * a + bg[2] * (1 - a)),
+      1
+    ];
+  }
+  function effectiveBg(el) {
+    const layers = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+      const bg = parseRgba(cs.backgroundColor);
+      if (bg[3] > 0) layers.push(bg);
+      if (bg[3] >= 0.99) break;
+      cur = cur.parentElement;
+    }
+    let acc = [255, 255, 255, 1];
+    for (let i = layers.length - 1; i >= 0; i--) {
+      acc = blendOver(layers[i], acc);
+    }
+    return acc;
+  }
+  function hasDirectText(el) {
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) return true;
+    }
+    return false;
+  }
+  function isCheckboxOrRadio(el) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : '';
+    return (tag === 'input' && (itype === 'checkbox' || itype === 'radio'))
+      || role === 'checkbox' || role === 'radio' || role === 'switch';
+  }
+  function accessibleName(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria;
+    const lby = (el.getAttribute('aria-labelledby') || '').trim();
+    if (lby) {
+      const parts = lby.split(/\s+/).map(id => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || '').trim() : '';
+      }).filter(Boolean);
+      if (parts.length > 0) return parts.join(' ');
+    }
+    const title = (el.getAttribute('title') || '').trim();
+    if (title) return title;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+      if (el.id) {
+        const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lab && (lab.innerText || lab.textContent || '').trim()) return (lab.innerText || lab.textContent).trim();
+      }
+      const wrapLab = el.closest('label');
+      if (wrapLab && (wrapLab.innerText || wrapLab.textContent || '').trim()) return (wrapLab.innerText || wrapLab.textContent).trim();
+      const ph = (el.getAttribute('placeholder') || '').trim();
+      if (ph) return ph;
+      const itype = (el.getAttribute('type') || '').toLowerCase();
+      if (itype === 'submit' || itype === 'button' || itype === 'reset') {
+        const v = (el.getAttribute('value') || '').trim();
+        if (v) return v;
+      }
+      return '';
+    }
+    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt) return txt;
+    const img = el.querySelector('img[alt]');
+    if (img && (img.getAttribute('alt') || '').trim()) return img.getAttribute('alt').trim();
+    const svgTitle = el.querySelector('svg title');
+    if (svgTitle && (svgTitle.textContent || '').trim()) return svgTitle.textContent.trim();
+    return '';
+  }
+
+  const contrastSamples = [];
+  const clippedFocus = [];
+  const missingNames = [];
+  const smallTargets = [];
+
+  const all = document.querySelectorAll('body *');
+  const interactiveTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
+  const interactiveRoles = new Set(['button', 'link', 'tab', 'menuitem', 'checkbox', 'switch', 'radio']);
+
+  for (const el of all) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg' || tag === 'path' || tag === 'g') continue;
+    if (isHidden(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const cs = getComputedStyle(el);
+    if (isSrOnly(el, cs, r)) continue;
+    const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
+
+    // 1. WCAG 2.1 contrast samples for visible direct-text nodes
+    if (!disabled && hasDirectText(el) && contrastSamples.length < 250) {
+      const bg = effectiveBg(el);
+      if (bg) {
+        const rawFg = parseRgba(cs.color);
+        const fg = rawFg[3] < 0.99 ? blendOver(rawFg, bg) : rawFg;
+        const fs = parseFloat(cs.fontSize) || 16;
+        const fwRaw = cs.fontWeight || '400';
+        const fw = fwRaw === 'bold' ? 700 : (fwRaw === 'normal' ? 400 : (parseInt(fwRaw, 10) || 400));
+        const lbl = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50);
+        if (lbl.length > 0) {
+          contrastSamples.push({
+            selector: cssPath(el),
+            label: lbl,
+            fg_r: fg[0], fg_g: fg[1], fg_b: fg[2],
+            bg_r: bg[0], bg_g: bg[1], bg_b: bg[2],
+            font_size_px: Math.round(fs * 10) / 10,
+            font_weight: fw,
+            x: Math.round(r.left * 10) / 10,
+            y: Math.round(r.top * 10) / 10,
+            w: Math.round(r.width * 10) / 10,
+            h: Math.round(r.height * 10) / 10
+          });
+        }
+      }
+    }
+
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const isLink = tag === 'a' && el.hasAttribute('href');
+    const isInput = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() !== 'hidden';
+    const isInter = tag === 'button' || isLink || isInput || tag === 'select' || tag === 'textarea' || interactiveRoles.has(role);
+    const tabIdxAttr = el.getAttribute('tabindex');
+    const isFocusable = !disabled && (isInter || (tabIdxAttr !== null && parseInt(tabIdxAttr, 10) >= 0));
+    const isCb = isCheckboxOrRadio(el);
+
+    // 2. Clipped :focus-visible outline: focusable element inside overflow:hidden/clip ancestor with < 2px clearance
+    if (isFocusable && !isCb && clippedFocus.length < 100) {
+      const outOff = parseFloat(cs.outlineOffset) || 0;
+      const hasInsetOutline = outOff <= -2;
+      if (!hasInsetOutline) {
+        let anc = el.parentElement;
+        while (anc && anc.nodeType === 1 && anc !== document.body && anc !== document.documentElement) {
+          const acs = getComputedStyle(anc);
+          const cx = acs.overflowX === 'hidden' || acs.overflowX === 'clip';
+          const cy = acs.overflowY === 'hidden' || acs.overflowY === 'clip';
+          if (cx || cy) {
+            const ar = anc.getBoundingClientRect();
+            const bl = parseFloat(acs.borderLeftWidth) || 0;
+            const br = parseFloat(acs.borderRightWidth) || 0;
+            const bt = parseFloat(acs.borderTopWidth) || 0;
+            const bb = parseFloat(acs.borderBottomWidth) || 0;
+            const cLeft = r.left - (ar.left + bl);
+            const cRight = (ar.right - br) - r.right;
+            const cTop = r.top - (ar.top + bt);
+            const cBot = (ar.bottom - bb) - r.bottom;
+            let minClr = 9999;
+            if (cx) minClr = Math.min(minClr, cLeft, cRight);
+            if (cy) minClr = Math.min(minClr, cTop, cBot);
+            if (minClr < 2.0 && minClr > -4.0) {
+              clippedFocus.push({
+                selector: cssPath(el),
+                label: (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+                clip_ancestor: cssPath(anc),
+                min_clearance_px: Math.round(minClr * 10) / 10,
+                x: Math.round(r.left * 10) / 10,
+                y: Math.round(r.top * 10) / 10,
+                w: Math.round(r.width * 10) / 10,
+                h: Math.round(r.height * 10) / 10
+              });
+              break;
+            }
+          }
+          anc = anc.parentElement;
+        }
+      }
+    }
+
+    // 3. Missing accessible name on interactive controls
+    if (isInter && !disabled && !isCb && missingNames.length < 100) {
+      const name = accessibleName(el);
+      if (!name) {
+        missingNames.push({
+          selector: cssPath(el),
+          tag: tag,
+          role: role,
+          x: Math.round(r.left * 10) / 10,
+          y: Math.round(r.top * 10) / 10,
+          w: Math.round(r.width * 10) / 10,
+          h: Math.round(r.height * 10) / 10
+        });
+      }
+    }
+
+    // 4. Tiny click target (<24x24px), excluding inline text links and custom checkboxes/radios
+    const isClickCtrl = tag === 'button' || isLink || role === 'button' || role === 'link';
+    if (isClickCtrl && !disabled && !isCb && smallTargets.length < 100) {
+      const isInlineLink = tag === 'a' && cs.display === 'inline';
+      if (!isInlineLink && (r.width < 24 || r.height < 24)) {
+        smallTargets.push({
+          selector: cssPath(el),
+          label: accessibleName(el).slice(0, 50),
+          tag: tag,
+          x: Math.round(r.left * 10) / 10,
+          y: Math.round(r.top * 10) / 10,
+          w: Math.round(r.width * 10) / 10,
+          h: Math.round(r.height * 10) / 10
+        });
+      }
+    }
+  }
+
+  return JSON.stringify({
+    contrast_samples: contrastSamples,
+    clipped_focus: clippedFocus,
+    missing_names: missingNames,
+    small_targets: smallTargets
+  });
+})()"#
+
+pub fn classify_a11y_bugs(
+    snap: A11ySnapshot,
+    viewport_name: str,
+    page_path: str,
+) -> Vec<Bug> {
+    let bugs: Vec<Bug> = Vec.new()
+
+    // 1. WCAG 2.1 LOW_CONTRAST
+    for s in snap.contrast_samples {
+        let ratio = wcag_contrast_ratio(s.fg_r, s.fg_g, s.fg_b, s.bg_r, s.bg_g, s.bg_b)
+        let is_large = wcag_is_large_text(s.font_size_px, s.font_weight)
+        let req = if is_large { 3.0 } else { 4.5 }
+        if ratio < req {
+            let sev = if ratio < 2.0 { "high" } else { "medium" }
+            let sz_note = if is_large { "large text >=3.0:1" } else { "normal text >=4.5:1" }
+            bugs.push(Bug {
+                kind: "LOW_CONTRAST",
+                severity: sev,
+                viewport: viewport_name.clone(),
+                page: page_path.clone(),
+                selector: s.selector.clone(),
+                label: redact_text(s.label),
+                detail: "WCAG 2.1 contrast ${ratio}:1 < ${req}:1 (${sz_note}; fg=rgb(${s.fg_r},${s.fg_g},${s.fg_b}) on bg=rgb(${s.bg_r},${s.bg_g},${s.bg_b}))",
+                x: s.x,
+                y: s.y,
+                w: s.w,
+                h: s.h,
+            })
+        }
+    }
+
+    // 2. CLIPPED_FOCUS_OUTLINE
+    for f in snap.clipped_focus {
+        bugs.push(Bug {
+            kind: "CLIPPED_FOCUS_OUTLINE",
+            severity: "medium",
+            viewport: viewport_name.clone(),
+            page: page_path.clone(),
+            selector: f.selector.clone(),
+            label: redact_text(f.label),
+            detail: "focus ring clipped by overflow:hidden ancestor ${f.clip_ancestor} (clearance=${f.min_clearance_px}px < 2px)",
+            x: f.x,
+            y: f.y,
+            w: f.w,
+            h: f.h,
+        })
+    }
+
+    // 3. MISSING_A11Y_NAME
+    for m in snap.missing_names {
+        let kind_lbl = if !m.role.is_empty() { m.role.clone() } else { m.tag.clone() }
+        bugs.push(Bug {
+            kind: "MISSING_A11Y_NAME",
+            severity: "high",
+            viewport: viewport_name.clone(),
+            page: page_path.clone(),
+            selector: m.selector.clone(),
+            label: kind_lbl.clone(),
+            detail: "interactive <${kind_lbl}> has no visible text, aria-label, title, or associated <label>",
+            x: m.x,
+            y: m.y,
+            w: m.w,
+            h: m.h,
+        })
+    }
+
+    // 4. SMALL_TARGET (<24x24px)
+    for t in snap.small_targets {
+        let wi = t.w.to_i64()
+        let hi = t.h.to_i64()
+        bugs.push(Bug {
+            kind: "SMALL_TARGET",
+            severity: "medium",
+            viewport: viewport_name.clone(),
+            page: page_path.clone(),
+            selector: t.selector.clone(),
+            label: redact_text(t.label),
+            detail: "click target ${wi}x${hi}px is smaller than 24x24px minimum",
+            x: t.x,
+            y: t.y,
+            w: t.w,
+            h: t.h,
+        })
+    }
+
+    bugs
+}
+
+test "pure-Blood WCAG 2.1 contrast ratio math" {
+    // Black on White == 21.0:1
+    let bw = wcag_contrast_ratio(0u8, 0u8, 0u8, 255u8, 255u8, 255u8)
+    assert bw >= 20.99 && bw <= 21.01
+
+    // Same color == 1.0:1
+    let same = wcag_contrast_ratio(128u8, 128u8, 128u8, 128u8, 128u8, 128u8)
+    assert same >= 0.99 && same <= 1.01
+
+    // Light gray #CCCCCC (204) on White (255) ~= 1.61:1 (< 4.5:1 -> LOW_CONTRAST!)
+    let low = wcag_contrast_ratio(204u8, 204u8, 204u8, 255u8, 255u8, 255u8)
+    assert low > 1.5 && low < 1.8
+
+    // Mid-dark #595959 (89) on White (255) ~= 7.0:1 (>= 4.5:1 -> PASS!)
+    let pass = wcag_contrast_ratio(89u8, 89u8, 89u8, 255u8, 255u8, 255u8)
+    assert pass >= 6.8 && pass <= 7.2
+}

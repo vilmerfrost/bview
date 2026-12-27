@@ -657,6 +657,40 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         send_http_response(conn, FixtureResp { status: "304 Not Modified", content_type: "text/css", extra_headers: "ETag: \"v1\"\r\n", body: "" })
     } else if target == "/s41-net-cache" {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><meta charset='utf-8'><link rel='stylesheet' href='/s41-cached.css'></head><body><h1>Cache Test</h1><script>fetch('/api/s41-fail/long?alpha=111111111111111111111111111111&beta=222222222222222222222222222222&gamma=333333333333333333333333333333&delta=444444444444444444444444444444&epsilon=55555555555555555555').catch(function(){});</script></body></html>" })
+    } else if target == "/s5-tabs" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Tabbed QA</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.tab-bar{display:flex;gap:12px;margin-bottom:16px}button{padding:6px 12px;min-height:32px;border:1px solid #334155;background:#fff;color:#111}#roles-panel{display:none}#roles-clipped-btn{width:46px;height:32px;overflow:hidden;white-space:nowrap;text-overflow:clip}</style></head><body><h1>Team Access</h1><div class='tab-bar' role='tablist'><button id='tab-users' role='tab' type='button'>Users</button><button id='tab-roles' role='tab' type='button' onclick=\"document.getElementById('users-panel').style.display='none';document.getElementById('roles-panel').style.display='block';\">Roles</button></div><div id='users-panel'><p>All users clean.</p></div><div id='roles-panel'><button id='roles-clipped-btn' type='button'>Extremely Long Role Permission Configuration Label</button></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-static.js" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/javascript", extra_headers: "", body: "window.__s5_static=1;" })
+    } else if target == "/s5-static.css" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/css", extra_headers: "", body: ".s5-ok{color:#111}" })
+    } else if target == "/api/s5-health" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"healthy\":true}" })
+    } else if target == "/s5-map-page" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>S5 Upgraded Map</title><link rel='stylesheet' href='/s5-static.css'><script src='/s5-static.js'></script><style>body{margin:0;font-family:sans-serif;background:#fff;color:#111}header{display:flex;gap:16px;padding:12px 16px;background:#f8fafc;border-bottom:1px solid #cbd5e1}.layout{display:flex}aside.sidebar{width:200px;padding:16px;border-right:1px solid #cbd5e1}main{padding:20px;flex:1}button{min-height:32px;padding:6px 12px}</style></head><body><header><a id='hdr-catalog' href='/products'>Catalog</a><button id='ready-chip' aria-label='Zero items currently ready for review across all queues'>Ready 0</button></header><div class='layout'><aside class='sidebar'><a id='side-settings' href='/settings'>Settings</a></aside><main><h1>Overview</h1><button id='main-refresh'>Refresh</button></main></div><script>fetch('/api/s5-health').catch(function(){});</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-banner-page" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Banner Test</title><style>body{margin:0;background:#fff;color:#111}#top-logo{position:absolute;left:8px;top:8px;width:60px;height:20px;background:#0066ff}</style></head><body><div id='top-logo'></div><script>console.error('S5 banner test error');</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-ignore" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Ignore Test</title><style>body{margin:0;padding:24px;background:#fff;color:#111}#promo-clip{width:46px;height:32px;overflow:hidden;white-space:nowrap;text-overflow:clip;border:1px solid #334155;background:#fff;color:#111}</style></head><body><h1>Ignore Target</h1><button id='promo-clip' type='button'>Super Long Ignorable Promotional Button</button></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-power-qa" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Power QA</title><style>*{box-sizing:border-box}body{margin:0;padding:32px;font-family:sans-serif;background:#fff;color:#111}.touch-row{display:flex;gap:0px;margin-bottom:16px}.touch-btn{height:32px;padding:0 12px;border:1px solid #1e293b;background:#f8fafc;color:#111}.dup-list{display:flex;flex-direction:column;gap:8px;width:92px;margin-bottom:16px}.dup-item{width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:#111}#low-contrast-txt{color:#cccccc;background:#ffffff;font-size:14px;margin-bottom:16px}.focus-clip-wrap{width:120px;height:32px;overflow:hidden;padding:0;margin-bottom:16px}#focus-clipped-btn{width:120px;height:32px;border:1px solid #1e293b;background:#fff;color:#111}#nameless-btn{width:32px;height:32px;border:1px solid #1e293b;background:#fff;margin-right:12px}#tiny-btn{width:14px;height:14px;padding:0;font-size:10px;border:1px solid #1e293b;background:#fff;color:#111}</style></head><body><h1>Power QA Suite</h1><div class='touch-row'><button id='touch-a' class='touch-btn' type='button'>Save</button><button id='touch-b' class='touch-btn' type='button'>Cancel</button></div><div class='dup-list'><div class='dup-item'>Detailed Report Alpha</div><div class='dup-item'>Detailed Report Beta</div><div class='dup-item'>Detailed Report Gamma</div><div class='dup-item'>Detailed Report Delta</div></div><p id='low-contrast-txt'>Low contrast muted caption text</p><div class='focus-clip-wrap'><button id='focus-clipped-btn' type='button'>Flush Focus</button></div><div><button id='nameless-btn' type='button'></button><button id='tiny-btn' type='button'>x</button></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-role-login?role=admin" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "Set-Cookie: s5_role=admin; Path=/\r\n", body: "<!doctype html><html><body><h1>Logged in as Admin</h1></body></html>" })
+    } else if target == "/s5-role-login?role=readonly" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "Set-Cookie: s5_role=readonly; Path=/\r\n", body: "<!doctype html><html><body><h1>Logged in as Readonly</h1></body></html>" })
+    } else if target == "/s5-role-admin" {
+        if req_str.contains("s5_role=admin") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Admin Console</title></head><body><h1>Admin Console</h1><button>Delete Tenant</button><button>View Audit</button></body></html>" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "403 Forbidden", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><p>Access Denied</p></body></html>" })
+        }
+    } else if target == "/s5-role-dash" {
+        let admin_btn = if req_str.contains("s5_role=admin") { "<button>Delete Tenant</button>" } else { "" }
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Dashboard</title></head><body><h1>Dashboard</h1><button>View Metrics</button>${admin_btn}</body></html>" })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -3485,6 +3519,897 @@ fn check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(
     }
 }
 
+// =========================================================================
+// Slice 5 Adversarial Torture Checks (#21 - #26)
+// =========================================================================
+
+priv fn parse_http_target(req_str: str) -> str {
+    let first_line = match req_str.lines().get_cloned(0u64) {
+        .Some(l) => l,
+        .None => "",
+    }
+    let parts = first_line.split(" ")
+    if parts.len() >= 2u64 { parts[1].clone() } else { "/" }
+}
+
+fn run_flaky_resume_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    allow_p2: std.sync.Atomic<bool>,
+    p1_hits: std.sync.Atomic<u64>,
+    p2_hits: std.sync.Atomic<u64>,
+    p3_hits: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 25u64)? } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !ready {
+            continue
+        }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        match move conn_res {
+            .Ok(conn) => {
+                let rx = std.bytes.Bytes.with_capacity(512u64)
+                let _ = match try { poll_readable(conn, 100u64)? } {
+                    .Ok(r) => if r {
+                        match try { std.sys.Net.recv(conn, mut rx)? } { .Ok(_) => true, .Err(_) => false }
+                    } else { false },
+                    .Err(_) => false,
+                }
+                let req = std.text.from_utf8_lossy(rx.view_of())
+                let target = parse_http_target(req)
+                if target == "/r-p1" {
+                    let _ = p1_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body><h1>Resume P1 Clean</h1></body></html>" })
+                } else if target == "/r-p2" {
+                    let _ = p2_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if !allow_p2.load(std.sync.Ordering.Acquire) {
+                        // Drop socket without response until allow_p2 is flipped -> guaranteed ERR_EMPTY_RESPONSE!
+                        std.sys.Net.close_quiet(move conn)
+                        continue
+                    }
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body><h1>Resume P2 Recovered</h1></body></html>" })
+                } else if target == "/r-p3" {
+                    let _ = p3_hits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body><h1>Resume P3 Clean</h1></body></html>" })
+                } else {
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
+                }
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+// Check 21: Busy daemon returns status="busy" (never spawns duplicate!), page-by-page run-dir persistence, --resume retries ONLY failed page, --async + audit-status, and doctor --cleanup
+fn check_21_busy_daemon_resume_and_page_by_page_persistence(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s5-c21")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "busy_daemon_resume_and_page_by_page_persistence", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "busy_daemon_resume_and_page_by_page_persistence", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    // 1. Boot daemon + open a session, record daemon_pid, then run a busy op concurrently with another command
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/audit-p1", "--session", "busy-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let orig_pid: u32 = match load_daemon_state(state_dir) {
+        .Some(st) => st.daemon_pid,
+        .None => 0u32,
+    }
+    let busy_ok = false
+    if orig_pid > 0u32 {
+        let sb_clone = self_bin.clone()
+        let sd_clone = state_dir.clone()
+        let env_clone = env_list.clone()
+        scope {
+            let slow_wait = fork {
+                run_bview_cli(sb_clone, ["wait", "1400", "--session", "busy-s", "--state-dir", sd_clone.clone(), "--json"], env_clone)
+            }
+            // Poll briefly until busy.json appears
+            let wait_i: u64 = 0u64
+            while wait_i < 40u64 && read_daemon_busy(state_dir).is_none() {
+                match try { std.tasks.sleep(std.time.millis(25i64))? } { .Ok(_) => (), .Err(_) => () }
+                wait_i = wait_i + 1u64
+            }
+            let (bcode, bout, _) = run_bview_cli(self_bin, ["check", "${base_url}/audit-p1", "--state-dir", state_dir.clone(), "--json"], env_list)
+            let _ = std.tasks.Task.join_ok(move slow_wait)
+            let after_pid: u32 = match load_daemon_state(state_dir) {
+                .Some(st2) => st2.daemon_pid,
+                .None => 0u32,
+            }
+            busy_ok = bcode != 0u8
+                && bout.contains("\"status\":\"busy\"")
+                && bout.contains("\"still_running\":true")
+                && after_pid == orig_pid
+        }
+    }
+
+    // 2. Page-by-page persistence + --resume retrying ONLY failed page 2 + --async & audit-status
+    let persist_ok = false
+    let resume_ok = false
+    let async_ok = false
+    let p1_hits = std.sync.Atomic.new(0u64)
+    let p2_hits = std.sync.Atomic.new(0u64)
+    let p3_hits = std.sync.Atomic.new(0u64)
+
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(fl) {
+        let fport: u16 = match try { std.sys.Net.local_port(fl)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        let fstop = std.sync.Atomic.new(false)
+        let allow_p2 = std.sync.Atomic.new(false)
+        scope {
+            let fsrv = fork { run_flaky_resume_server(fl, fstop, allow_p2, p1_hits, p2_hits, p3_hits) }
+            let furls = "http://127.0.0.1:${fport}/r-p1,/r-p2,/r-p3"
+            let (_, a1_out, _) = run_bview_cli(
+                self_bin,
+                ["audit", furls.clone(), "--viewports", "desktop", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+                env_list,
+            )
+            let run_dir = ""
+            if try { std.json.decode<AuditReport>(a1_out.trim())? } is .Ok(ar1) {
+                run_dir = ar1.run_dir.clone()
+                persist_ok = !run_dir.is_empty()
+                    && ar1.pages_checked == 3u64
+                    && fs_exists_ok(std.path.join(run_dir, "report.json"))
+                    && fs_exists_ok(std.path.join(run_dir, "page-0.json"))
+                    && fs_exists_ok(std.path.join(run_dir, "page-1.json"))
+                    && fs_exists_ok(std.path.join(run_dir, "page-2.json"))
+                    && !ar1.ok
+            }
+            if !run_dir.is_empty() {
+                let p2_before = p2_hits.load(std.sync.Ordering.Relaxed)
+                allow_p2.store(true, std.sync.Ordering.Release)
+                let (_, res_out, _) = run_bview_cli(
+                    self_bin,
+                    ["audit", "--resume", run_dir, "--state-dir", state_dir.clone(), "--json"],
+                    env_list,
+                )
+                if try { std.json.decode<AuditReport>(res_out.trim())? } is .Ok(ar2) {
+                    let h1 = p1_hits.load(std.sync.Ordering.Relaxed)
+                    let h2 = p2_hits.load(std.sync.Ordering.Relaxed)
+                    let h3 = p3_hits.load(std.sync.Ordering.Relaxed)
+                    resume_ok = ar2.ok && ar2.pages_checked == 3u64 && h1 == 1u64 && h2 > p2_before && h3 == 1u64
+                }
+            }
+            // Async job + bview audit-status polling
+            let (_, async_out, _) = run_bview_cli(
+                self_bin,
+                ["audit", furls, "--viewports", "desktop", "--settle-ms", "200", "--async", "--state-dir", state_dir.clone(), "--json"],
+                env_list,
+            )
+            if try { std.json.decode<AuditJobStatus>(async_out.trim())? } is .Ok(init_j) {
+                let poll_i: u64 = 0u64
+                while poll_i < 60u64 {
+                    match try { std.tasks.sleep(std.time.millis(80i64))? } { .Ok(_) => (), .Err(_) => () }
+                    let (_, st_out, _) = run_bview_cli(self_bin, ["audit-status", init_j.audit_job_id.clone(), "--json"], env_list)
+                    if try { std.json.decode<AuditJobStatus>(st_out.trim())? } is .Ok(cur_j) {
+                        if cur_j.status == "done" {
+                            async_ok = cur_j.pages_done == 3u64 && cur_j.pages_total == 3u64 && cur_j.progress == "3 of 3 pages done" && cur_j.report.is_some()
+                            break
+                        }
+                    }
+                    poll_i = poll_i + 1u64
+                }
+            }
+            fstop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move fsrv)
+        }
+        std.sys.Net.close_quiet(move fl)
+    }
+
+    // 3. `bview doctor --cleanup` detects & stops half-dead/stale daemon cleanly!
+    let cleanup_ok = false
+    if load_daemon_state(state_dir) is .Some(st_before) {
+        kill_quiet(st_before.chrome_pid, std.sys.SIGKILL)
+        std.time.sleep(std.time.millis(120i64))
+        let (_, doc_out, _) = run_bview_cli(self_bin, ["doctor", "--cleanup", "--state-dir", state_dir.clone(), "--json"], env_list)
+        if try { std.json.decode<DoctorReport>(doc_out.trim())? } is .Ok(drep) {
+            cleanup_ok = drep.stale_state_removed && drep.cleaned_daemons >= 1u64 && !pid_is_alive(st_before.daemon_pid)
+        }
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = busy_ok && persist_ok && resume_ok && async_ok && cleanup_ok
+    let detail = if passed {
+        "busy daemon returned status=busy (same pid=${orig_pid}, 0 dupes), page-by-page persistence OK, --resume retried ONLY page 2 (hits 1/2/1), --async + audit-status 3/3 done, doctor --cleanup stopped stale daemon"
+    } else {
+        "busy=${busy_ok} persist=${persist_ok} resume=${resume_ok} async=${async_ok} cleanup=${cleanup_ok}"
+    }
+    TortureCaseResult { name: "busy_daemon_resume_and_page_by_page_persistence", passed, elapsed_ms: elapsed, detail }
+}
+
+fn run_timings_test_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 20u64)? } { .Ok(v) => v, .Err(_) => false }
+        if !ready { continue }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        match move conn_res {
+            .Ok(conn) => {
+                let rx = std.bytes.Bytes.with_capacity(512u64)
+                let _ = match try { poll_readable(conn, 100u64)? } {
+                    .Ok(r) => if r { match try { std.sys.Net.recv(conn, mut rx)? } { .Ok(_) => true, .Err(_) => false } } else { false },
+                    .Err(_) => false,
+                }
+                let target = parse_http_target(std.text.from_utf8_lossy(rx.view_of()))
+                if target == "/api/s5-fast" {
+                    std.time.sleep(std.time.millis(25i64))
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"fast\":true}" })
+                } else if target == "/api/s5-medium-slow" {
+                    std.time.sleep(std.time.millis(190i64))
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"med\":true}" })
+                } else if target == "/api/s5-shared-slow" {
+                    std.time.sleep(std.time.millis(270i64))
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"shared\":true}" })
+                } else if target == "/s5-timings-p1" {
+                    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Timings P1</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#blank-thumb-btn{width:64px;height:64px;border:1px solid #cbd5e1;background:#f8fafc}#clamped-desc{width:120px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:18px;font-size:14px}#ellipsis-title{width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}#below-fold-03px{position:absolute;top:899.7px;left:20px;width:64px;height:64px}</style></head><body><h1>Timings Page 1</h1><div id='data-status'>Loading...</div><button id='blank-thumb-btn' class='product-thumbnail' aria-label='Product thumbnail' type='button'></button><p id='clamped-desc'>Very long multi line product description that intentionally clamps at two lines cleanly</p><div id='ellipsis-title'>Long Intentional Ellipsis Title</div><img id='below-fold-03px' loading='lazy' src='/does-not-exist-lazy.png' alt='Lazy'><script>fetch('/api/s5-fast').then(function(){return fetch('/api/s5-medium-slow');}).then(function(){return fetch('/api/s5-shared-slow');}).then(function(){document.getElementById('data-status').textContent='Loaded';});</script></body></html>"
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+                } else if target == "/s5-timings-p2" {
+                    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Timings P2</title></head><body style='margin:0;padding:24px;background:#fff;color:#111'><h1>Timings Page 2</h1><div id='p2-st'>Loading...</div><script>fetch('/api/s5-shared-slow').then(function(){document.getElementById('p2-st').textContent='Ready';});</script></body></html>"
+                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+                } else {
+                    send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
+                }
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+// Check 22: Real Chrome monotonic durations, content_ready_ms vs page_load_ms, slow_requests[] + repeat_slow_apis[], <button> EMPTY_PLACEHOLDER, line-clamp exempt, default ellipsis exempt, 0.3px below-fold lazy image skipped
+fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
+    ws_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s5-c22")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "real_chrome_timings_content_ready_and_placeholder_buttons", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let timings_ok = false
+    let content_ready_ok = false
+    let repeat_slow_ok = false
+    let placeholder_btn_ok = false
+    let zero_noise_ok = false
+    let cr_ms: u64 = 0u64
+    let pl_ms: u64 = 0u64
+
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(tl) {
+        let tport: u16 = match try { std.sys.Net.local_port(tl)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        let tstop = std.sync.Atomic.new(false)
+        scope {
+            let tsrv = fork { run_timings_test_server(tl, tstop) }
+
+            let c_res = try { CdpClient.connect(ws_url, 5000u64)? }
+            match move c_res {
+                .Ok(client) => {
+                let sessions: Map<str, BrowserSession> = Map.new()
+                let aud_res = try {
+                    run_site_audit(ws_url, mut client, mut sessions, AuditOptions {
+                        urls_raw: "http://127.0.0.1:${tport}/s5-timings-p1,/s5-timings-p2",
+                        viewports_csv: "1440x900,1280x800",
+                        session_id: "",
+                        timeout_ms: 8000u64,
+                        settle_ms: 2500u64,
+                        warn_ms: 150u64,
+                        annotate_path: "",
+                        full_page: false,
+                        baseline_path: "",
+                        ignore_path: "",
+                        include_raw_bugs: true,
+                        detect_placeholders: true,
+                        flag_ellipsis: false,
+                        a11y: false,
+                        runs: 1u64,
+                        steps_json: "",
+                        resume_dir: "",
+                        html_report_path: "",
+                        state_dir: "",
+                        daemon_pid: 0u32,
+                    })?
+                }
+                CdpClient.close(move client)
+                if aud_res is .Ok(ar) {
+                    if ar.pages.len() == 2u64 {
+                        let p0 = ar.pages[0]
+                        pl_ms = p0.page_load_ms
+                        cr_ms = p0.content_ready_ms
+                        content_ready_ok = cr_ms >= pl_ms && cr_ms >= 200u64
+                        let saw_med = false
+                        let saw_shared = false
+                        let med_d: u64 = 0u64
+                        let sh_d: u64 = 0u64
+                        for sr in p0.slow_requests {
+                            if sr.url.contains("/api/s5-medium-slow") { saw_med = true; med_d = sr.duration_ms }
+                            if sr.url.contains("/api/s5-shared-slow") { saw_shared = true; sh_d = sr.duration_ms }
+                        }
+                        // Real Chrome monotonic timings: both slow APIs reported once per page (not x2 viewports!) with distinct real durations
+                        let slow_req_bugs_p1: u64 = 0u64
+                        for b in ar.bugs {
+                            if b.page == "/s5-timings-p1" && b.kind == "SLOW_REQUEST" {
+                                slow_req_bugs_p1 = slow_req_bugs_p1 + 1u64
+                            }
+                            if b.kind == "EMPTY_PLACEHOLDER" && b.selector == "#blank-thumb-btn" {
+                                placeholder_btn_ok = true
+                            }
+                        }
+                        timings_ok = saw_med && saw_shared && med_d >= 150u64 && sh_d >= 220u64 && med_d != sh_d && slow_req_bugs_p1 == 2u64
+                        // Line-clamp & default ellipsis -> 0 CLIPPED; 0.3px below-fold lazy image -> 0 EMPTY_IMAGE/BROKEN_IMAGE
+                        zero_noise_ok = ar.summary.clipped == 0u64 && ar.summary.empty_image == 0u64 && ar.summary.broken_image == 0u64
+                        for rsa in ar.repeat_slow_apis {
+                            if rsa.path == "/api/s5-shared-slow" && rsa.pages_affected == 2u64 {
+                                repeat_slow_ok = true
+                            }
+                        }
+                    }
+                }
+                },
+                .Err(_) => (),
+            }
+            tstop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move tsrv)
+        }
+        std.sys.Net.close_quiet(move tl)
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = timings_ok && content_ready_ok && repeat_slow_ok && placeholder_btn_ok && zero_noise_ok
+    let detail = if passed {
+        "real Chrome monotonic durations (distinct slow_requests[] once/page), content_ready=${cr_ms}ms vs page_load=${pl_ms}ms, repeat_slow_apis caught /api/s5-shared-slow x2 pages, <button> EMPTY_PLACEHOLDER caught, line-clamp + ellipsis + 0.3px lazy image = 0 FP"
+    } else {
+        "timings=${timings_ok} cr=${content_ready_ok}(${cr_ms}/${pl_ms}) repeat=${repeat_slow_ok} btn_plch=${placeholder_btn_ok} zero_noise=${zero_noise_ok}"
+    }
+    TortureCaseResult { name: "real_chrome_timings_content_ready_and_placeholder_buttons", passed, elapsed_ms: elapsed, detail }
+}
+
+struct KaClient {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+}
+
+fn run_keepalive_load_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    accept_cnt: std.sync.Atomic<u64>,
+    err_seq: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let clients: Vec<KaClient> = Vec.new()
+    let crlfcrlf = std.bytes.Bytes.new()
+    crlfcrlf.push_str("\r\n\r\n")
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 2u64)? } { .Ok(v) => v, .Err(_) => false }
+        if ready {
+            let conn_res = try { std.sys.Net.accept(listener)? }
+            match move conn_res {
+                .Ok(conn) => {
+                    let _ = accept_cnt.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    clients.push(KaClient { fd: move conn, rx: std.bytes.Bytes.with_capacity(512u64) })
+                },
+                .Err(_) => (),
+            }
+        }
+        let next_clients: Vec<KaClient> = Vec.new()
+        for cl in move clients {
+            let KaClient { fd, rx } = move cl
+            let alive = true
+            let has_data = match try { poll_readable(fd, 1u64)? } { .Ok(v) => v, .Err(_) => false }
+            if has_data {
+                let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } { .Ok(v) => v, .Err(_) => 0u64 }
+                if n == 0u64 {
+                    alive = false
+                } else {
+                    while find_bytes(rx.view_of(), 0u64, crlfcrlf.view_of()) is .Some(pos) {
+                        let end = pos + 4u64
+                        let hb = std.bytes.Bytes.with_capacity(end)
+                        let rv = rx.view_of()
+                        let i: u64 = 0u64
+                        while i < end { hb.push_byte(rv[i]); i = i + 1u64 }
+                        shift_rx_bytes(mut rx, end)
+                        let target = parse_http_target(std.text.from_utf8_lossy(hb.view_of()))
+                        let resp_s = if target == "/ka-err" {
+                            let s = err_seq.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                            if (s % 2u64) == 0u64 {
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n502"
+                            } else {
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n503"
+                            }
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}"
+                        }
+                        let tx = std.bytes.Bytes.with_capacity(resp_s.len())
+                        tx.push_str(resp_s)
+                        if try { std.sys.Net.send(fd, tx.view_of())? } is .Err(_) {
+                            alive = false
+                            break
+                        }
+                    }
+                }
+            }
+            if alive {
+                next_clients.push(KaClient { fd: move fd, rx: move rx })
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        clients = move next_clients
+    }
+    for cl in move clients {
+        let KaClient { fd, rx: _ } = move cl
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// Check 23: HTTP/1.1 Keep-Alive connection reuse + avg_connect_ms, gradual ramp-up tripping breaker early, exact status_codes (502/503), small_sample_warning, active_req_per_sec vs wall_req_per_sec, multi-URL scenario + histogram
+fn check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let ka_ok = false
+    let err_ok = false
+    let ka_reqs: u64 = 0u64
+    let ka_conns: u64 = 0u64
+    let err_502: u64 = 0u64
+    let err_503: u64 = 0u64
+
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(kl) {
+        let kport: u16 = match try { std.sys.Net.local_port(kl)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        let kstop = std.sync.Atomic.new(false)
+        let accept_cnt = std.sync.Atomic.new(0u64)
+        let err_seq = std.sync.Atomic.new(0u64)
+        scope {
+            let ksrv = fork { run_keepalive_load_server(kl, kstop, accept_cnt, err_seq) }
+
+            // 1. Multi-URL Keep-Alive scenario: 4 users x 350ms across 2 endpoints
+            let ka_res = try {
+                run_load_http(LoadOptions {
+                    url: "http://127.0.0.1:${kport}/ka-a",
+                    urls_csv: "http://127.0.0.1:${kport}/ka-a,/ka-b",
+                    users: 4u64,
+                    duration_ms: 350u64,
+                    ramp_ms: 0i64,
+                    mode: "http",
+                    max_error_pct: 15u64,
+                    confirm_remote: false,
+                    timeout_ms: 2000u64,
+                    ignore_status: "401",
+                })?
+            }
+            if ka_res is .Ok(kr) {
+                ka_reqs = kr.total_requests
+                ka_conns = kr.connections_opened
+                let s200: u64 = kr.status_codes.lookup("200") ?? 0u64
+                ka_ok = kr.ok
+                    && kr.total_requests >= 80u64
+                    && kr.connections_opened > 0u64
+                    && kr.connections_opened <= 12u64
+                    && kr.connections_opened * 5u64 < kr.total_requests
+                    && s200 == kr.total_requests
+                    && kr.active_req_per_sec > 0.0
+                    && kr.wall_req_per_sec > 0.0
+                    && kr.per_url.len() == 2u64
+                    && !kr.latency_histogram.is_empty()
+                    && !kr.histogram_ascii.is_empty()
+                    && !kr.small_sample_warning
+            }
+
+            // 2. Gradual ramp-up + exact 502/503 breakdown + small_sample_warning
+            let err_res = try {
+                run_load_http(LoadOptions {
+                    url: "http://127.0.0.1:${kport}/ka-err",
+                    urls_csv: "",
+                    users: 20u64,
+                    duration_ms: 1200u64,
+                    ramp_ms: 400i64,
+                    mode: "http",
+                    max_error_pct: 15u64,
+                    confirm_remote: false,
+                    timeout_ms: 2000u64,
+                    ignore_status: "401",
+                })?
+            }
+            if err_res is .Ok(er) {
+                err_502 = er.status_codes.lookup("502") ?? 0u64
+                err_503 = er.status_codes.lookup("503") ?? 0u64
+                err_ok = er.circuit_tripped
+                    && er.ramp_ms == 400u64
+                    && err_502 >= 1u64
+                    && err_503 >= 1u64
+                    && er.small_sample_warning
+                    && er.total_requests < 100u64
+            }
+
+            kstop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move ksrv)
+        }
+        std.sys.Net.close_quiet(move kl)
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = ka_ok && err_ok
+    let detail = if passed {
+        "Keep-Alive reused ${ka_conns} conn(s) for ${ka_reqs} reqs across 2 URLs (histogram+active_rps OK) | ramp-up tripped breaker early with exact 502=${err_502}, 503=${err_503}, small_sample_warning=true"
+    } else {
+        "ka=${ka_ok}(reqs=${ka_reqs},conns=${ka_conns}) err=${err_ok}(502=${err_502},503=${err_503})"
+    }
+    TortureCaseResult { name: "keepalive_ramp_up_exact_5xx_and_load_scenarios", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 24: Multi-framework codebase discover (<20ms, UI+API, param resolution) + pre-check --steps clicking tab 2 & catching bug inside it
+fn check_24_codebase_discover_ui_api_and_precheck_steps(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s5-c24")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "codebase_discover_ui_api_and_precheck_steps", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let repo_dir = std.path.join(tmp_dir, "repo")
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "codebase_discover_ui_api_and_precheck_steps", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+
+    let setup_ok = match try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src/router"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "app/settings"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "api"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "functions/queue"))?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/router/index.ts"),
+            "import { createRouter } from 'vue-router'\nexport const routes = [{ path: '/overview' }, { path: '/products' }, { path: '/pdp/:sku' }]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "src/App.tsx"),
+            "export function App(){ return <Routes><Route path=\"/reports\" element={<Reports/>} /></Routes> }\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "app/settings/page.tsx"),
+            "export default function SettingsPage(){ return <main/> }\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "api/main.py"),
+            "@app.get('/api/items')\ndef list_items(): pass\n@app.post('/api/items')\ndef create_item(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "functions/queue/function.json"),
+            "{\"bindings\":[{\"type\":\"httpTrigger\",\"route\":\"review-queue/count\",\"methods\":[\"get\",\"delete\"]}]}",
+        )?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+
+    let disc_ok = false
+    let disc_ms: u64 = 0u64
+    let mut_ok = false
+    if setup_ok {
+        let (_, dout, _) = run_bview_cli(self_bin, ["discover", repo_dir.clone(), "--param", "sku=UFM-80SB", "--json"], env_list)
+        if try { std.json.decode<DiscoverReport>(dout.trim())? } is .Ok(dr) {
+            disc_ms = dr.elapsed_ms
+            disc_ok = dr.ok
+                && dr.elapsed_ms < 20u64
+                && dr.ui_static.contains("/overview")
+                && dr.ui_static.contains("/products")
+                && dr.ui_static.contains("/reports")
+                && dr.ui_static.contains("/settings")
+                && dr.ui_param.contains("/pdp/:sku")
+                && dr.resolved_routes.contains("/pdp/UFM-80SB")
+                && dr.api_get_safe.contains("/api/items")
+                && dr.api_get_safe.contains("/api/review-queue/count")
+                && dr.api_mutating.is_empty()
+                && dr.api_mutating_hidden == 2u64
+        }
+        let (_, mout, _) = run_bview_cli(self_bin, ["discover", repo_dir.clone(), "--include-mutating", "--json"], env_list)
+        if try { std.json.decode<DiscoverReport>(mout.trim())? } is .Ok(mr) {
+            mut_ok = mr.api_mutating.contains("POST /api/items") && mr.api_mutating.contains("DELETE /api/review-queue/count")
+        }
+    }
+
+    // Verify `bview audit` WITHOUT --steps passes on tab 1, and WITH --steps clicks #tab-roles and catches #roles-clipped-btn!
+    let (_, clean_out, _) = run_bview_cli(self_bin, ["audit", "${base_url}/s5-tabs", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, steps_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-tabs", "--steps", "[{\"action\":\"click\",\"selector\":\"#tab-roles\"}]", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let tab1_clean = false
+    if try { std.json.decode<AuditReport>(clean_out.trim())? } is .Ok(ar0) {
+        tab1_clean = ar0.ok && ar0.summary.clipped == 0u64
+    }
+    let tab2_caught = false
+    if try { std.json.decode<AuditReport>(steps_out.trim())? } is .Ok(ar1) {
+        tab2_caught = !ar1.ok && ar1.summary.clipped >= 1u64 && steps_out.contains("#roles-clipped-btn")
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = disc_ok && mut_ok && tab1_clean && tab2_caught
+    let detail = if passed {
+        "discovered Vue+React+Next+FastAPI+Azure in ${disc_ms}ms (<20ms), resolved /pdp/UFM-80SB, hid 2 mutating APIs by default | --steps clicked #tab-roles and caught #roles-clipped-btn"
+    } else {
+        "disc=${disc_ok}(${disc_ms}ms) mut=${mut_ok} tab1_clean=${tab1_clean} tab2_caught=${tab2_caught}"
+    }
+    TortureCaseResult { name: "codebase_discover_ui_api_and_precheck_steps", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 25: Upgraded map (href, ready, visible+aria, regions), API-only default network logs, semantic filenames, 28px top banner strip (0 overlap with top-left logo!), bview clean, and bview ignore --add
+fn check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s5-c25")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "upgraded_map_clean_logs_margin_banner_and_ignore_writer", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "upgraded_map_clean_logs_margin_banner_and_ignore_writer", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    // 1. Upgraded open + map (href, ready, visible text "Ready 0" + aria description, header/sidebar/main regions)
+    let (_, open_out, _) = run_bview_cli(self_bin, ["open", "${base_url}/s5-map-page", "--session", "map-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let open_ok = false
+    if try { std.json.decode<SessionInfo>(open_out.trim())? } is .Ok(si) {
+        open_ok = si.title == "S5 Upgraded Map" && si.http_status == 200i64 && si.ready && si.status == "pass" && si.final_url.contains("/s5-map-page")
+    }
+
+    let (_, map_out, _) = run_bview_cli(self_bin, ["map", "--session", "map-s", "--full", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let map_ok = false
+    if try { std.json.decode<MapReport>(map_out.trim())? } is .Ok(mr) {
+        let has_href = false
+        let has_ready0_and_aria = false
+        for el in mr.elements {
+            if el.href == "/products" { has_href = true }
+            if el.label == "Ready 0" && el.aria_description.contains("Zero items currently ready") {
+                has_ready0_and_aria = true
+            }
+        }
+        map_ok = mr.ready && mr.status == "pass" && has_href && has_ready0_and_aria
+            && mr.compact_text.contains("== header ==")
+            && mr.compact_text.contains("== sidebar ==")
+            && mr.compact_text.contains("== main ==")
+            && mr.compact_text.contains("-> /products")
+    }
+
+    // 2. API-only default network logs (hides /s5-static.js & /s5-static.css, keeps /api/s5-health)
+    let (_, net_def, _) = run_bview_cli(self_bin, ["network", "--session", "map-s", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, net_all, _) = run_bview_cli(self_bin, ["network", "--session", "map-s", "--all-network", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let net_ok = net_def.contains("/api/s5-health")
+        && !net_def.contains("/s5-static.js")
+        && !net_def.contains("/s5-static.css")
+        && net_all.contains("/s5-static.js")
+        && net_all.contains("/s5-static.css")
+
+    // 3. Semantic filename + 28px top banner strip (0 overlap with top-left blue logo!)
+    let banner_ok = false
+    let semantic_ok = false
+    let (_, b_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-banner-page", "--viewports", "1280x800", "--annotate", "auto", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    if try { std.json.decode<AuditReport>(b_out.trim())? } is .Ok(br) {
+        if !br.annotated_files.is_empty() && !br.clean_files.is_empty() {
+            let ap = br.annotated_files[0]
+            let cp = br.clean_files[0]
+            semantic_ok = ap.ends_with("s5-banner-page-1280x800.png") && cp.ends_with("s5-banner-page-1280x800-clean.png")
+            if try { std.sys.Fs.read(ap)? } is .Ok(ab) {
+                if try { std.sys.Fs.read(cp)? } is .Ok(cb) {
+                    if try { png_decode(ab.view_of())? } is .Ok(aimg) {
+                        if try { png_decode(cb.view_of())? } is .Ok(cimg) {
+                            // Annotated height = clean height + 28px strip; blue logo pixel shifted down to (x=20, y=14+28=42) is 100% pure blue (0 crimson!)
+                            let h_ok = aimg.height == cimg.height + 28u32
+                            let lx: u64 = 20u64
+                            let ly: u64 = 42u64
+                            let idx = (ly * aimg.width.to_u64() + lx) * 4u64
+                            let logo_intact = idx + 2u64 < aimg.pixels.len()
+                                && aimg.pixels[idx] < 20u8
+                                && aimg.pixels[idx + 2u64] > 200u8
+                            banner_ok = h_ok && logo_intact
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `bview ignore --add` suppresses finding in audit + `bview clean --older-than-hours 0` cleans runs!
+    let ign_file = std.path.join(tmp_dir, ".bviewignore")
+    let (_, ign_out, _) = run_bview_cli(
+        self_bin,
+        ["ignore", "--add", "#promo-clip", "--kind", "CLIPPED", "--page", "/s5-ignore", "--out", ign_file.clone(), "--json"],
+        env_list,
+    )
+    let (_, ia_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-ignore", "--ignore", ign_file, "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let ignore_ok = ign_out.contains("/s5-ignore|clipped:#promo-clip")
+    if ignore_ok {
+        if try { std.json.decode<AuditReport>(ia_out.trim())? } is .Ok(iar) {
+            ignore_ok = iar.ok && iar.ignored_count >= 1u64
+        } else {
+            ignore_ok = false
+        }
+    }
+
+    let (_, cln_out, _) = run_bview_cli(self_bin, ["clean", "--older-than-hours", "0", "--json"], env_list)
+    let clean_ok = false
+    if try { std.json.decode<CleanReport>(cln_out.trim())? } is .Ok(cr) {
+        clean_ok = cr.ok && cr.runs_removed >= 1u64
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = open_ok && map_ok && net_ok && semantic_ok && banner_ok && ignore_ok && clean_ok
+    let detail = if passed {
+        "open+map upgraded (href, Ready 0+aria, header/sidebar/main), API-only network logs OK, semantic PNG + 28px top banner strip (0 logo overlap!), ignore --add suppressed finding, clean removed runs"
+    } else {
+        "open=${open_ok} map=${map_ok} net=${net_ok} semantic=${semantic_ok} banner=${banner_ok} ignore=${ignore_ok} clean=${clean_ok}"
+    }
+    TortureCaseResult { name: "upgraded_map_clean_logs_margin_banner_and_ignore_writer", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 26: TOUCHING_CONTROLS, DUPLICATE_TRUNCATED_LABEL, LOW_CONTRAST, CLIPPED_FOCUS_OUTLINE, MISSING_A11Y_NAME, SMALL_TARGET, --runs 3 median/min/max, role-diff (admin vs readonly), and zero-CDN offline report.html
+fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s5-c26")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "a11y_spacing_dupe_labels_runs3_role_diff_and_html_report", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "a11y_spacing_dupe_labels_runs3_role_diff_and_html_report", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    // 1. All 6 new visual/a11y detectors + --runs 3 median/min/max
+    let (_, chk_out, _) = run_bview_cli(
+        self_bin,
+        ["check", "${base_url}/s5-power-qa", "--a11y", "--runs", "3", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let detectors_ok = false
+    let runs3_ok = false
+    let det_dbg = ""
+    if try { std.json.decode<CheckReport>(chk_out.trim())? } is .Ok(cr) {
+        det_dbg = "tc=${cr.summary.touching_controls},dup=${cr.summary.duplicate_truncated_label},lc=${cr.summary.low_contrast},fc=${cr.summary.clipped_focus_outline},mn=${cr.summary.missing_a11y_name},st=${cr.summary.small_target}"
+        detectors_ok = cr.summary.touching_controls >= 1u64
+            && cr.summary.duplicate_truncated_label >= 1u64
+            && cr.summary.low_contrast >= 1u64
+            && cr.summary.clipped_focus_outline >= 1u64
+            && cr.summary.missing_a11y_name >= 1u64
+            && cr.summary.small_target >= 1u64
+        if cr.run_timings is .Some(rt) {
+            runs3_ok = rt.runs == 3u64 && rt.samples_ms.len() == 3u64 && rt.min_ms <= rt.median_ms && rt.median_ms <= rt.max_ms
+        }
+    }
+
+    // 2. `bview role-diff` across admin vs readonly isolated sessions
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s5-role-login?role=admin", "--session", "r-admin", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s5-role-login?role=readonly", "--session", "r-ro", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, rd_out, _) = run_bview_cli(
+        self_bin,
+        ["role-diff", "--urls", "${base_url}/s5-role-admin,/s5-role-dash", "--sessions", "admin:r-admin,readonly:r-ro", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let role_diff_ok = false
+    if try { std.json.decode<RoleDiffReport>(rd_out.trim())? } is .Ok(rd) {
+        if rd.ok && rd.pages.len() == 2u64 {
+            let p_admin = rd.pages[0]
+            let p_dash = rd.pages[1]
+            let admin_only_dash = match p_dash.only_in_roles.get_view("admin") {
+                .Some(v) => v.contains("Delete Tenant"),
+                .None => false,
+            }
+            role_diff_ok = p_admin.has_differences
+                && p_admin.access_denied_roles.contains("readonly")
+                && !p_admin.access_denied_roles.contains("admin")
+                && p_dash.has_differences
+                && admin_only_dash
+        }
+    }
+
+    // 3. Zero-CDN offline HTML report generation
+    let html_path = std.path.join(tmp_dir, "offline-report.html")
+    let (_, aud_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "${base_url}/s5-power-qa", "--annotate", "auto", "--html-report", html_path.clone(), "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let html_ok = false
+    if try { std.json.decode<AuditReport>(aud_out.trim())? } is .Ok(ar) {
+        let html_txt_opt: Option<str> = try { std.sys.Fs.read_text(html_path)? }
+        if html_txt_opt is .Some(htxt) {
+            html_ok = ar.html_report_path == html_path
+                && htxt.contains("data:image/png;base64,")
+                && htxt.contains("setShotMode('clean')")
+                && htxt.contains("filterSev(")
+                && htxt.contains("filterVp(")
+                && !htxt.contains("<script src=")
+                && !htxt.contains("<link rel=")
+                && !htxt.contains("cdn.")
+        }
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = detectors_ok && runs3_ok && role_diff_ok && html_ok
+    let detail = if passed {
+        "all 6 power QA detectors caught (TOUCHING_CONTROLS+DUPLICATE_TRUNCATED_LABEL+LOW_CONTRAST+CLIPPED_FOCUS_OUTLINE+MISSING_A11Y_NAME+SMALL_TARGET), --runs 3 stats OK, role-diff proved admin/readonly boundaries, zero-CDN offline report.html verified"
+    } else {
+        "detectors=${detectors_ok}(${det_dbg}) runs3=${runs3_ok} role_diff=${role_diff_ok} html=${html_ok}"
+    }
+    TortureCaseResult { name: "a11y_spacing_dupe_labels_runs3_role_diff_and_html_report", passed, elapsed_ms: elapsed, detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -3544,6 +4469,12 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_18_lost_session_offline_and_login_status(base_url))
         cases.push(check_19_checkbox_pseudo_thumbnail_lazy_zero_fp_and_placeholder(ws_url, base_url))
         cases.push(check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(base_url))
+        cases.push(check_21_busy_daemon_resume_and_page_by_page_persistence(base_url))
+        cases.push(check_22_real_chrome_timings_content_ready_and_placeholder_buttons(ws_url))
+        cases.push(check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios())
+        cases.push(check_24_codebase_discover_ui_api_and_precheck_steps(base_url))
+        cases.push(check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(base_url))
+        cases.push(check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -3560,7 +4491,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 20u64,
+        ok: passed == total && total == 26u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

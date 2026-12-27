@@ -8,6 +8,9 @@ pub struct RawMapItem {
     pub tag: str,
     pub role: str,
     pub label: str,
+    pub aria_description: str = "",
+    pub href: str = "",
+    pub r#region: str = "main",
     pub selector: str,
     pub input_type: str,
     pub x: f64,
@@ -52,6 +55,31 @@ pub struct PlaceholderSlot {
 }
 
 @derive(std.Json)
+pub struct SpacingRow {
+    pub container_selector: str,
+    pub is_button_group: bool = false,
+    pub is_space_between: bool = false,
+    pub items: Vec<RowItem>,
+}
+
+@derive(std.Json)
+pub struct TruncatedLabelItem {
+    pub selector: str,
+    pub full_text: str,
+    pub visible_prefix: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
+pub struct TruncatedLabelGroup {
+    pub container_selector: str,
+    pub items: Vec<TruncatedLabelItem>,
+}
+
+@derive(std.Json)
 pub struct GeomElem {
     pub idx: i64,
     pub parent_idx: i64,
@@ -70,6 +98,7 @@ pub struct GeomElem {
     pub overflow_x: str,
     pub overflow_y: str,
     pub text_overflow: str,
+    pub is_line_clamp: bool = false,
     pub position: str,
     pub z_index: i64,
     pub is_interactive: bool,
@@ -114,6 +143,8 @@ pub struct GeomSnapshot {
     pub has_open_modal: bool,
     pub elements: Vec<GeomElem>,
     pub row_groups: Vec<RowGroup> = [],
+    pub spacing_rows: Vec<SpacingRow> = [],
+    pub truncated_groups: Vec<TruncatedLabelGroup> = [],
     pub empty_placeholders: Vec<PlaceholderSlot> = [],
 }
 
@@ -151,20 +182,67 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     }
     return false;
   }
-  function getLabel(el) {
+  function getLabels(el) {
     const tag = el.tagName.toLowerCase();
     const itype = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && itype === 'password') {
-      return (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || 'password').trim().slice(0, 60);
+      const p = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || 'password').trim().slice(0, 60);
+      return { label: p, ariaDesc: '' };
     }
-    let lbl = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
-    if (!lbl && el.id) {
+    const visText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const ariaLbl = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    let ariaDesc = '';
+    const descId = el.getAttribute('aria-describedby') || '';
+    if (descId) {
+      const dEl = document.getElementById(descId.split(/\s+/)[0]);
+      if (dEl) ariaDesc = (dEl.innerText || dEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    }
+    const titleTxt = (el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const placeholder = (el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    let forLbl = '';
+    if (el.id) {
       const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-      if (lab) lbl = lab.innerText || '';
+      if (lab) forLbl = (lab.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
     }
-    if (!lbl) lbl = el.innerText || el.textContent || '';
-    if (!lbl && tag === 'input' && itype !== 'password') lbl = el.getAttribute('name') || '';
-    return lbl.replace(/\s+/g, ' ').trim().slice(0, 60);
+    // Always preserve visible text as primary label so "Ready 0" is NEVER masked by a long aria-label/description!
+    let label = visText || forLbl || placeholder || ariaLbl || titleTxt;
+    if (!label && tag === 'input' && itype !== 'password') label = el.getAttribute('name') || '';
+    let extra = '';
+    if (ariaDesc && ariaDesc.toLowerCase() !== label.toLowerCase()) {
+      extra = ariaDesc;
+    } else if (ariaLbl && visText && ariaLbl.toLowerCase() !== visText.toLowerCase()) {
+      extra = ariaLbl;
+    } else if (titleTxt && visText && titleTxt.toLowerCase() !== visText.toLowerCase()) {
+      extra = titleTxt;
+    }
+    return { label: label.slice(0, 60), ariaDesc: extra.slice(0, 80) };
+  }
+  function getRegion(el, r) {
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return 'offscreen';
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body) {
+      const t = cur.tagName.toLowerCase();
+      const role = (cur.getAttribute('role') || '').toLowerCase();
+      const am = (cur.getAttribute('aria-modal') || '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog' || am === 'true' || (t === 'dialog' && cur.hasAttribute('open'))) return 'modal';
+      cur = cur.parentElement;
+    }
+    cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body) {
+      const t = cur.tagName.toLowerCase();
+      const role = (cur.getAttribute('role') || '').toLowerCase();
+      const cls = typeof cur.className === 'string' ? cur.className.toLowerCase() : '';
+      const id = (cur.id || '').toLowerCase();
+      if (t === 'header' || role === 'banner' || cls.includes('topbar') || cls.includes('navbar')) return 'header';
+      if (t === 'aside' || cls.includes('sidebar') || id.includes('sidebar') || cls.includes('sidenav')) return 'sidebar';
+      if (t === 'nav' || role === 'navigation') {
+        const nr = cur.getBoundingClientRect();
+        if (nr.height > nr.width && nr.width < vw * 0.38) return 'sidebar';
+        if (nr.top < 100 && nr.height <= 110) return 'header';
+      }
+      cur = cur.parentElement;
+    }
+    return 'main';
   }
   const sel = 'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="alert"],h1,h2,h3,[data-error],[aria-invalid="true"]';
   const nodes = document.querySelectorAll(sel);
@@ -176,10 +254,15 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     const tag = el.tagName.toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
     const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    const href = (tag === 'a' || role === 'link') ? (el.getAttribute('href') || '').trim().slice(0, 140) : '';
+    const lbls = getLabels(el);
     items.push({
       tag: tag,
       role: role,
-      label: getLabel(el),
+      label: lbls.label,
+      aria_description: lbls.ariaDesc,
+      href: href,
+      region: getRegion(el, r),
       selector: cssPath(el),
       input_type: itype,
       x: Math.round(r.left * 10) / 10,
@@ -470,7 +553,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   }
 
   const placeholderRe = /(thumb|thumbnail|preview|photo|avatar|media|product-img)/i;
-  const placeholderSkipTags = new Set(['img', 'svg', 'video', 'canvas', 'picture', 'input', 'button', 'select', 'textarea', 'script', 'style', 'noscript']);
+  const placeholderSkipTags = new Set(['img', 'svg', 'video', 'canvas', 'picture', 'input', 'select', 'textarea', 'script', 'style', 'noscript']);
 
   function matchesPlaceholderHints(el) {
     const cls = typeof el.className === 'string' ? el.className : '';
@@ -529,7 +612,58 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   const idxMap = new Map();
   const kept = [];
   const rowGroups = [];
+  const spacingRows = [];
+  const truncatedGroups = [];
   const rawPlaceholderNodes = [];
+
+  function isIntentionalBtnGroup(el) {
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    const tag = el.tagName.toLowerCase();
+    return role === 'group' || role === 'tablist' || role === 'radiogroup' || role === 'toolbar'
+      || cls.includes('btn-group') || cls.includes('button-group') || cls.includes('segmented')
+      || cls.includes('tabs') || cls.includes('pagination') || tag === 'nav' || tag === 'tr';
+  }
+  function hasBoxChrome(el, cs) {
+    const bw = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    const hasBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+    const tag = el.tagName.toLowerCase();
+    return bw > 0 || hasBg || tag === 'button' || tag === 'input' || tag === 'select';
+  }
+  function estimateVisibleTruncPrefix(el, fullTxt) {
+    if (fullTxt.endsWith('…') || fullTxt.endsWith('...')) {
+      return fullTxt.replace(/(…|\.\.\.)+$/, '').trim();
+    }
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const availW = Math.max(1, r.width - padL - padR);
+    if (el.scrollWidth <= el.clientWidth + 1) return '';
+    // Measure exact visible characters using Range binary search on first text node
+    try {
+      let tn = null;
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) { tn = n; break; }
+      }
+      if (tn) {
+        const raw = tn.textContent;
+        const maxW = Math.max(4, availW - 10);
+        const rng = document.createRange();
+        let lo = 1, hi = raw.length, best = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          rng.setStart(tn, 0);
+          rng.setEnd(tn, mid);
+          if (rng.getBoundingClientRect().width <= maxW) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        if (best >= 4) return raw.slice(0, best).replace(/\s+/g, ' ').trim();
+      }
+    } catch (_) {}
+    const ratio = Math.min(1, availW / Math.max(1, el.scrollWidth));
+    const estChars = Math.max(4, Math.floor(fullTxt.length * ratio));
+    return fullTxt.slice(0, Math.min(fullTxt.length, estChars)).trim();
+  }
 
   for (const el of allNodes) {
     const tag = el.tagName.toLowerCase();
@@ -545,9 +679,10 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const srOnly = isSrOnly(el, cs, r);
     const clippedOut = isScrolledOutOfAncestorClip(el, r);
 
-    // Optional EMPTY_PLACEHOLDER candidate collection (visible >=32x32 thumb/avatar/preview/media slots with no loaded img/svg/background-image)
+    // Optional EMPTY_PLACEHOLDER candidate collection (visible >=32x32 thumb/avatar/preview/media slots — INCLUDING <button> thumbnail slots! — with no loaded img/svg/background-image)
     if (!srOnly && !clippedOut && !placeholderSkipTags.has(tag) && r.width >= 32 && r.height >= 32 && matchesPlaceholderHints(el)) {
-      if (!hasVisualMediaContent(el, cs)) {
+      const btnHasText = tag === 'button' && collectVisibleTextNodes(el).length > 0;
+      if (!btnHasText && !hasVisualMediaContent(el, cs)) {
         rawPlaceholderNodes.push({ el, r });
       }
     }
@@ -574,6 +709,75 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       }
       if (chItems.length >= 2) {
         rowGroups.push({ container_selector: cssPath(el), items: chItems });
+      }
+      // Collect horizontal sibling control/card spacing rows for TOUCHING_CONTROLS / UNEVEN_SPACING
+      const jc = (cs.justifyContent || '').toLowerCase();
+      const isSpaceBetween = jc.includes('space-between') || jc.includes('space-around') || jc.includes('space-evenly');
+      const spItems = [];
+      let anyAutoMargin = false;
+      for (const ch of el.children) {
+        if (isHidden(ch)) continue;
+        const ctag = ch.tagName.toLowerCase();
+        const crole = (ch.getAttribute('role') || '').toLowerCase();
+        const isCtrlOrCard = interactiveTags.has(ctag) || interactiveRoles.has(crole) || cardTags.has(ctag);
+        if (!isCtrlOrCard) continue;
+        const cr = ch.getBoundingClientRect();
+        const ccs = getComputedStyle(ch);
+        if (cr.width < 24 || cr.height < 20) continue;
+        if (isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
+        if (!hasBoxChrome(ch, ccs)) continue;
+        if (ch.style && (ch.style.marginLeft === 'auto' || ch.style.marginRight === 'auto')) anyAutoMargin = true;
+        spItems.push({
+          selector: cssPath(ch),
+          label: safeLabel(ch),
+          tag: ctag,
+          x: Math.round(cr.left * 10) / 10,
+          y: Math.round(cr.top * 10) / 10,
+          w: Math.round(cr.width * 10) / 10,
+          h: Math.round(cr.height * 10) / 10
+        });
+      }
+      if (spItems.length >= 2) {
+        spacingRows.push({
+          container_selector: cssPath(el),
+          is_button_group: isIntentionalBtnGroup(el),
+          is_space_between: isSpaceBetween || anyAutoMargin,
+          items: spItems
+        });
+      }
+    }
+
+    // Collect ellipsis-truncated sibling items for DUPLICATE_TRUNCATED_LABEL detection
+    if (!srOnly && !clippedOut && el.children.length >= 2 && truncatedGroups.length < 80) {
+      const truncItems = [];
+      for (const ch of el.children) {
+        if (isHidden(ch)) continue;
+        const target = (ch.children.length === 1 && !hasDirectText(ch)) ? ch.children[0] : ch;
+        if (isHidden(target)) continue;
+        const tcs = getComputedStyle(target);
+        const tr = target.getBoundingClientRect();
+        if (tr.width <= 0 || tr.height <= 0 || isSrOnly(target, tcs, tr) || isScrolledOutOfAncestorClip(target, tr)) continue;
+        const fullTxt = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
+        if (fullTxt.length < 4) continue;
+        const isEllipsisTrunc = (tcs.textOverflow === 'ellipsis' && target.scrollWidth > target.clientWidth + 1)
+          || fullTxt.endsWith('…') || fullTxt.endsWith('...');
+        if (isEllipsisTrunc) {
+          const pref = estimateVisibleTruncPrefix(target, fullTxt);
+          if (pref.length >= 4) {
+            truncItems.push({
+              selector: cssPath(target),
+              full_text: fullTxt.slice(0, 120),
+              visible_prefix: pref.slice(0, 48),
+              x: Math.round(tr.left * 10) / 10,
+              y: Math.round(tr.top * 10) / 10,
+              w: Math.round(tr.width * 10) / 10,
+              h: Math.round(tr.height * 10) / 10
+            });
+          }
+        }
+      }
+      if (truncItems.length >= 2) {
+        truncatedGroups.push({ container_selector: cssPath(el), items: truncItems });
       }
     }
 
@@ -626,7 +830,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     if (isImg) {
       imgLoading = (el.getAttribute('loading') || '').toLowerCase();
       imgIsLazy = imgLoading === 'lazy' || el.hasAttribute('data-src') || el.hasAttribute('data-lazy') || el.hasAttribute('data-lazy-src');
-      imgOffscreen = (r.bottom < -50 || r.top > vh + 50 || r.right < -50 || r.left > vw + 50);
+      // Fix 0.3px below-fold edge case: anything with rect.top >= vh - 1 (or outside viewport edges) is below/outside fold!
+      imgOffscreen = (r.bottom <= 1 || r.top >= vh - 1 || r.right <= 1 || r.left >= vw - 1);
       const rawSrc = (el.getAttribute('src') || '').trim();
       const rawSrcset = (el.getAttribute('srcset') || '').trim();
       if ((!rawSrc && !rawSrcset) || rawSrc === '#' || rawSrc === 'about:blank') {
@@ -643,6 +848,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const textOverflowsBox = mayNeedTextCheck ? checkTextOverflowsBox(el, r, visTextNodes) : false;
     const pseudoOnlyOverflow = mayNeedTextCheck && hasEmptyPseudoExpander(el) && !textOverflowsBox;
 
+    const wlcRaw = (cs.webkitLineClamp || cs.getPropertyValue('-webkit-line-clamp') || cs.getPropertyValue('line-clamp') || '').trim().toLowerCase();
+    const isLineClamp = !!wlcRaw && wlcRaw !== 'none' && wlcRaw !== '0' && wlcRaw !== 'auto';
     const zi = parseInt(cs.zIndex, 10);
     elements.push({
       idx: idx,
@@ -662,6 +869,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       overflow_x: cs.overflowX || 'visible',
       overflow_y: cs.overflowY || 'visible',
       text_overflow: cs.textOverflow || 'clip',
+      is_line_clamp: isLineClamp,
       position: cs.position || 'static',
       z_index: Number.isFinite(zi) ? zi : 0,
       is_interactive: isInter,
@@ -729,6 +937,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     has_open_modal: hasOpenModal,
     elements: elements,
     row_groups: rowGroups,
+    spacing_rows: spacingRows,
+    truncated_groups: truncatedGroups,
     empty_placeholders: emptyPlaceholders
   });
 })()"#
@@ -747,15 +957,20 @@ pub fn build_map_report_opts(
     }
 
     let full_elements: Vec<MapElement> = Vec.new()
-    let text_buf = std.bytes.Bytes.with_capacity(512u64)
     let ref_num: u64 = 1u64
     for it in raw.items {
         let clean_label = redact_text(it.label)
+        let clean_aria = redact_text(it.aria_description)
+        let clean_href = clean_network_url(it.href)
+        let reg = if it.r#region.is_empty() { "main" } else { it.r#region.clone() }
         let elem = MapElement {
             ref_id: ref_num,
             tag: it.tag.clone(),
             role: it.role.clone(),
-            label: clean_label.clone(),
+            label: clean_label,
+            aria_description: clean_aria,
+            href: clean_href,
+            r#region: reg,
             selector: it.selector.clone(),
             input_type: it.input_type.clone(),
             x: it.x,
@@ -764,26 +979,58 @@ pub fn build_map_report_opts(
             h: it.h,
             disabled: it.disabled,
         }
-        let kind_str = if !it.role.is_empty() {
-            it.role.clone()
-        } else if !it.input_type.is_empty() {
-            "${it.tag}[${it.input_type}]"
-        } else {
-            it.tag.clone()
-        }
-        let xi = it.x.to_i64()
-        let yi = it.y.to_i64()
-        let wi = it.w.to_i64()
-        let hi = it.h.to_i64()
-        if ref_num > 1u64 {
-            text_buf.push_byte(10u8)
-        }
-        text_buf.push_str("[${ref_num}] ${kind_str} \"${clean_label}\" (x=${xi},y=${yi},w=${wi},h=${hi})")
-        if it.disabled {
-            text_buf.push_str(" disabled")
-        }
         full_elements.push(move elem)
         ref_num = ref_num + 1u64
+    }
+
+    // Group compact_text cleanly by region (modal, header, sidebar, main, offscreen)
+    let region_order: Vec<str> = ["modal", "header", "sidebar", "main", "offscreen"]
+    let text_buf = std.bytes.Bytes.with_capacity(512u64)
+    let wrote_any_line = false
+    for reg_name in region_order {
+        let has_reg = for el in full_elements {
+            if el.r#region == reg_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_reg {
+            continue
+        }
+        if wrote_any_line {
+            text_buf.push_byte(10u8)
+        }
+        text_buf.push_str("== ${reg_name} ==")
+        wrote_any_line = true
+        for el in full_elements {
+            if el.r#region != reg_name {
+                continue
+            }
+            let kind_str = if !el.role.is_empty() {
+                el.role.clone()
+            } else if !el.input_type.is_empty() {
+                "${el.tag}[${el.input_type}]"
+            } else {
+                el.tag.clone()
+            }
+            let xi = el.x.to_i64()
+            let yi = el.y.to_i64()
+            let wi = el.w.to_i64()
+            let hi = el.h.to_i64()
+            text_buf.push_byte(10u8)
+            text_buf.push_str("[${el.ref_id}] ${kind_str} \"${el.label}\"")
+            if !el.aria_description.is_empty() {
+                text_buf.push_str(" [aria: \"${el.aria_description}\"]")
+            }
+            if !el.href.is_empty() {
+                text_buf.push_str(" -> ${el.href}")
+            }
+            text_buf.push_str(" (x=${xi},y=${yi},w=${wi},h=${hi})")
+            if el.disabled {
+                text_buf.push_str(" disabled")
+            }
+        }
     }
 
     let compact_text = std.text.from_utf8_lossy(text_buf.view_of())
@@ -796,6 +1043,8 @@ pub fn build_map_report_opts(
 
     let report = MapReport {
         ok: true,
+        ready: true,
+        status: "pass",
         session_id: session_id.clone(),
         url: redact_text(raw.url),
         viewport: viewport_name.clone(),
@@ -937,8 +1186,24 @@ fn summary_add_bug(mut sum: CheckSummary, kind: str) {
         sum.empty_placeholder = sum.empty_placeholder + 1u64
     } else if kind == "ROW_MISALIGNMENT" {
         sum.row_misalignment = sum.row_misalignment + 1u64
+    } else if kind == "TOUCHING_CONTROLS" {
+        sum.touching_controls = sum.touching_controls + 1u64
+    } else if kind == "UNEVEN_SPACING" {
+        sum.uneven_spacing = sum.uneven_spacing + 1u64
+    } else if kind == "DUPLICATE_TRUNCATED_LABEL" {
+        sum.duplicate_truncated_label = sum.duplicate_truncated_label + 1u64
+    } else if kind == "LOW_CONTRAST" {
+        sum.low_contrast = sum.low_contrast + 1u64
+    } else if kind == "CLIPPED_FOCUS_OUTLINE" {
+        sum.clipped_focus_outline = sum.clipped_focus_outline + 1u64
+    } else if kind == "MISSING_A11Y_NAME" {
+        sum.missing_a11y_name = sum.missing_a11y_name + 1u64
+    } else if kind == "SMALL_TARGET" {
+        sum.small_target = sum.small_target + 1u64
     } else if kind == "STUCK_LOADING" {
         sum.stuck_loading = sum.stuck_loading + 1u64
+    } else if kind == "STILL_FETCHING" {
+        sum.still_fetching = sum.still_fetching + 1u64
     } else if kind == "SLOW_PAGE" {
         sum.slow_page = sum.slow_page + 1u64
     } else if kind == "SLOW_REQUEST" {
@@ -1018,25 +1283,27 @@ fn vec_str_contains(v: Vec<str>, needle: str) -> bool {
 }
 
 // Deduplicate identical network errors, console errors, and layout bugs across list items and viewports
-// into crisp GroupedBug summaries (15 distinct failed URLs across 4 viewports -> 15 unique grouped bugs!)
+// into crisp GroupedBug summaries — NEVER merging bugs from two different pages into one group!
 pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
     let groups: Vec<GroupedBug> = Vec.new()
     let key_to_idx: Map<str, u64> = Map.new()
 
     for b in bugs {
+        let page_key = b.page.clone()
         let (pat, key) = if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
             let p = b.selector.clone()
-            (p.clone(), "${b.kind}|${b.label}|${p}")
+            (p.clone(), "${page_key}|${b.kind}|${b.label}|${p}")
         } else if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" {
             let p = if b.selector.is_empty() { b.detail.clone() } else { "${b.selector}: ${b.detail}" }
-            (p.clone(), "${b.kind}|${p}")
+            (p.clone(), "${page_key}|${b.kind}|${p}")
         } else if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {
             let p = b.selector.clone()
-            (p.clone(), "${b.kind}|${p}")
+            (p.clone(), "${page_key}|${b.kind}|${p}")
         } else {
             let p = normalize_bug_selector(b.selector)
-            (p.clone(), "${b.kind}|${p}")
+            (p.clone(), "${page_key}|${b.kind}|${p}")
         }
+        let page_prefix = if page_key.is_empty() { "" } else { "[${page_key}] " }
         match key_to_idx.get_view(key) {
             .Some(idx_v) => {
                 let gi = idx_v
@@ -1048,7 +1315,7 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                 if !vec_str_contains(g.viewports, b.viewport) {
                     g.viewports.push(b.viewport.clone())
                 }
-                g.summary = "${g.kind}: ${g.count}x across ${g.viewports.len()} viewport(s) (${g.sample_selector})"
+                g.summary = "${page_prefix}${g.kind}: ${g.count}x across ${g.viewports.len()} viewport(s) (${g.sample_selector})"
                 groups[gi] = move g
             },
             .None => {
@@ -1058,12 +1325,13 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                 groups.push(GroupedBug {
                     kind: b.kind.clone(),
                     severity: b.severity.clone(),
+                    page: page_key,
                     pattern: pat,
                     count: 1u64,
                     viewports: move vps,
                     sample_selector: b.selector.clone(),
                     sample_detail: b.detail.clone(),
-                    summary: "${b.kind}: 1x across 1 viewport(s) (${b.selector})",
+                    summary: "${page_prefix}${b.kind}: 1x across 1 viewport(s) (${b.selector})",
                 })
             },
         }
@@ -1214,14 +1482,180 @@ fn classify_row_misalignments(
     }
 }
 
+fn sort_row_items_by_x(items: Vec<RowItem>) -> Vec<RowItem> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].x > cur.x {
+            out[j] = out[j - 1u64].clone()
+            j = j - 1u64
+        }
+        out[j] = move cur
+        i = i + 1u64
+    }
+    out
+}
+
+fn classify_spacing_bugs(
+    spacing_rows: Vec<SpacingRow>,
+    viewport_name: str,
+    mut bugs: Vec<Bug>,
+) {
+    for sr in spacing_rows {
+        let items = sr.items
+        let n = items.len()
+        if n < 2u64 {
+            continue
+        }
+        // Cluster into horizontal lines by vertical overlap
+        let used = Vec.filled<bool>(n, false)
+        let i: u64 = 0u64
+        while i < n {
+            if used[i] {
+                i = i + 1u64
+                continue
+            }
+            let row: Vec<RowItem> = [items[i].clone()]
+            used[i] = true
+            let ref_y0 = items[i].y
+            let ref_y1 = items[i].y + items[i].h
+            let ref_h = items[i].h
+            let j: u64 = i + 1u64
+            while j < n {
+                if !used[j] {
+                    let cand = items[j]
+                    let ov_top = if ref_y0 > cand.y { ref_y0 } else { cand.y }
+                    let ov_bot = if ref_y1 < (cand.y + cand.h) { ref_y1 } else { cand.y + cand.h }
+                    let min_h = if ref_h < cand.h { ref_h } else { cand.h }
+                    if min_h > 0.0 && ((ov_bot - ov_top) / min_h) >= 0.4 {
+                        row.push(cand.clone())
+                        used[j] = true
+                    }
+                }
+                j = j + 1u64
+            }
+            if row.len() >= 2u64 {
+                let sorted = sort_row_items_by_x(row)
+                let gaps: Vec<f64> = Vec.new()
+                let k: u64 = 0u64
+                while k + 1u64 < sorted.len() {
+                    let a = sorted[k]
+                    let b = sorted[k + 1u64]
+                    let gap = b.x - (a.x + a.w)
+                    gaps.push(gap)
+                    if !sr.is_button_group && gap >= -0.5 && gap <= 0.5 {
+                        bugs.push(Bug {
+                            kind: "TOUCHING_CONTROLS",
+                            severity: "medium",
+                            viewport: viewport_name.clone(),
+                            selector: "${a.selector} | ${b.selector}",
+                            label: redact_text("${a.label} / ${b.label}"),
+                            detail: "adjacent sibling controls/cards touch with 0px gap inside ${sr.container_selector}",
+                            x: a.x,
+                            y: if a.y < b.y { a.y } else { b.y },
+                            w: (b.x + b.w) - a.x,
+                            h: if a.h > b.h { a.h } else { b.h },
+                        })
+                    }
+                    k = k + 1u64
+                }
+                if !sr.is_space_between && sorted.len() >= 3u64 && gaps.len() >= 2u64 {
+                    let same_tag = true
+                    let base_tag = sorted[0].tag.clone()
+                    let min_g = gaps[0]
+                    let max_g = gaps[0]
+                    for it in sorted {
+                        if it.tag != base_tag { same_tag = false }
+                    }
+                    for g in gaps {
+                        if g < min_g { min_g = g }
+                        if g > max_g { max_g = g }
+                    }
+                    if same_tag && min_g >= 0.0 && (max_g - min_g) >= 12.0 && max_g >= (min_g + 1.0) * 2.5 {
+                        let ming_i = min_g.to_i64()
+                        let maxg_i = max_g.to_i64()
+                        let first = sorted[0]
+                        let last = sorted[sorted.len() - 1u64]
+                        bugs.push(Bug {
+                            kind: "UNEVEN_SPACING",
+                            severity: "medium",
+                            viewport: viewport_name.clone(),
+                            selector: sr.container_selector.clone(),
+                            label: "uneven_gaps",
+                            detail: "uneven horizontal spacing across ${sorted.len()} sibling items (min gap=${ming_i}px, max gap=${maxg_i}px)",
+                            x: first.x,
+                            y: first.y,
+                            w: (last.x + last.w) - first.x,
+                            h: first.h,
+                        })
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+fn classify_duplicate_truncated_labels(
+    groups: Vec<TruncatedLabelGroup>,
+    viewport_name: str,
+    mut bugs: Vec<Bug>,
+) {
+    for grp in groups {
+        let by_prefix: Map<str, Vec<TruncatedLabelItem>> = Map.new()
+        for it in grp.items {
+            let key = ascii_lower(it.visible_prefix.trim())
+            if key.len() < 4u64 {
+                continue
+            }
+            let list: Vec<TruncatedLabelItem> = match by_prefix.remove(key) {
+                .Some(prev) => move prev,
+                .None => Vec.new(),
+            }
+            list.push(it.clone())
+            by_prefix.insert(key, move list)
+        }
+        for pk in by_prefix.keys_view() {
+            if by_prefix.get_view(pk) is .Some(dups) {
+                if dups.len() >= 2u64 {
+                    let first = dups[0]
+                    bugs.push(Bug {
+                        kind: "DUPLICATE_TRUNCATED_LABEL",
+                        severity: "medium",
+                        viewport: viewport_name.clone(),
+                        selector: first.selector.clone(),
+                        label: redact_text(first.visible_prefix),
+                        detail: "${dups.len()} sibling items truncate to identical visible prefix '${redact_text(first.visible_prefix)}…' in ${grp.container_selector}",
+                        x: first.x,
+                        y: first.y,
+                        w: first.w,
+                        h: first.h,
+                    })
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct GeomClassifyOpts {
+    pub detect_placeholders: bool = false,
+    pub flag_ellipsis: bool = false,
+}
+
 // Pure-Blood Deterministic Geometry & QA Classifier (0 JS heuristics, 100% Blood math)
-pub fn classify_geometry_bugs(
+pub fn classify_geometry_bugs_opts(
     snap: GeomSnapshot,
     viewport_name: str,
     console_logs: Vec<ConsoleEntry>,
     network_logs: Vec<NetworkEntry>,
-    detect_placeholders: bool,
+    opts: GeomClassifyOpts,
 ) -> Vec<Bug> {
+    let detect_placeholders = opts.detect_placeholders
+    let flag_ellipsis = opts.flag_ellipsis
     let bugs: Vec<Bug> = Vec.new()
     let elems = snap.elements
     let n = elems.len()
@@ -1309,13 +1743,13 @@ pub fn classify_geometry_bugs(
         let clean_label = redact_text(el.label)
 
         // 1. EMPTY_IMAGE vs BROKEN_IMAGE (critical)
-        // Zero-FP: skip offscreen lazy/unintersected images completely outside viewport (>50px outside)
+        // Zero-FP: skip offscreen/below-fold lazy/unintersected images (rect.top >= vh - 1 fixes 0.3px below-fold edge case!)
         if el.is_img {
             let offscreen = el.img_offscreen
-                || (el.y + el.h) < -50.0
-                || el.y > (snap.vh + 50.0)
-                || (el.x + el.w) < -50.0
-                || el.x > (snap.vw + 50.0)
+                || (el.y + el.h) <= 1.0
+                || el.y >= (snap.vh - 1.0)
+                || (el.x + el.w) <= 1.0
+                || el.x >= (snap.vw - 1.0)
             let lazy_or_unintersected = el.img_loading == "lazy" || el.img_is_lazy || !el.img_complete
             if offscreen && lazy_or_unintersected {
                 idx = idx + 1u64
@@ -1395,16 +1829,18 @@ pub fn classify_geometry_bugs(
 
         // 3. CLIPPED text / pill / button / heading
         // Zero-FP: never flag checkboxes/switches/radios, elements with NO visible text,
-        // empty ::before/::after click-area expanders, or thumbnail/media wrappers with <=8px non-text overflow!
+        // empty ::before/::after click-area expanders, deliberate CSS line-clamp,
+        // text-overflow: ellipsis (opt-in via --flag-ellipsis), or thumbnail/media wrappers with <=8px non-text overflow!
         if el.w > 0.0 && el.h > 0.0
             && el.is_text_control
             && !el.is_checkbox_or_radio
             && el.has_visible_text
             && !el.pseudo_only_overflow
+            && !el.is_line_clamp
             && el.tag != "input" && el.tag != "textarea" && el.tag != "select"
         {
             let intentional_scroll = is_scroll_overflow(el.overflow_x) || is_scroll_overflow(el.overflow_y)
-            let intentional_ellipsis = el.text_overflow == "ellipsis" && el.is_table_or_list_cell
+            let intentional_ellipsis = el.text_overflow == "ellipsis" && (!flag_ellipsis || el.is_table_or_list_cell)
             let dx_ov = el.scroll_w - el.client_w
             let dy_ov = el.scroll_h - el.client_h
             let tiny_media_overflow = el.is_media_wrapper && dx_ov <= 8.0 && dy_ov <= 8.0 && !el.text_overflows_box
@@ -1592,6 +2028,12 @@ pub fn classify_geometry_bugs(
     // Pass 2B: Sibling card/thumbnail ROW_MISALIGNMENT detector (>4px top or height drift)
     classify_row_misalignments(snap.row_groups, viewport_name, mut bugs)
 
+    // Pass 2B2: TOUCHING_CONTROLS (0px unintended touching) & UNEVEN_SPACING
+    classify_spacing_bugs(snap.spacing_rows, viewport_name, mut bugs)
+
+    // Pass 2B3: DUPLICATE_TRUNCATED_LABEL (2+ siblings displaying identical truncated visible text)
+    classify_duplicate_truncated_labels(snap.truncated_groups, viewport_name, mut bugs)
+
     // Pass 2C: Optional EMPTY_PLACEHOLDER detector (--detect-placeholders / detect_placeholders: true)
     if detect_placeholders {
         for slot in snap.empty_placeholders {
@@ -1740,7 +2182,7 @@ test "pure blood geometry math catches bugs and respects zero-fp exemptions" {
         has_open_modal: false,
         elements: [clipped_btn, trap_ellipsis_td, trap_carousel_item, overlap_a, overlap_b],
     }
-    let bugs = classify_geometry_bugs(snap, "iphone15", Vec.new(), Vec.new(), false)
+    let bugs = classify_geometry_bugs_opts(snap, "iphone15", Vec.new(), Vec.new(), GeomClassifyOpts {})
     assert bugs.len() == 2u64
     assert bugs[0].kind == "CLIPPED" && bugs[0].selector == "#clip-btn" && bugs[0].severity == "high"
     assert bugs[1].kind == "OVERLAP" && bugs[1].severity == "medium"
@@ -1777,7 +2219,7 @@ test "geometry grouping, empty image, row misalignment, and zero-fp sr-only/chec
         url: "http://127.0.0.1/qa", vw: 1280.0, vh: 800.0, doc_scroll_w: 1280.0, doc_scroll_h: 800.0,
         raw_dom_bytes: 1200u64, has_open_modal: false, elements: [sr_span, empty_img], row_groups: [rg],
     }
-    let bugs = classify_geometry_bugs(snap, "desktop", Vec.new(), Vec.new(), false)
+    let bugs = classify_geometry_bugs_opts(snap, "desktop", Vec.new(), Vec.new(), GeomClassifyOpts {})
     let sum = summarize_bugs(bugs)
     assert sum.empty_image == 1u64
     assert sum.row_misalignment == 1u64
