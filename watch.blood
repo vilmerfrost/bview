@@ -1,0 +1,318 @@
+namespace bview
+
+// Pillar 3D: Live Background Visual QA Watcher (`bview watch`)
+// Watches source files (.vue/.ts/.tsx/.js/.jsx/.css/.html/.svelte), re-runs
+// headless visual QA in <500ms over a persistent warm Chrome session, and
+// atomically writes `watch_status.json`.
+
+@derive(std.Json)
+pub struct WatchStatus {
+    pub ok: bool,
+    pub url: str,
+    pub viewports: Vec<str>,
+    pub bugs_count: u64,
+    pub bugs: Vec<Bug>,
+    pub changed_file: str,
+    pub elapsed_ms: u64,
+    pub timestamp: u64,
+    pub run_count: u64,
+}
+
+fn is_watched_ext(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.ends_with(".vue")
+        || low.ends_with(".ts")
+        || low.ends_with(".tsx")
+        || low.ends_with(".js")
+        || low.ends_with(".jsx")
+        || low.ends_with(".css")
+        || low.ends_with(".html")
+        || low.ends_with(".svelte")
+}
+
+fn is_ignored_dir(name: str) -> bool {
+    name == ".git"
+        || name == "node_modules"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == ".next"
+        || name == ".nuxt"
+        || name.starts_with(".")
+}
+
+fn file_fingerprint(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } {
+    let mtime_ns = st.modified.ns
+    let sz = st.len
+    if sz <= 262144u64 {
+        if try { std.sys.Fs.read(path)? } is .Ok(bytes) {
+            let h = std.hash.xxh64(bytes.view_of(), 0u64)
+            return "${mtime_ns}:${sz}:${h}"
+        }
+    }
+    "${mtime_ns}:${sz}"
+}
+
+fn scan_dir_recursive(dir: str, mut out: Map<str, str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 12u64 {
+        return
+    }
+    let entries = match try { std.sys.Fs.list(dir)? } {
+        .Ok(e) => move e,
+        .Err(_) => return,
+    }
+    for ent in entries {
+        if ent.kind == std.sys.FileKind.Dir {
+            if !is_ignored_dir(ent.name) {
+                let sub = std.path.join(dir, ent.name)
+                scan_dir_recursive(sub, mut out, depth + 1u64)
+            }
+        } else if ent.kind == std.sys.FileKind.File {
+            if is_watched_ext(ent.name) {
+                let full = std.path.join(dir, ent.name)
+                if try { std.sys.Fs.stat(full)? } is .Ok(st) {
+                    out.insert(full.clone(), file_fingerprint(full, st))
+                }
+            }
+        }
+    }
+}
+
+pub fn scan_watched_files(root_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let snap: Map<str, str> = Map.new()
+    scan_dir_recursive(root_dir, mut snap, 0u64)
+    snap
+}
+
+pub fn detect_changed_file(prev: Map<str, str>, cur: Map<str, str>) -> Option<str> {
+    for k in cur.keys_view() {
+        if cur.get_view(k) is .Some(cur_fp) {
+            match prev.get_view(k) {
+                .Some(prev_fp) => {
+                    if prev_fp != cur_fp {
+                        return .Some(k.clone())
+                    }
+                },
+                .None => return .Some(k.clone()),
+            }
+        }
+    }
+    for k in prev.keys_view() {
+        if !cur.contains(k) {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+fn write_watch_status_atomic(status_file: str, ws: WatchStatus) needs { std.sys.Fs } fails { BviewError } {
+    let encoded = std.json.encode(ws)
+    let b = std.bytes.Bytes.with_capacity(encoded.len() + 1u64)
+    b.push_str(encoded)
+    b.push_byte(10u8)
+    try {
+        std.sys.Fs.write_atomic(status_file, b.view_of())?
+    } catch {
+        e => fail berr("watch_write", "failed to write watch status '${status_file}': ${e.path}")
+    }
+}
+
+fn run_warm_watch_check(
+    mut client: CdpClient,
+    mut watch_sessions: Vec<BrowserSession>,
+    url: str,
+    changed_file: str,
+    run_count: u64,
+    timeout_ms: u64,
+) -> WatchStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let all_bugs: Vec<Bug> = Vec.new()
+    let vp_names: Vec<str> = Vec.new()
+    let final_url = redact_text(url)
+
+    let n = watch_sessions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let sess = watch_sessions[i].clone()
+        // Disable HTTP cache so CSS/JS/HTML file edits are always freshly fetched
+        let _ = client.call(sess.cdp_session_id, "Network.setCacheDisabled", "{\"cacheDisabled\":true}", 3000u64)?
+        session_navigate(mut client, mut sess, url, timeout_ms)?
+        let rep = session_check(mut client, mut sess)?
+        vp_names.push(sess.viewport.name.clone())
+        if !rep.url.is_empty() {
+            final_url = rep.url.clone()
+        }
+        for b in rep.bugs {
+            all_bugs.push(b.clone())
+        }
+        watch_sessions[i] = move sess
+        i = i + 1u64
+    }
+
+    let elapsed = timer.elapsed_ms()
+    WatchStatus {
+        ok: all_bugs.is_empty(),
+        url: final_url,
+        viewports: move vp_names,
+        bugs_count: all_bugs.len(),
+        bugs: move all_bugs,
+        changed_file: changed_file.clone(),
+        elapsed_ms: elapsed,
+        timestamp: now_ms(),
+        run_count,
+    }
+}
+
+pub struct WatchOptions {
+    pub url: str,
+    pub watch_dir: str,
+    pub viewports: Vec<ViewportSpec>,
+    pub status_file: str,
+    pub debounce_ms: u64,
+    pub once: bool,
+    pub json_out: bool,
+    pub ws_url: str,
+    pub timeout_ms: u64,
+}
+
+pub fn run_watch_loop(
+    opts: WatchOptions,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let url = opts.url
+    let watch_dir = opts.watch_dir
+    let vps = opts.viewports
+    let status_file = opts.status_file
+    let debounce_ms = opts.debounce_ms
+    let once = opts.once
+    let json_out = opts.json_out
+    let ws_url = opts.ws_url
+    let timeout_ms = opts.timeout_ms
+    let client = CdpClient.connect(ws_url, 5000u64)?
+    let watch_sessions: Vec<BrowserSession> = Vec.new()
+    let init_err: Option<BviewError> = .None
+    for vp in vps {
+        match try { session_create(mut client, "watch-${vp.name}", vp)? } {
+            .Ok(s) => watch_sessions.push(move s),
+            .Err(e) => {
+                init_err = .Some(e)
+                break
+            },
+        }
+    }
+    if init_err is .Some(e) {
+        for s in watch_sessions {
+            session_close(mut client, s)
+        }
+        CdpClient.close(move client)
+        fail e
+    }
+
+    let snap = scan_watched_files(watch_dir)
+    let run_count: u64 = 1u64
+
+    let first_res = try {
+        run_warm_watch_check(mut client, mut watch_sessions, url, "", run_count, timeout_ms)?
+    }
+    let first_st = match move first_res {
+        .Ok(st) => move st,
+        .Err(e) => {
+            for s in watch_sessions {
+                session_close(mut client, s)
+            }
+            CdpClient.close(move client)
+            fail e
+        },
+    }
+
+    let w_res = try { write_watch_status_atomic(status_file, first_st)? }
+    if w_res is .Err(e) {
+        for s in watch_sessions {
+            session_close(mut client, s)
+        }
+        CdpClient.close(move client)
+        fail e
+    }
+    if json_out {
+        out_println(std.json.encode(first_st))
+    } else {
+        let tag = if first_st.ok { "PASS" } else { "FAIL" }
+        out_println("bview watch [${tag}] bugs=${first_st.bugs_count} (${first_st.elapsed_ms}ms) -> ${status_file}")
+    }
+
+    if once {
+        let code = if first_st.ok { 0u8 } else { 1u8 }
+        for s in watch_sessions {
+            session_close(mut client, s)
+        }
+        CdpClient.close(move client)
+        return code
+    }
+
+    let eff_debounce = if debounce_ms < 20u64 { 20u64 } else { debounce_ms }
+    let pending_file = ""
+    let pending_since_ns: u64 = 0u64
+
+    while true {
+        std.time.sleep(std.time.millis(40i64))
+        let next_snap = scan_watched_files(watch_dir)
+        if detect_changed_file(snap, next_snap) is .Some(changed) {
+            snap = move next_snap
+            pending_file = changed
+            pending_since_ns = std.sys.Clock.now()
+            continue
+        }
+        if !pending_file.is_empty() {
+            let waited_ms = (std.sys.Clock.now() - pending_since_ns) / 1000000u64
+            if waited_ms >= eff_debounce {
+                run_count = run_count + 1u64
+                let changed = pending_file.clone()
+                pending_file = ""
+                let chk_res = try {
+                    run_warm_watch_check(mut client, mut watch_sessions, url, changed, run_count, timeout_ms)?
+                }
+                match move chk_res {
+                    .Ok(st) => {
+                        match try { write_watch_status_atomic(status_file, st)? } {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
+                        if json_out {
+                            out_println(std.json.encode(st))
+                        } else {
+                            let tag = if st.ok { "PASS" } else { "FAIL" }
+                            out_println("bview watch [${tag}] file=${st.changed_file} bugs=${st.bugs_count} (${st.elapsed_ms}ms)")
+                        }
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bview watch error: ${e.message}")
+                    },
+                }
+            }
+        }
+    }
+
+    for s in watch_sessions {
+        session_close(mut client, s)
+    }
+    CdpClient.close(move client)
+    0u8
+}
+
+test "watch extension filter and change detection" {
+    assert is_watched_ext("App.vue")
+    assert is_watched_ext("main.tsx")
+    assert is_watched_ext("style.CSS")
+    assert is_watched_ext("index.html")
+    assert is_watched_ext("Page.svelte")
+    assert !is_watched_ext("notes.md")
+    assert !is_watched_ext("watch_status.json")
+
+    let a: Map<str, str> = Map.new()
+    a.insert("/tmp/a.css", "100:20:abc")
+    let b: Map<str, str> = Map.new()
+    b.insert("/tmp/a.css", "100:20:abc")
+    assert detect_changed_file(a, b).is_none()
+
+    b.insert("/tmp/a.css", "101:25:def")
+    assert detect_changed_file(a, b) is .Some(f) && f == "/tmp/a.css"
+}

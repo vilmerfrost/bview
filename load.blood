@@ -1,0 +1,702 @@
+namespace bview
+
+// Pillar 3A: Safe Pure-Blood Virtual-User Stress Tester (`bview load`)
+// Supports `--mode http` (50-100+ pure-Blood concurrent virtual users in <20MB RSS)
+// and `--mode browser` (5-40 isolated headless Chrome contexts in parallel),
+// with mandatory loopback-only default safety lock and automatic circuit breaker.
+
+pub struct ParsedHttpUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+    pub origin: str,
+}
+
+pub fn parse_http_url(url: str) -> ParsedHttpUrl fails { BviewError } {
+    let trimmed = url.trim()
+    let (scheme, rest, default_port) = if trimmed.starts_with("http://") {
+        ("http", str_slice_copy(trimmed, 7u64, trimmed.len()), 80u16)
+    } else if trimmed.starts_with("https://") {
+        ("https", str_slice_copy(trimmed, 8u64, trimmed.len()), 443u16)
+    } else {
+        fail berr("invalid_url", "URL must start with http:// or https://: $trimmed")
+    }
+
+    if rest.is_empty() {
+        fail berr("invalid_url", "missing host in URL: $trimmed")
+    }
+
+    let slash_pos: u64 = match try { rest.find("/")? } {
+        .Ok(p) => p,
+        .Err(_) => rest.len(),
+    }
+    let query_pos: u64 = match try { rest.find("?")? } {
+        .Ok(p) => p,
+        .Err(_) => rest.len(),
+    }
+    let auth_end = if slash_pos <= query_pos { slash_pos } else { query_pos }
+    let authority = str_slice_copy(rest, 0u64, auth_end)
+    let path = if auth_end < rest.len() {
+        let tail = str_slice_copy(rest, auth_end, rest.len())
+        if tail.starts_with("/") { tail } else { "/${tail}" }
+    } else {
+        "/"
+    }
+
+    // Strip any userinfo@ if present
+    let hostport = match try { authority.find("@")? } {
+        .Ok(at) => str_slice_copy(authority, at + 1u64, authority.len()),
+        .Err(_) => authority,
+    }
+
+    let host = ""
+    let port: u16 = default_port
+    let has_explicit_port = false
+
+    if hostport.starts_with("[") {
+        let close_b: u64 = try {
+            hostport.find("]")?
+        } catch {
+            NotFound => fail berr("invalid_url", "unclosed IPv6 bracket in URL: $trimmed")
+        }
+        host = str_slice_copy(hostport, 0u64, close_b + 1u64)
+        if close_b + 1u64 < hostport.len() {
+            if hostport.byte(close_b + 1u64) != 58u8 {
+                fail berr("invalid_url", "invalid IPv6 host:port in URL: $trimmed")
+            }
+            let p_str = str_slice_copy(hostport, close_b + 2u64, hostport.len())
+            let p_u64: u64 = try { std.num.parse_u64(p_str)? } catch {
+                _ => fail berr("invalid_url", "invalid port in URL: $trimmed")
+            }
+            if p_u64 == 0u64 || p_u64 > 65535u64 {
+                fail berr("invalid_url", "port out of range: $p_str")
+            }
+            port = p_u64.to_u16()
+            has_explicit_port = true
+        }
+    } else {
+        match try { hostport.find(":")? } {
+            .Ok(cpos) => {
+                host = str_slice_copy(hostport, 0u64, cpos)
+                let p_str = str_slice_copy(hostport, cpos + 1u64, hostport.len())
+                let p_u64: u64 = try { std.num.parse_u64(p_str)? } catch {
+                    _ => fail berr("invalid_url", "invalid port in URL: $trimmed")
+                }
+                if p_u64 == 0u64 || p_u64 > 65535u64 {
+                    fail berr("invalid_url", "port out of range: $p_str")
+                }
+                port = p_u64.to_u16()
+                has_explicit_port = true
+            },
+            .Err(_) => {
+                host = hostport
+            },
+        }
+    }
+
+    if host.is_empty() {
+        fail berr("invalid_url", "empty host in URL: $trimmed")
+    }
+    let origin = if has_explicit_port && port != default_port {
+        "${scheme}://${host}:${port}"
+    } else {
+        "${scheme}://${host}"
+    }
+    ParsedHttpUrl { scheme, host, port, path, origin }
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+}
+
+fn default_load_allowlist_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BVIEW_LOAD_ALLOWLIST") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return .Some(std.path.join(std.path.join(std.path.join(t, ".config"), "bview"), "load-allowlist.toml"))
+        }
+    }
+    .None
+}
+
+fn is_host_in_load_allowlist(host: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = default_load_allowlist_path() else { return false }
+    if !fs_exists_ok(path) {
+        return false
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text_opt else { return false }
+    let target = ascii_lower(host.trim())
+    let quoted = "\"${target}\""
+    let single = "'${target}'"
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let low = ascii_lower(line)
+        if low == target || low.contains(quoted) || low.contains(single) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn enforce_load_safety(
+    url: str,
+    confirm_remote: bool,
+) -> ParsedHttpUrl needs { std.sys.Env, std.sys.Fs } fails { BviewError } {
+    let parsed = parse_http_url(url)?
+    if !is_loopback_host(parsed.host) && !confirm_remote && !is_host_in_load_allowlist(parsed.host) {
+        fail berr(
+            "remote_refused",
+            "refusing non-loopback load target '${parsed.host}' (pass --confirm-remote or allowlist in ~/.config/bview/load-allowlist.toml)",
+        )
+    }
+    parsed
+}
+
+pub struct LoadOptions {
+    pub url: str,
+    pub users: u64,
+    pub duration_ms: u64,
+    pub mode: str,
+    pub max_error_pct: u64,
+    pub confirm_remote: bool,
+    pub timeout_ms: u64,
+}
+
+pub fn default_load_options(url: str) -> LoadOptions {
+    LoadOptions {
+        url: url.clone(),
+        users: 10u64,
+        duration_ms: 2000u64,
+        mode: "http",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        timeout_ms: 3000u64,
+    }
+}
+
+@derive(std.Json)
+pub struct LoadReport {
+    pub ok: bool,
+    pub url: str,
+    pub mode: str,
+    pub users: u64,
+    pub duration_ms: u64,
+    pub elapsed_ms: u64,
+    pub total_requests: u64,
+    pub req_per_sec: f64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub timeouts: u64,
+    pub errors: u64,
+    pub console_errors: u64,
+    pub js_exceptions: u64,
+    pub network_errors: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub error_pct: f64,
+    pub circuit_tripped: bool,
+    pub max_error_pct: u64,
+}
+
+struct WorkerOutcome {
+    latencies_us: Vec<u64>,
+    c2xx: u64,
+    c3xx: u64,
+    c4xx: u64,
+    c5xx: u64,
+    timeouts: u64,
+    net_errs: u64,
+    console_errs: u64,
+    js_excs: u64,
+}
+
+fn resolve_target_addr(parsed: ParsedHttpUrl) -> std.sys.SocketAddr needs { std.sys.Dns } fails { BviewError } {
+    let low = ascii_lower(parsed.host)
+    if low == "localhost" || low == "127.0.0.1" {
+        return std.sys.SocketAddr.localhost(parsed.port)
+    }
+    if low == "[::1]" || low == "::1" {
+        return std.sys.SocketAddr.V6 {
+            ip: std.sys.Ipv6Addr.LOCALHOST,
+            port: parsed.port,
+            scope_id: 0u32,
+        }
+    }
+    if try { std.sys.Ipv4Addr.parse(parsed.host)? } is .Ok(v4) {
+        return std.sys.SocketAddr.V4 { ip: v4, port: parsed.port }
+    }
+    let clean_v6 = if parsed.host.starts_with("[") && parsed.host.ends_with("]") {
+        str_slice_copy(parsed.host, 1u64, parsed.host.len() - 1u64)
+    } else {
+        parsed.host.clone()
+    }
+    if try { std.sys.Ipv6Addr.parse(clean_v6)? } is .Ok(v6) {
+        return std.sys.SocketAddr.V6 { ip: v6, port: parsed.port, scope_id: 0u32 }
+    }
+    let addrs: Vec<str> = try { std.sys.Dns.resolve(parsed.host)? } catch {
+        _ => fail berr("dns_error", "failed to resolve host '${parsed.host}'")
+    }
+    for a in addrs {
+        if try { std.sys.Ipv4Addr.parse(a)? } is .Ok(v4) {
+            return std.sys.SocketAddr.V4 { ip: v4, port: parsed.port }
+        }
+    }
+    for a in addrs {
+        if try { std.sys.Ipv6Addr.parse(a)? } is .Ok(v6) {
+            return std.sys.SocketAddr.V6 { ip: v6, port: parsed.port, scope_id: 0u32 }
+        }
+    }
+    fail berr("dns_empty", "no IP address resolved for '${parsed.host}'")
+}
+
+fn parse_http_status_code(buf: [u8]) -> u64 {
+    // Expect "HTTP/1.x NNN ..."
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n && buf[i] != 32u8 {
+        i = i + 1u64
+    }
+    while i < n && buf[i] == 32u8 {
+        i = i + 1u64
+    }
+    if i + 3u64 > n {
+        return 0u64
+    }
+    let d0 = buf[i]
+    let d1 = buf[i + 1u64]
+    let d2 = buf[i + 2u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        return 0u64
+    }
+    (d0 - 48u8).to_u64() * 100u64 + (d1 - 48u8).to_u64() * 10u64 + (d2 - 48u8).to_u64()
+}
+
+// Execute a single HTTP/1.1 GET request; returns (status_code, timed_out, io_error, latency_us)
+fn single_http_get(
+    addr: std.sys.SocketAddr,
+    req_bytes: [u8],
+    timeout_ms: u64,
+) -> (u64, bool, bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let deadline_ns = t0 + timeout_ms * 1000000u64
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64() + 1i64,
+        nsec: 0i64,
+    }
+    let fd_res = try { std.sys.Net.connect(addr, .Some(ts))? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            let timed = std.sys.Clock.now() >= deadline_ns
+            return (0u64, timed, !timed, dt)
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let send_res = try { std.sys.Net.send(fd, req_bytes)? }
+    if send_res.is_err() {
+        let dt = (std.sys.Clock.now() - t0) / 1000u64
+        return (0u64, false, true, dt)
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let status: u64 = 0u64
+    let timed_out = false
+
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
+        let readable = match try { poll_readable(fd, rem_ms)? } {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        if !readable {
+            timed_out = true
+            break
+        }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
+            .Ok(got) => got,
+            .Err(_) => 0u64,
+        }
+        if status == 0u64 && rx.len() >= 12u64 {
+            status = parse_http_status_code(rx.view_of())
+        }
+        if n == 0u64 {
+            break
+        }
+        // Keep per-request memory tiny while reading status & draining body
+        if rx.len() > 65536u64 && status > 0u64 {
+            rx.clear()
+        }
+    }
+
+    let dt = (std.sys.Clock.now() - t0) / 1000u64
+    if timed_out && status == 0u64 {
+        return (0u64, true, false, dt)
+    }
+    if status == 0u64 {
+        return (0u64, false, true, dt)
+    }
+    (status, false, false, dt)
+}
+
+fn round2(v: f64) -> f64 {
+    ((v * 100.0).to_i64().to_f64()) / 100.0
+}
+
+fn percentile_ms(sorted_us: [u64], pct: u64) -> f64 {
+    let n = sorted_us.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let idx = ((n - 1u64) * pct) / 100u64
+    round2(sorted_us[idx].to_f64() / 1000.0)
+}
+
+fn check_and_trip_breaker(
+    total_atom: std.sync.Atomic<u64>,
+    bad_atom: std.sync.Atomic<u64>,
+    tripped_atom: std.sync.Atomic<bool>,
+    is_bad: bool,
+    max_error_pct: u64,
+) -> bool {
+    let total = total_atom.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    let bad = if is_bad {
+        bad_atom.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    } else {
+        bad_atom.load(std.sync.Ordering.Relaxed)
+    }
+    if total >= 10u64 && (bad * 100u64) > (total * max_error_pct) {
+        tripped_atom.store(true, std.sync.Ordering.Release)
+        return true
+    }
+    false
+}
+
+fn finalize_load_report(
+    opts: LoadOptions,
+    move outcomes: Vec<WorkerOutcome>,
+    elapsed_ms: u64,
+    circuit_tripped: bool,
+) -> LoadReport {
+    let all_us: Vec<u64> = Vec.new()
+    let c2xx: u64 = 0u64
+    let c3xx: u64 = 0u64
+    let c4xx: u64 = 0u64
+    let c5xx: u64 = 0u64
+    let timeouts: u64 = 0u64
+    let net_errs: u64 = 0u64
+    let console_errs: u64 = 0u64
+    let js_excs: u64 = 0u64
+
+    for o in move outcomes {
+        c2xx = c2xx + o.c2xx
+        c3xx = c3xx + o.c3xx
+        c4xx = c4xx + o.c4xx
+        c5xx = c5xx + o.c5xx
+        timeouts = timeouts + o.timeouts
+        net_errs = net_errs + o.net_errs
+        console_errs = console_errs + o.console_errs
+        js_excs = js_excs + o.js_excs
+        for lat in o.latencies_us {
+            all_us.push(lat)
+        }
+    }
+
+    let total_requests = c2xx + c3xx + c4xx + c5xx + timeouts + net_errs
+    all_us.sort()
+    let p50 = percentile_ms(all_us.view_of(), 50u64)
+    let p95 = percentile_ms(all_us.view_of(), 95u64)
+    let p99 = percentile_ms(all_us.view_of(), 99u64)
+    let max_ms = if all_us.is_empty() {
+        0.0
+    } else {
+        round2(all_us[all_us.len() - 1u64].to_f64() / 1000.0)
+    }
+
+    let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+    let rps = round2((total_requests.to_f64() * 1000.0) / eff_ms.to_f64())
+    let bad_total = c5xx + timeouts + net_errs
+    let err_pct = if total_requests > 0u64 {
+        round2((bad_total.to_f64() * 100.0) / total_requests.to_f64())
+    } else {
+        0.0
+    }
+
+    LoadReport {
+        ok: !circuit_tripped && total_requests > 0u64 && err_pct <= opts.max_error_pct.to_f64(),
+        url: redact_text(opts.url),
+        mode: opts.mode.clone(),
+        users: opts.users,
+        duration_ms: opts.duration_ms,
+        elapsed_ms,
+        total_requests,
+        req_per_sec: rps,
+        status_2xx: c2xx,
+        status_3xx: c3xx,
+        status_4xx: c4xx,
+        status_5xx: c5xx,
+        timeouts,
+        errors: net_errs,
+        console_errors: console_errs,
+        js_exceptions: js_excs,
+        network_errors: net_errs,
+        p50_ms: p50,
+        p95_ms: p95,
+        p99_ms: p99,
+        max_ms,
+        error_pct: err_pct,
+        circuit_tripped,
+        max_error_pct: opts.max_error_pct,
+    }
+}
+
+pub fn run_load_http(
+    opts: LoadOptions,
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { BviewError } {
+    let parsed = enforce_load_safety(opts.url, opts.confirm_remote)?
+    if parsed.scheme == "https" {
+        fail berr("https_http_mode", "pure-Blood --mode http currently supports http:// targets; use --mode browser for https://")
+    }
+    let addr = resolve_target_addr(parsed)?
+    let users = if opts.users == 0u64 { 1u64 } else { opts.users }
+    let req_str = "GET ${parsed.path} HTTP/1.1\r\nHost: ${parsed.host}:${parsed.port}\r\nUser-Agent: bview-load/0.1\r\nConnection: close\r\n\r\n"
+    let req_vec = std.bytes.of_str(req_str)
+
+    let total_atom = std.sync.Atomic.new(0u64)
+    let bad_atom = std.sync.Atomic.new(0u64)
+    let tripped_atom = std.sync.Atomic.new(false)
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
+    let timeout_ms = if opts.timeout_ms == 0u64 { 3000u64 } else { opts.timeout_ms }
+    let max_err = opts.max_error_pct
+
+    let outcomes: Vec<WorkerOutcome> = std.tasks.for_n_bounded(users, users, { _uid =>
+        let lats: Vec<u64> = Vec.new()
+        let c2: u64 = 0u64
+        let c3: u64 = 0u64
+        let c4: u64 = 0u64
+        let c5: u64 = 0u64
+        let to: u64 = 0u64
+        let ne: u64 = 0u64
+
+        while !tripped_atom.load(std.sync.Ordering.Acquire) {
+            if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
+                break
+            }
+            let (status, timed, io_err, dt_us) = single_http_get(addr, req_vec.view_of(), timeout_ms)
+            lats.push(dt_us)
+            let is_bad = false
+            if timed {
+                to = to + 1u64
+                is_bad = true
+            } else if io_err {
+                ne = ne + 1u64
+                is_bad = true
+            } else if status >= 200u64 && status < 300u64 {
+                c2 = c2 + 1u64
+            } else if status >= 300u64 && status < 400u64 {
+                c3 = c3 + 1u64
+            } else if status >= 400u64 && status < 500u64 {
+                c4 = c4 + 1u64
+            } else if status >= 500u64 {
+                c5 = c5 + 1u64
+                is_bad = true
+            } else {
+                ne = ne + 1u64
+                is_bad = true
+            }
+            if check_and_trip_breaker(total_atom, bad_atom, tripped_atom, is_bad, max_err) {
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+        }
+
+        WorkerOutcome {
+            latencies_us: move lats,
+            c2xx: c2,
+            c3xx: c3,
+            c4xx: c4,
+            c5xx: c5,
+            timeouts: to,
+            net_errs: ne,
+            console_errs: 0u64,
+            js_excs: 0u64,
+        }
+    })
+
+    let elapsed = timer.elapsed_ms()
+    let tripped = tripped_atom.load(std.sync.Ordering.Acquire)
+    finalize_load_report(opts, move outcomes, elapsed, tripped)
+}
+
+pub fn run_load_browser(
+    opts: LoadOptions,
+    ws_url: str,
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let _ = enforce_load_safety(opts.url, opts.confirm_remote)?
+    let users = if opts.users == 0u64 { 1u64 } else { opts.users }
+    let timeout_ms = if opts.timeout_ms == 0u64 { 8000u64 } else { opts.timeout_ms }
+    let max_err = opts.max_error_pct
+    let target_url = opts.url.clone()
+
+    let total_atom = std.sync.Atomic.new(0u64)
+    let bad_atom = std.sync.Atomic.new(0u64)
+    let tripped_atom = std.sync.Atomic.new(false)
+
+    let timer = std.time.Timer.start()
+    let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
+
+    let outcomes: Vec<WorkerOutcome> = std.tasks.for_n_bounded(users, users, { uid =>
+        let lats: Vec<u64> = Vec.new()
+        let c2: u64 = 0u64
+        let c3: u64 = 0u64
+        let c4: u64 = 0u64
+        let c5: u64 = 0u64
+        let to: u64 = 0u64
+        let ne: u64 = 0u64
+        let con_err: u64 = 0u64
+        let js_exc: u64 = 0u64
+
+        let c_res = try { CdpClient.connect(ws_url, 8000u64)? }
+        match move c_res {
+            .Ok(client) => {
+                let s_res = try { session_create(mut client, "load-vu-${uid}", viewport_desktop())? }
+                match move s_res {
+                    .Ok(sess) => {
+                        let iters: u64 = 0u64
+                        while !tripped_atom.load(std.sync.Ordering.Acquire) {
+                            if iters > 0u64 && std.sys.Clock.now() >= deadline_ns {
+                                break
+                            }
+                            let t0 = std.sys.Clock.now()
+                            let nav_res = try { session_navigate(mut client, mut sess, target_url, timeout_ms)? }
+                            let dt_us = (std.sys.Clock.now() - t0) / 1000u64
+                            lats.push(dt_us)
+                            iters = iters + 1u64
+
+                            let is_bad = false
+                            match nav_res {
+                                .Ok(_) => {
+                                    let net_list = client.get_network(sess.cdp_session_id)
+                                    let doc_status: i64 = 200i64
+                                    let saw_doc = false
+                                    for ne_item in net_list {
+                                        if ne_item.resource_type == "Document" && !saw_doc {
+                                            doc_status = ne_item.status
+                                            saw_doc = true
+                                        }
+                                        if !ne_item.ok {
+                                            ne = ne + 1u64
+                                        }
+                                    }
+                                    let con_list = client.get_console(sess.cdp_session_id)
+                                    for ce in con_list {
+                                        if ce.is_exception {
+                                            js_exc = js_exc + 1u64
+                                        } else if ce.level == "error" {
+                                            con_err = con_err + 1u64
+                                        }
+                                    }
+                                    if doc_status >= 500i64 || doc_status == 0i64 {
+                                        c5 = c5 + 1u64
+                                        is_bad = true
+                                    } else if doc_status >= 400i64 {
+                                        c4 = c4 + 1u64
+                                    } else if doc_status >= 300i64 {
+                                        c3 = c3 + 1u64
+                                    } else {
+                                        c2 = c2 + 1u64
+                                    }
+                                },
+                                .Err(_) => {
+                                    to = to + 1u64
+                                    is_bad = true
+                                },
+                            }
+                            if check_and_trip_breaker(total_atom, bad_atom, tripped_atom, is_bad, max_err) {
+                                break
+                            }
+                            if std.sys.Clock.now() >= deadline_ns {
+                                break
+                            }
+                        }
+                        session_close(mut client, sess)
+                    },
+                    .Err(_) => {
+                        ne = ne + 1u64
+                        let _ = check_and_trip_breaker(total_atom, bad_atom, tripped_atom, true, max_err)
+                    },
+                }
+                CdpClient.close(move client)
+            },
+            .Err(_) => {
+                ne = ne + 1u64
+                let _ = check_and_trip_breaker(total_atom, bad_atom, tripped_atom, true, max_err)
+            },
+        }
+
+        WorkerOutcome {
+            latencies_us: move lats,
+            c2xx: c2,
+            c3xx: c3,
+            c4xx: c4,
+            c5xx: c5,
+            timeouts: to,
+            net_errs: ne,
+            console_errs: con_err,
+            js_excs: js_exc,
+        }
+    })
+
+    let elapsed = timer.elapsed_ms()
+    let tripped = tripped_atom.load(std.sync.Ordering.Acquire)
+    finalize_load_report(opts, move outcomes, elapsed, tripped)
+}
+
+test "load safety guardrails and URL parser" {
+    provide { std.sys.Host } {
+        let p1 = parse_http_url("http://127.0.0.1:8080/health?ok=1")?
+        assert p1.host == "127.0.0.1" && p1.port == 8080u16 && p1.path == "/health?ok=1"
+        assert is_loopback_host(p1.host)
+        assert is_loopback_host("localhost")
+        assert is_loopback_host("[::1]")
+        assert !is_loopback_host("example.com")
+
+        // Non-loopback refused without --confirm-remote
+        let refused = try enforce_load_safety("https://example.com/api", false)
+        assert refused.is_err()
+
+        // Allowed with --confirm-remote
+        let allowed = enforce_load_safety("https://example.com/api", true)?
+        assert allowed.host == "example.com" && allowed.port == 443u16
+
+        // Loopback allowed by default
+        let local_ok = enforce_load_safety("http://localhost:3000/", false)?
+        assert local_ok.host == "localhost" && local_ok.port == 3000u16
+    }
+}

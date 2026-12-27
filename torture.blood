@@ -242,6 +242,84 @@ const MOBILE_TOOLBAR_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
+const DIFF_BASE_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Diff Base</title>
+<style>
+  body { margin: 0; background: #ffffff; font-family: sans-serif; }
+  #btn-shift {
+    position: fixed; left: 40px; top: 40px; width: 140px; height: 40px;
+    background: #2563eb; color: #ffffff; border: none; border-radius: 4px;
+    font-size: 14px;
+  }
+</style>
+</head>
+<body>
+  <button id="btn-shift">Deploy Now</button>
+</body>
+</html>"##
+
+const DIFF_SHIFTED_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Diff Shifted</title>
+<style>
+  body { margin: 0; background: #ffffff; font-family: sans-serif; }
+  #btn-shift {
+    position: fixed; left: 52px; top: 40px; width: 140px; height: 40px;
+    background: #2563eb; color: #ffffff; border: none; border-radius: 4px;
+    font-size: 14px;
+  }
+</style>
+</head>
+<body>
+  <button id="btn-shift">Deploy Now</button>
+</body>
+</html>"##
+
+const AUTH_LOGIN_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Staging Sign In</title>
+<style>
+  body { margin: 0; padding: 24px; font-family: sans-serif; }
+  form { display: flex; flex-direction: column; gap: 10px; max-width: 280px; }
+  input, button { padding: 8px; }
+</style>
+</head>
+<body>
+  <h1>Sign In</h1>
+  <form id="login-form">
+    <input id="username" name="username" type="email" placeholder="Email">
+    <input id="password" name="password" type="password" placeholder="Password">
+    <button id="login-submit" type="submit">Log In</button>
+  </form>
+  <div id="auth-status">SIGNED_OUT</div>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async function(ev) {
+      ev.preventDefault();
+      var u = document.getElementById("username").value;
+      var p = document.getElementById("password").value;
+      var r = await fetch("/api/auth-login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user: u, pass: p })
+      });
+      if (r.ok) {
+        localStorage.setItem("bview_role", "admin");
+        document.getElementById("auth-status").textContent = "SIGNED_IN:" + u;
+      } else {
+        document.getElementById("auth-status").textContent = "LOGIN_FAILED";
+      }
+    });
+  </script>
+</body>
+</html>"##
+
 struct FixtureResp {
     status: str,
     content_type: str,
@@ -260,8 +338,22 @@ fn send_http_response(fd: std.os.Fd, r: FixtureResp) needs { std.sys.Net } {
     }
 }
 
+fn parse_content_length(hdr_str: str) -> u64 {
+    for raw_line in hdr_str.lines() {
+        let low = ascii_lower(raw_line.trim())
+        if low.starts_with("content-length:") {
+            let v = str_slice_copy(low, 15u64, low.len()).trim()
+            let n_opt: Option<u64> = try { std.num.parse_u64(v)? }
+            if n_opt is .Some(n) {
+                return n
+            }
+        }
+    }
+    0u64
+}
+
 fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, std.sys.Poll } {
-    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
     let readable = match try { poll_readable(conn, 1000u64)? } {
         .Ok(v) => v,
         .Err(_) => false,
@@ -272,6 +364,45 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
             .Err(_) => (),
         }
     }
+    let crlfcrlf = std.bytes.Bytes.new()
+    crlfcrlf.push_str("\r\n\r\n")
+    // For POST requests, ensure full body is read if split across TCP segments
+    let req_head = std.text.from_utf8_lossy(rx.view_of())
+    if req_head.starts_with("POST ") {
+        let tries: u64 = 0u64
+        while tries < 10u64 {
+            let sep = find_bytes(rx.view_of(), 0u64, crlfcrlf.view_of())
+            if sep is .Some(pos) {
+                let hdr_b = std.bytes.Bytes.with_capacity(pos)
+                let rv = rx.view_of()
+                let k: u64 = 0u64
+                while k < pos {
+                    hdr_b.push_byte(rv[k])
+                    k = k + 1u64
+                }
+                let cl = parse_content_length(std.text.from_utf8_lossy(hdr_b.view_of()))
+                if rx.len() >= pos + 4u64 + cl {
+                    break
+                }
+            }
+            let more = match try { poll_readable(conn, 50u64)? } {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            if !more {
+                break
+            }
+            let got: u64 = match try { std.sys.Net.recv(conn, mut rx)? } {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            if got == 0u64 {
+                break
+            }
+            tries = tries + 1u64
+        }
+    }
+
     let req_str = std.text.from_utf8_lossy(rx.view_of())
     let first_line = match req_str.lines().get_cloned(0u64) {
         .Some(l) => l,
@@ -317,6 +448,37 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         })
     } else if target == "/mobile-toolbar" {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: MOBILE_TOOLBAR_HTML })
+    } else if target == "/load-ok" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>load-ok</body></html>" })
+    } else if target == "/load-boom" {
+        send_http_response(conn, FixtureResp { status: "500 Internal Server Error", content_type: "application/json", extra_headers: "", body: "{\"error\":\"injected_500\"}" })
+    } else if target == "/diff-base" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: DIFF_BASE_HTML })
+    } else if target == "/diff-shifted" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: DIFF_SHIFTED_HTML })
+    } else if target == "/auth-login" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: AUTH_LOGIN_HTML })
+    } else if target == "/api/auth-login" {
+        if req_str.contains("alice@example.com") && req_str.contains("CANARY_SECRET_NEVER_LEAK_9911") {
+            send_http_response(conn, FixtureResp {
+                status: "200 OK",
+                content_type: "application/json",
+                extra_headers: "Set-Cookie: bview_auth=valid_session_tok_8842; Path=/; HttpOnly\r\n",
+                body: "{\"authenticated\":true}",
+            })
+        } else {
+            send_http_response(conn, FixtureResp {
+                status: "401 Unauthorized",
+                content_type: "application/json",
+                extra_headers: "",
+                body: "{\"authenticated\":false}",
+            })
+        }
+    } else if target == "/auth-whoami" {
+        let is_auth = req_str.contains("bview_auth=valid_session_tok_8842")
+        let who = if is_auth { "AUTH_OK:alice" } else { "ANON" }
+        let body = "<!doctype html><html><body><div id='whoami'>${who}</div><div id='role'></div><script>document.getElementById('role').textContent=localStorage.getItem('bview_role')||'none';</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -885,7 +1047,776 @@ fn check_6_dogfood_mobile_toolbar_clip(
     }
 }
 
-pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+fn read_pid_rss_kb(pid: u32) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/bin/ps",
+        args: ["-o", "rss=", "-p", "${pid}"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 3000u64 * 1000000u64,
+    }
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => {
+            let kb_opt: Option<u64> = try { std.num.parse_u64(o.stdout.trim())? }
+            kb_opt ?? 0u64
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+// Check 7: 50 virtual HTTP users + 10 concurrent browser users + remote refusal + auto circuit breaker
+fn check_7_load_stress_50_users_and_circuit_breaker(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+
+    // Part A: Refuses remote URL without --confirm-remote
+    let remote_refused = match try { enforce_load_safety("https://example.com", false)? } {
+        .Err(e) => e.code == "remote_refused",
+        .Ok(_) => false,
+    }
+
+    // Part B: 50 concurrent virtual users (--mode http) against loopback server
+    let http_opts = LoadOptions {
+        url: "${base_url}/load-ok",
+        users: 50u64,
+        duration_ms: 500u64,
+        mode: "http",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        timeout_ms: 3000u64,
+    }
+    let http_res = try { run_load_http(http_opts)? }
+    let http_rep = match move http_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "load_stress_50_users_and_circuit_breaker",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "HTTP load failed: ${e.message}",
+        },
+    }
+    let rss_kb = read_pid_rss_kb(std.sys.Process.pid())
+    let rss_ok = rss_kb > 0u64 && rss_kb < 20480u64
+
+    // Part C: 10 concurrent real headless Chrome users (--mode browser)
+    let br_opts = LoadOptions {
+        url: "${base_url}/load-ok",
+        users: 10u64,
+        duration_ms: 300u64,
+        mode: "browser",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        timeout_ms: 8000u64,
+    }
+    let br_res = try { run_load_browser(br_opts, ws_url)? }
+    let br_rep = match move br_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "load_stress_50_users_and_circuit_breaker",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "browser load failed: ${e.message}",
+        },
+    }
+
+    // Part D: 500-injecting route -> proves automatic circuit breaker trips cleanly
+    let boom_opts = LoadOptions {
+        url: "${base_url}/load-boom",
+        users: 10u64,
+        duration_ms: 2000u64,
+        mode: "http",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        timeout_ms: 3000u64,
+    }
+    let boom_res = try { run_load_http(boom_opts)? }
+    let boom_rep = match move boom_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "load_stress_50_users_and_circuit_breaker",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "circuit breaker load failed: ${e.message}",
+        },
+    }
+
+    let elapsed = t.elapsed_ms()
+    let http_ok = http_rep.ok
+        && http_rep.total_requests >= 50u64
+        && http_rep.status_2xx == http_rep.total_requests
+        && http_rep.status_5xx == 0u64
+        && http_rep.timeouts == 0u64
+        && !http_rep.circuit_tripped
+    let browser_ok = br_rep.ok
+        && br_rep.total_requests >= 10u64
+        && br_rep.status_2xx >= 10u64
+        && br_rep.status_5xx == 0u64
+        && !br_rep.circuit_tripped
+    let breaker_ok = boom_rep.circuit_tripped && boom_rep.status_5xx >= 10u64
+
+    let passed = remote_refused && http_ok && rss_ok && browser_ok && breaker_ok
+    let rss_mb = round2(rss_kb.to_f64() / 1024.0)
+    let detail = if passed {
+        "remote refused OK | 50-VU HTTP: ${http_rep.total_requests} reqs @ ${http_rep.req_per_sec} req/s (p50=${http_rep.p50_ms}ms p95=${http_rep.p95_ms}ms p99=${http_rep.p99_ms}ms, RSS=${rss_mb}MB) | 10-VU browser: ${br_rep.status_2xx}/${br_rep.total_requests} OK (p95=${br_rep.p95_ms}ms) | circuit breaker tripped on 500s (${boom_rep.status_5xx} 5xx)"
+    } else {
+        "remote_refused=${remote_refused} http_ok=${http_ok}(reqs=${http_rep.total_requests},2xx=${http_rep.status_2xx},5xx=${http_rep.status_5xx}) rss=${rss_kb}KB browser_ok=${browser_ok}(2xx=${br_rep.status_2xx}/${br_rep.total_requests}) breaker=${breaker_ok}(tripped=${boom_rep.circuit_tripped},5xx=${boom_rep.status_5xx})"
+    }
+    TortureCaseResult {
+        name: "load_stress_50_users_and_circuit_breaker",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 8: Pure-Blood PNG pixel-diff (0.00% identical, >0% on 12px shift) + crimson-boxed PNGs
+fn check_8_pure_blood_png_diff_and_crimson_annotate(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-png-test")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult {
+            name: "pure_blood_png_diff_and_crimson_annotate",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        },
+    }
+    defer fs_remove_tree_quiet(tmp_dir)
+
+    let png_a1 = std.path.join(tmp_dir, "base1.png")
+    let png_a2 = std.path.join(tmp_dir, "base2.png")
+    let png_b = std.path.join(tmp_dir, "shifted.png")
+    let diff_out = std.path.join(tmp_dir, "diff_out.png")
+    let annot_out = std.path.join(tmp_dir, "bug_annot.png")
+
+    let vp_desk = viewport_desktop()
+    let cap_res = try {
+        let b1 = capture_url_png_bytes(ws_url, "${base_url}/diff-base", vp_desk, 8000u64)?
+        let b2 = capture_url_png_bytes(ws_url, "${base_url}/diff-base", vp_desk, 8000u64)?
+        let b3 = capture_url_png_bytes(ws_url, "${base_url}/diff-shifted", vp_desk, 8000u64)?
+        try {
+            std.sys.Fs.write(png_a1, b1)?
+            std.sys.Fs.write(png_a2, b2)?
+            std.sys.Fs.write(png_b, b3)?
+        } catch {
+            e => fail berr("png_write", "failed writing test PNG: ${e.path}")
+        }
+        "ok"
+    }
+    if cap_res is .Err(e) {
+        return TortureCaseResult {
+            name: "pure_blood_png_diff_and_crimson_annotate",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "screenshot capture failed: ${e.message}",
+        }
+    }
+
+    let same_res = try { run_png_diff(png_a1, png_a2, "", vp_desk, 10u64, .None, 5000u64)? }
+    let same_rep = match move same_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "pure_blood_png_diff_and_crimson_annotate",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "identical diff failed: ${e.message}",
+        },
+    }
+
+    let shift_res = try { run_png_diff(png_a1, png_b, diff_out, vp_desk, 10u64, .None, 5000u64)? }
+    let shift_rep = match move shift_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "pure_blood_png_diff_and_crimson_annotate",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "shifted diff failed: ${e.message}",
+        },
+    }
+
+    // Verify diff_out decodes back in pure Blood and contains crimson box pixels
+    let diff_crimson: u64 = match try { std.sys.Fs.read(diff_out)? } {
+        .Ok(bytes) => match try { png_decode(bytes.view_of())? } {
+            .Ok(img) => count_crimson_pixels(img),
+            .Err(_) => 0u64,
+        },
+        .Err(_) => 0u64,
+    }
+
+    // Also run `bview check --annotate` on mobile-toolbar and verify annotated PNG
+    let chk_res = try {
+        run_check_multi_viewport_annotated(ws_url, "${base_url}/mobile-toolbar", [viewport_iphone15()], 8000u64, annot_out)?
+    }
+    let chk_ok = match move chk_res {
+        .Ok(r) => !r.ok && r.annotated_path == annot_out,
+        .Err(_) => false,
+    }
+    let annot_crimson: u64 = match try { std.sys.Fs.read(annot_out)? } {
+        .Ok(bytes) => match try { png_decode(bytes.view_of())? } {
+            .Ok(img) => count_crimson_pixels(img),
+            .Err(_) => 0u64,
+        },
+        .Err(_) => 0u64,
+    }
+
+    let exact_box = if !shift_rep.regions.is_empty() {
+        let reg = shift_rep.regions[0]
+        reg.x >= 35u32 && reg.x <= 45u32 && reg.y >= 35u32 && reg.y <= 45u32 && reg.w >= 145u32 && reg.w <= 160u32
+    } else {
+        false
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = same_rep.ok
+        && same_rep.diff_pixels == 0u64
+        && same_rep.diff_pct == 0.0
+        && !shift_rep.ok
+        && shift_rep.diff_pct > 0.0
+        && exact_box
+        && diff_crimson > 100u64
+        && chk_ok
+        && annot_crimson > 100u64
+
+    let detail = if passed {
+        "identical=0.00% | 12px shift=${shift_rep.diff_pct}% (${shift_rep.diff_pixels}px, box=${shift_rep.regions[0].x},${shift_rep.regions[0].y} ${shift_rep.regions[0].w}x${shift_rep.regions[0].h}, diff=${shift_rep.elapsed_ms}ms) | diff_crimson=${diff_crimson}px | check_annotate_crimson=${annot_crimson}px"
+    } else {
+        "same=${same_rep.diff_pct}% shift=${shift_rep.diff_pct}% exact_box=${exact_box} diff_crimson=${diff_crimson} chk_ok=${chk_ok} annot_crimson=${annot_crimson}"
+    }
+    TortureCaseResult {
+        name: "pure_blood_png_diff_and_crimson_annotate",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+fn set_path_mode(path: str, mode: u32) needs { std.sys.Fs } fails { BviewError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail berr("chmod_open", "failed opening '${path}' for chmod: ${e.path}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        e => fail berr("chmod_set", "failed chmod on '${path}': ${e.path}")
+    }
+}
+
+fn run_bview_cli(
+    bin: str,
+    args: Vec<str>,
+    env_list: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .Some(env_list.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000u64 * 1000000u64,
+    }
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(o) => {
+            let code = match o.status {
+                std.sys.Exit.Code { code } => code,
+                _ => 255u8,
+            }
+            (code, o.stdout, o.stderr)
+        },
+        .Err(_) => (255u8, "", "exec_failed"),
+    }
+}
+
+// Check 9: Zero-knowledge 1Password blind login (0600 enforced, origin-locked, 0 leaks) + <25ms auth-clone to 5 workers
+fn check_9_zero_knowledge_blind_login_and_auth_clone(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-vault-test")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult {
+            name: "zero_knowledge_1password_blind_login_and_auth_clone",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult {
+            name: "zero_knowledge_1password_blind_login_and_auth_clone",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "self_path failed",
+        },
+    }
+
+    // Create stub `op` binary returning unique canary secret
+    let stub_op = std.path.join(tmp_dir, "op-stub.sh")
+    let stub_script = "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then\n  case \"$2\" in\n    */username) printf 'alice@example.com' ;;\n    */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n    *) exit 1 ;;\n  esac\nelse\n  exit 1\nfi\n"
+    let toml_path = std.path.join(tmp_dir, "vault-allowlist.toml")
+    let toml_body = "[grants.staging]\nop_item = \"op://Dev/Staging User\"\nallowed_origins = [\"${base_url}\"]\nuser_selector = \"#username\"\npass_selector = \"#password\"\nsubmit_selector = \"#login-submit\"\n"
+
+    let setup_res = try {
+        try {
+            std.sys.write_text(stub_op, stub_script)?
+            std.sys.write_text(toml_path, toml_body)?
+        } catch {
+            e => fail berr("vault_setup", "failed writing temp vault fixture: ${e.path}")
+        }
+        set_path_mode(stub_op, 0o700u32)?
+        // 1. Test loose 0644 permissions -> MUST BE REFUSED!
+        set_path_mode(toml_path, 0o644u32)?
+        "ok"
+    }
+    if setup_res is .Err(e) {
+        return TortureCaseResult {
+            name: "zero_knowledge_1password_blind_login_and_auth_clone",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        }
+    }
+
+    let loose_refused = match try { load_vault_grant(toml_path, "staging")? } {
+        .Err(e) => e.code == "insecure_permissions",
+        .Ok(_) => false,
+    }
+
+    // Tighten to 0600
+    if try { set_path_mode(toml_path, 0o600u32)? } is .Err(e) {
+        return TortureCaseResult {
+            name: "zero_knowledge_1password_blind_login_and_auth_clone",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        }
+    }
+
+    // Build clean env with BVIEW_OP_BIN and BVIEW_VAULT_ALLOWLIST
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OP_BIN" && pair.0 != "BVIEW_VAULT_ALLOWLIST" && pair.0 != "BVIEW_OFF" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_OP_BIN=${stub_op}")
+    env_list.push("BVIEW_VAULT_ALLOWLIST=${toml_path}")
+
+    let all_output = std.bytes.Bytes.with_capacity(4096u64)
+
+    // Start dedicated daemon inheriting BVIEW_OP_BIN + BVIEW_VAULT_ALLOWLIST
+    let (up_code, up_out, up_err) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(up_out)
+    all_output.push_str(up_err)
+    if up_code != 0u8 {
+        return TortureCaseResult {
+            name: "zero_knowledge_1password_blind_login_and_auth_clone",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "daemon up failed: ${up_err}",
+        }
+    }
+
+    // 2. Wrong origin / redirect check (about:blank -> origin "null" != base_url)
+    let (_, o1, e1) = run_bview_cli(self_bin, ["open", "about:blank", "--session", "wrong-origin", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(o1)
+    all_output.push_str(e1)
+    let (wo_code, wo_out, wo_err) = run_bview_cli(self_bin, ["login", "--grant", "staging", "--session", "wrong-origin", "--config", toml_path.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(wo_out)
+    all_output.push_str(wo_err)
+    let wrong_origin_refused = wo_code != 0u8 && wo_out.contains("origin_not_allowed")
+
+    // 3. Allowed loopback login via CLI `bview login`
+    let (_, o2, e2) = run_bview_cli(self_bin, ["open", "${base_url}/auth-login", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(o2)
+    all_output.push_str(e2)
+    let (li_code, li_out, li_err) = run_bview_cli(self_bin, ["login", "--grant", "staging", "--session", "auth-src", "--config", toml_path.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(li_out)
+    all_output.push_str(li_err)
+    let cli_login_ok = li_code == 0u8 && li_out.contains("\"logged_in\":true") && li_out.contains("\"blind_locked\":true")
+
+    // Verify password exfil and cookie exfil are BLOCKED on blind_locked session
+    let (ev1_code, ev1_out, ev1_err) = run_bview_cli(self_bin, ["eval", "document.querySelector('#password').value", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(ev1_out)
+    all_output.push_str(ev1_err)
+    let (ev2_code, ev2_out, ev2_err) = run_bview_cli(self_bin, ["eval", "document.cookie", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(ev2_out)
+    all_output.push_str(ev2_err)
+    let eval_blocked = ev1_code != 0u8 && ev1_out.contains("blind_locked") && ev2_code != 0u8 && ev2_out.contains("blind_locked")
+
+    // Also inspect console, network, map to make sure zero canary bytes appear there
+    let (_, con_out, _) = run_bview_cli(self_bin, ["console", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, net_out, _) = run_bview_cli(self_bin, ["network", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, map_out, _) = run_bview_cli(self_bin, ["map", "--session", "auth-src", "--state-dir", state_dir.clone(), "--json"], env_list)
+    all_output.push_str(con_out)
+    all_output.push_str(net_out)
+    all_output.push_str(map_out)
+
+    // 4. Allowed loopback login via real stdio MCP `bview_login`
+    let mcp_login_ok = false
+    let mcp_cmd = std.sys.Command {
+        program: self_bin.clone(),
+        args: ["mcp", "--state-dir", state_dir.clone()],
+        cwd: "",
+        env: .Some(env_list.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000u64 * 1000000u64,
+    }
+    let mcp_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    if try { std.sys.spawn_io(mcp_cmd, mcp_opts)? } is .Ok(mch) {
+        let mreq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+        mreq.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_open\",\"arguments\":{\"url\":\"${base_url}/auth-login\",\"session_id\":\"mcp-auth\"}}}\n")
+        mreq.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_login\",\"arguments\":{\"grant\":\"staging\",\"session_id\":\"mcp-auth\",\"config\":${json_quote(toml_path)}}}}\n")
+        let mb = std.bytes.Bytes.with_capacity(mreq.len())
+        mb.push_str(mreq)
+        match try { mch.write_all(mb.view_of())? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        mch.close_stdin()
+        if try { std.sys.IoChild.close(move mch)? } is .Ok(mo) {
+            all_output.push_str(mo.stdout)
+            all_output.push_str(mo.stderr)
+            mcp_login_ok = mo.stdout.contains("\\\"logged_in\\\":true")
+        }
+    }
+
+    // 5. Pre-warm 5 parallel worker contexts, then run `bview auth-clone` and verify <25ms + 5/5 authenticated!
+    let workers: Vec<str> = ["w1", "w2", "w3", "w4", "w5"]
+    for wid in workers {
+        let (_, wo, we) = run_bview_cli(self_bin, ["open", "about:blank", "--session", wid.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+        all_output.push_str(wo)
+        all_output.push_str(we)
+    }
+
+    let (ac_code, ac_out, ac_err) = run_bview_cli(
+        self_bin,
+        ["auth-clone", "--from", "auth-src", "--to", "w1,w2,w3,w4,w5", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    all_output.push_str(ac_out)
+    all_output.push_str(ac_err)
+
+    let clone_elapsed_ms: u64 = 9999u64
+    let clone_ok = false
+    if ac_code == 0u8 {
+        if try { std.json.decode<AuthCloneReport>(ac_out.trim())? } is .Ok(crep) {
+            clone_elapsed_ms = crep.elapsed_ms
+            clone_ok = crep.ok && crep.cloned_to.len() == 5u64 && crep.cookie_count >= 1u64 && crep.elapsed_ms < 25u64
+        }
+    }
+
+    let workers_authed: u64 = 0u64
+    for wid in workers {
+        let (_, no, ne) = run_bview_cli(self_bin, ["nav", "${base_url}/auth-whoami", "--session", wid.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+        let (_, eo, ee) = run_bview_cli(
+            self_bin,
+            ["eval", "document.getElementById('whoami').textContent + '|' + document.getElementById('role').textContent", "--session", wid.clone(), "--state-dir", state_dir.clone(), "--json"],
+            env_list,
+        )
+        all_output.push_str(no)
+        all_output.push_str(ne)
+        all_output.push_str(eo)
+        all_output.push_str(ee)
+        if eo.contains("AUTH_OK:alice|admin") {
+            workers_authed = workers_authed + 1u64
+        }
+    }
+
+    let full_blob = std.text.from_utf8_lossy(all_output.view_of())
+    let zero_secret_leaks = !full_blob.contains("CANARY_SECRET_NEVER_LEAK_9911")
+        && !full_blob.contains("valid_session_tok_8842")
+
+    let elapsed = t.elapsed_ms()
+    let passed = loose_refused
+        && wrong_origin_refused
+        && cli_login_ok
+        && mcp_login_ok
+        && eval_blocked
+        && clone_ok
+        && workers_authed == 5u64
+        && zero_secret_leaks
+
+    let detail = if passed {
+        "0644 refused | wrong-origin refused | CLI+MCP blind login OK | eval blocked | auth-clone 5 workers in ${clone_elapsed_ms}ms (5/5 AUTH_OK) | 0 canary/cookie leaks"
+    } else {
+        "loose=${loose_refused} wrong_orig=${wrong_origin_refused} cli=${cli_login_ok} mcp=${mcp_login_ok} eval_blk=${eval_blocked} clone=${clone_ok}(${clone_elapsed_ms}ms) authed=${workers_authed}/5 zero_leaks=${zero_secret_leaks}"
+    }
+    TortureCaseResult {
+        name: "zero_knowledge_1password_blind_login_and_auth_clone",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+fn run_dir_fixture_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    root_dir: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 30u64)? } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !ready {
+            continue
+        }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        match move conn_res {
+            .Ok(conn) => {
+                let rx = std.bytes.Bytes.with_capacity(1024u64)
+                let rd = match try { poll_readable(conn, 500u64)? } {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if rd {
+                    match try { std.sys.Net.recv(conn, mut rx)? } {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                }
+                let req_str = std.text.from_utf8_lossy(rx.view_of())
+                let first = match req_str.lines().get_cloned(0u64) {
+                    .Some(l) => l,
+                    .None => "",
+                }
+                let parts = first.split(" ")
+                let target = if parts.len() >= 2u64 { parts[1].clone() } else { "/" }
+                let (fname, ctype) = if target == "/style.css" {
+                    ("style.css", "text/css; charset=utf-8")
+                } else {
+                    ("index.html", "text/html; charset=utf-8")
+                }
+                let full_p = std.path.join(root_dir, fname)
+                let body_opt: Option<str> = try { std.sys.Fs.read_text(full_p)? }
+                let body = body_opt ?? ""
+                send_http_response(conn, FixtureResp {
+                    status: "200 OK",
+                    content_type: ctype,
+                    extra_headers: "Cache-Control: no-store\r\n",
+                    body,
+                })
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+fn wait_watch_status(
+    status_path: str,
+    want_ok: bool,
+    min_run: u64,
+    timeout_ms: u64,
+) -> Option<WatchStatus> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        if fs_exists_ok(status_path) {
+            let txt_opt: Option<str> = try { std.sys.Fs.read_text(status_path)? }
+            if txt_opt is .Some(txt) {
+                if try { std.json.decode<WatchStatus>(txt.trim())? } is .Ok(ws) {
+                    if ws.run_count >= min_run && ws.ok == want_ok {
+                        return .Some(ws)
+                    }
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(30i64))
+    }
+    .None
+}
+
+// Check 10: Live `bview watch` visual regression -> pass -> CSS clip edit -> fail -> revert -> pass (0 orphans)
+fn check_10_live_watch_visual_regression() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-watch-test")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult {
+            name: "live_watch_visual_regression",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        },
+    }
+    let watch_dir = std.path.join(tmp_dir, "site")
+    let state_dir = std.path.join(tmp_dir, "state")
+    let status_file = std.path.join(tmp_dir, "watch_status.json")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+
+    let html_path = std.path.join(watch_dir, "index.html")
+    let css_path = std.path.join(watch_dir, "style.css")
+    let clean_html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1.0'><link rel='stylesheet' href='/style.css'></head><body><button id='watch-btn'>Deploy Production Cluster</button></body></html>"
+    let clean_css = "body{margin:0;padding:16px;font-family:sans-serif}#watch-btn{width:260px;height:36px;padding:6px 12px;}"
+    let broken_css = "body{margin:0;padding:16px;font-family:sans-serif}#watch-btn{width:42px;height:36px;padding:6px 12px;overflow:hidden;white-space:nowrap;}"
+
+    let mk_res = try {
+        std.sys.Fs.make_dir_all(watch_dir)?
+        std.sys.write_text(html_path, clean_html)?
+        std.sys.write_text(css_path, clean_css)?
+    }
+    if mk_res.is_err() {
+        return TortureCaseResult {
+            name: "live_watch_visual_regression",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "failed creating watch fixture site",
+        }
+    }
+
+    let listener_res = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    }
+    let listener = match move listener_res {
+        .Ok(fd) => move fd,
+        .Err(_) => return TortureCaseResult {
+            name: "live_watch_visual_regression",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "failed binding watch site listener",
+        },
+    }
+    let port: u16 = match try { std.sys.Net.local_port(listener)? } {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    let watch_url = "http://127.0.0.1:${port}/"
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return TortureCaseResult {
+                name: "live_watch_visual_regression",
+                passed: false,
+                elapsed_ms: t.elapsed_ms(),
+                detail: "self_path failed",
+            }
+        },
+    }
+
+    let stop_srv = std.sync.Atomic.new(false)
+    let init_pass = false
+    let flipped_fail = false
+    let flipped_pass = false
+    let fail_bugs: u64 = 0u64
+    let recheck_ms: u64 = 0u64
+
+    scope {
+        let srv_t = fork {
+            run_dir_fixture_server(listener, stop_srv, watch_dir)
+        }
+
+        let w_cmd = std.sys.Command {
+            program: self_bin,
+            args: [
+                "watch",
+                watch_url,
+                "--dir",
+                watch_dir.clone(),
+                "--viewports",
+                "iphone15",
+                "--status-file",
+                status_file.clone(),
+                "--debounce-ms",
+                "60",
+                "--state-dir",
+                state_dir.clone(),
+                "--json",
+            ],
+            cwd: "",
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0u64,
+        }
+        let w_opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        if try { std.sys.spawn_io(w_cmd, w_opts)? } is .Ok(wchild) {
+            if wait_watch_status(status_file, true, 1u64, 10000u64) is .Some(st1) {
+                init_pass = st1.ok && st1.bugs_count == 0u64
+                // Introduce clipped button via CSS edit
+                match try { std.sys.write_text(css_path, broken_css)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                if wait_watch_status(status_file, false, st1.run_count + 1u64, 8000u64) is .Some(st2) {
+                    flipped_fail = !st2.ok && st2.bugs_count >= 1u64
+                    fail_bugs = st2.bugs_count
+                    recheck_ms = st2.elapsed_ms
+                    // Revert CSS back to clean
+                    match try { std.sys.write_text(css_path, clean_css)? } {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    if wait_watch_status(status_file, true, st2.run_count + 1u64, 8000u64) is .Some(st3) {
+                        flipped_pass = st3.ok && st3.bugs_count == 0u64
+                    }
+                }
+            }
+            std.sys.IoChild.abort(move wchild)
+        }
+
+        stop_srv.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move srv_t)
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    let _ = stop_daemon(state_dir)
+    let no_daemon_left = load_daemon_state(state_dir).is_none()
+
+    let elapsed = t.elapsed_ms()
+    let passed = init_pass && flipped_fail && flipped_pass && no_daemon_left
+    let detail = if passed {
+        "initial ok=true -> CSS clip edit flipped ok=false (bugs=${fail_bugs}, recheck=${recheck_ms}ms) -> CSS revert flipped ok=true (0 orphans)"
+    } else {
+        "init_pass=${init_pass} flipped_fail=${flipped_fail}(bugs=${fail_bugs}) flipped_pass=${flipped_pass} clean=${no_daemon_left}"
+    }
+    TortureCaseResult {
+        name: "live_watch_visual_regression",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
     // Start pure-Blood loopback HTTP fixture server
@@ -930,6 +1861,10 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_4_interactive_flow_and_mcp(ws_url, base_url))
         cases.push(check_5_killswitch_and_secret_redaction(ws_url, base_url))
         cases.push(check_6_dogfood_mobile_toolbar_clip(ws_url, base_url))
+        cases.push(check_7_load_stress_50_users_and_circuit_breaker(ws_url, base_url))
+        cases.push(check_8_pure_blood_png_diff_and_crimson_annotate(ws_url, base_url))
+        cases.push(check_9_zero_knowledge_blind_login_and_auth_clone(base_url))
+        cases.push(check_10_live_watch_visual_regression())
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -946,7 +1881,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 6u64,
+        ok: passed == total && total == 10u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

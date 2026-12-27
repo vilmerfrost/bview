@@ -277,6 +277,10 @@ pub fn redact_text(s: str) -> str {
                 10u64
             } else if match_ci_at(lower, i, "session=") {
                 8u64
+            } else if match_ci_at(lower, i, "auth_token=") {
+                11u64
+            } else if match_ci_at(lower, i, "access_token=") {
+                13u64
             } else {
                 0u64
             }
@@ -410,6 +414,8 @@ pub struct CheckReport {
     pub compact_bytes: u64,
     pub bytes_saved_pct: f64,
     pub elapsed_ms: u64,
+    @std.Json(omit_empty)
+    pub annotated_path: str = "",
 }
 
 @derive(std.Json)
@@ -422,6 +428,7 @@ pub struct SessionInfo {
     pub console_count: u64,
     pub network_count: u64,
     pub last_used_ms: u64,
+    pub blind_locked: bool = false,
 }
 
 @derive(std.Json)
@@ -473,6 +480,11 @@ pub struct DaemonRequest {
     pub value: str,
     pub timeout_ms: u64,
     pub out_path: str,
+    pub annotate_path: str = "",
+    pub grant: str = "",
+    pub config_path: str = "",
+    pub from_session: str = "",
+    pub to_sessions: str = "",
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
@@ -489,6 +501,11 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         value: "",
         timeout_ms: 10000u64,
         out_path: "",
+        annotate_path: "",
+        grant: "",
+        config_path: "",
+        from_session: "",
+        to_sessions: "",
     }
 }
 

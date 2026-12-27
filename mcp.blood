@@ -3,9 +3,9 @@ namespace bview
 // Dedicated Stdio JSON-RPC 2.0 MCP Server (`bview mcp`)
 // Exposes: bview_check, bview_map, bview_open, bview_click, bview_fill,
 //          bview_wait, bview_console, bview_network, bview_sessions,
-//          bview_close, bview_doctor.
+//          bview_close, bview_doctor, bview_login, bview_auth_clone.
 
-const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_check","description":"Run deterministic geometry, layout, console, and network visual-QA bug check on a URL or session across one or more viewports.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string","description":"Comma-separated viewports, e.g. desktop,iphone15"},"viewport":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Extract ultra-compact interactive element map (-95% tokens) with integer refs for click/fill.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_open","description":"Open a URL in an isolated browser session (own cookies, localStorage, viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_click","description":"Click an element by ref integer from bview_map or CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"session_id":{"type":"string"}}}},{"name":"bview_fill","description":"Fill an input or textarea by ref integer or CSS selector.","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait for a CSS selector to become visible or wait N milliseconds.","inputSchema":{"type":"object","required":["target"],"properties":{"target":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Read redacted console messages and uncaught JS exceptions for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Read redacted network responses and load failures for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_sessions","description":"List active isolated browser sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close an isolated browser session and dispose its browser context.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Check headless Chrome detection, kill switch status, and pool state.","inputSchema":{"type":"object","properties":{}}}]}"#
+const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_check","description":"Run deterministic geometry, layout, console, and network visual-QA bug check on a URL or session across one or more viewports.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string","description":"Comma-separated viewports, e.g. desktop,iphone15"},"viewport":{"type":"string"},"annotate":{"type":"string","description":"Optional PNG output path for crimson-boxed bug screenshot"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Extract ultra-compact interactive element map (-95% tokens) with integer refs for click/fill.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_open","description":"Open a URL in an isolated browser session (own cookies, localStorage, viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_click","description":"Click an element by ref integer from bview_map or CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"session_id":{"type":"string"}}}},{"name":"bview_fill","description":"Fill an input or textarea by ref integer or CSS selector.","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait for a CSS selector to become visible or wait N milliseconds.","inputSchema":{"type":"object","required":["target"],"properties":{"target":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Read redacted console messages and uncaught JS exceptions for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Read redacted network responses and load failures for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_sessions","description":"List active isolated browser sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close an isolated browser session and dispose its browser context.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Check headless Chrome detection, kill switch status, and pool state.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_login","description":"Zero-knowledge 1Password blind login against an origin-locked 0600 local grant allowlist. Zero secret bytes ever reach the agent.","inputSchema":{"type":"object","required":["grant","session_id"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"config":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone authenticated cookies and localStorage purely in RAM via CDP from a source session to target worker sessions (<5ms, zero secrets exposed).","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string","description":"Comma-separated destination session IDs"}}}}]}"#
 
 fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
@@ -98,6 +98,7 @@ fn dispatch_mcp_tool(
         req.url = mcp_arg_str(args_opt, "url")
         req.viewport = mcp_arg_str(args_opt, "viewport")
         req.viewports = mcp_arg_str(args_opt, "viewports")
+        req.annotate_path = mcp_arg_str(args_opt, "annotate")
         if req.viewports.is_empty() && !req.url.is_empty() && req.viewport.is_empty() {
             req.viewports = "desktop"
         }
@@ -135,6 +136,14 @@ fn dispatch_mcp_tool(
         req.cmd = "sessions"
     } else if tool_name == "bview_close" {
         req.cmd = "close"
+    } else if tool_name == "bview_login" {
+        req.cmd = "login"
+        req.grant = mcp_arg_str(args_opt, "grant")
+        req.config_path = mcp_arg_str(args_opt, "config")
+    } else if tool_name == "bview_auth_clone" {
+        req.cmd = "auth-clone"
+        req.from_session = mcp_arg_str(args_opt, "from")
+        req.to_sessions = mcp_arg_str(args_opt, "to")
     } else {
         return ("{\"ok\":false,\"error\":\"unknown tool: ${tool_name}\"}", true)
     }
@@ -308,7 +317,7 @@ test "mcp protocol framing and kill switch bypass" {
         assert ping_opt is .Some(p) && p.contains("\"result\":{}")
 
         let list_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}", "/tmp/bview-unit")
-        assert list_opt is .Some(l) && l.contains("bview_check") && l.contains("bview_map") && l.contains("bview_close") && !l.contains("\n")
+        assert list_opt is .Some(l) && l.contains("bview_check") && l.contains("bview_map") && l.contains("bview_close") && l.contains("bview_login") && l.contains("bview_auth_clone") && !l.contains("\n")
 
         let bad_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nonexistent\"}", "/tmp/bview-unit")
         assert bad_opt is .Some(err) && err.contains("-32601")

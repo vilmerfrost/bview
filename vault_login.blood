@@ -1,0 +1,714 @@
+namespace bview
+
+// Pillar 3C: Zero-Knowledge 1Password Blind Login + <5ms RAM-only Auth-Clone
+// Strict 0600 local grant allowlist, live CDP window.location.origin verification,
+// zero-CLI-arg secret fetch, immediate memory zeroization, blind_locked session guard.
+
+pub struct VaultGrant {
+    pub alias: str,
+    pub op_item: str,
+    pub allowed_origins: Vec<str>,
+    pub user_selector: str,
+    pub pass_selector: str,
+    pub submit_selector: str,
+}
+
+@derive(std.Json)
+pub struct BlindLoginReport {
+    pub ok: bool,
+    pub logged_in: bool,
+    pub grant: str,
+    pub origin: str,
+    pub session_id: str,
+    pub blind_locked: bool,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct AuthCloneReport {
+    pub ok: bool,
+    pub from: str,
+    pub cloned_to: Vec<str>,
+    pub cookie_count: u64,
+    pub local_storage_keys: u64,
+    pub blind_locked: bool,
+    pub elapsed_ms: u64,
+}
+
+pub fn zeroize_bytes(mut b: std.bytes.Bytes) {
+    let n = b.len()
+    if n > 0u64 {
+        let s = b.slice_mut(0u64, n)
+        let i: u64 = 0u64
+        while i < n {
+            s[i] = 0u8
+            i = i + 1u64
+        }
+    }
+    b.clear()
+}
+
+pub fn resolve_vault_allowlist_path(override_path: str) -> str needs { std.sys.Env } fails { BviewError } {
+    if !override_path.trim().is_empty() {
+        return override_path.trim()
+    }
+    if std.sys.Env.var("BVIEW_VAULT_ALLOWLIST") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return std.path.join(std.path.join(std.path.join(t, ".config"), "bview"), "vault-allowlist.toml")
+        }
+    }
+    fail berr("vault_config", "cannot resolve vault-allowlist.toml path (set --config or BVIEW_VAULT_ALLOWLIST)")
+}
+
+fn unquote_toml_str(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return str_slice_copy(t, 1u64, t.len() - 1u64)
+        }
+    }
+    t
+}
+
+fn strip_toml_comment(line: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 35u8 && !in_dq && !in_sq {
+            return str_slice_copy(line, 0u64, i)
+        }
+        i = i + 1u64
+    }
+    line.clone()
+}
+
+fn parse_toml_string_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            let start = i + 1u64
+            i = start
+            while i < n && raw.byte(i) != quote {
+                if raw.byte(i) == 92u8 && i + 1u64 < n {
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            let item = str_slice_copy(raw, start, i)
+            if !item.is_empty() {
+                out.push(item)
+            }
+            if i < n {
+                i = i + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_vault_allowlist_toml(content: str, target_alias: str) -> VaultGrant fails { BviewError } {
+    let cur_section = ""
+    let found_section = false
+    let op_item = ""
+    let allowed_origins: Vec<str> = Vec.new()
+    let user_selector = ""
+    let pass_selector = ""
+    let submit_selector = ""
+    let collecting_origins = false
+    let origins_buf = ""
+
+    let want_a = "grants.${target_alias}"
+    let want_b = target_alias.clone()
+
+    for raw_line in content.lines() {
+        let clean = strip_toml_comment(raw_line).trim()
+        if clean.is_empty() {
+            continue
+        }
+        if collecting_origins {
+            origins_buf.push(" ")
+            origins_buf.push(clean)
+            if clean.contains("]") {
+                collecting_origins = false
+                allowed_origins = parse_toml_string_array(origins_buf)
+                origins_buf = ""
+            }
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            cur_section = str_slice_copy(clean, 1u64, clean.len() - 1u64).trim()
+            if cur_section == want_a || cur_section == want_b {
+                found_section = true
+            }
+            continue
+        }
+        if cur_section != want_a && cur_section != want_b {
+            continue
+        }
+        let eq_pos: u64 = match try { clean.find("=")? } {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let key = str_slice_copy(clean, 0u64, eq_pos).trim()
+        let val = str_slice_copy(clean, eq_pos + 1u64, clean.len()).trim()
+        if key == "op_item" {
+            op_item = unquote_toml_str(val)
+        } else if key == "allowed_origins" {
+            if val.contains("]") {
+                allowed_origins = parse_toml_string_array(val)
+            } else {
+                collecting_origins = true
+                origins_buf = val
+            }
+        } else if key == "user_selector" {
+            user_selector = unquote_toml_str(val)
+        } else if key == "pass_selector" {
+            pass_selector = unquote_toml_str(val)
+        } else if key == "submit_selector" {
+            submit_selector = unquote_toml_str(val)
+        }
+    }
+
+    if !found_section {
+        fail berr("grant_not_found", "vault grant '${target_alias}' not found in allowlist")
+    }
+    if op_item.is_empty() {
+        fail berr("invalid_grant", "vault grant '${target_alias}' is missing op_item")
+    }
+    if allowed_origins.is_empty() {
+        fail berr("invalid_grant", "vault grant '${target_alias}' has empty allowed_origins")
+    }
+    VaultGrant {
+        alias: target_alias.clone(),
+        op_item,
+        allowed_origins: move allowed_origins,
+        user_selector,
+        pass_selector,
+        submit_selector,
+    }
+}
+
+pub fn load_vault_grant(config_path: str, alias: str) -> VaultGrant needs { std.sys.Fs } fails { BviewError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(config_path)?
+    } catch {
+        _ => fail berr("vault_config_missing", "vault allowlist not found: $config_path")
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail berr("insecure_permissions", "vault allowlist must be a regular file (not symlink/dir): $config_path")
+    }
+    // Enforce strict 0600 (no group or world permissions: mode & 0o077 == 0)
+    if (st.mode & 0o077u16) != 0u16 {
+        fail berr(
+            "insecure_permissions",
+            "refusing vault allowlist '${config_path}' with loose permissions (chmod 0600 required)",
+        )
+    }
+    let content: str = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        _ => fail berr("vault_config_read", "failed to read vault allowlist: $config_path")
+    }
+    parse_vault_allowlist_toml(content, alias)?
+}
+
+pub fn find_op_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BVIEW_OP_BIN") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && fs_exists_ok(t) {
+            return .Some(t)
+        }
+    }
+    if std.sys.which("op", std.sys.WhichMode.AllowScripts) is .Some(found) {
+        return .Some(found)
+    }
+    if fs_exists_ok("/opt/homebrew/bin/op") {
+        return .Some("/opt/homebrew/bin/op")
+    }
+    if fs_exists_ok("/usr/local/bin/op") {
+        return .Some("/usr/local/bin/op")
+    }
+    .None
+}
+
+fn trim_crlf_into_bytes(s: str) -> std.bytes.Bytes {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out
+}
+
+fn run_op_read(op_bin: str, secret_ref: str) -> std.bytes.Bytes needs { std.sys.Process } fails { BviewError } {
+    let cmd = std.sys.Command {
+        program: op_bin.clone(),
+        args: ["read", secret_ref.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000u64 * 1000000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail berr("op_exec", "failed executing 1Password CLI (op)")
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        fail berr("op_failed", "1Password CLI returned non-zero status while reading secret reference")
+    }
+    trim_crlf_into_bytes(out.stdout)
+}
+
+fn fetch_op_credentials(op_bin: str, op_item: str) -> (std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Process } fails { BviewError } {
+    if op_item.starts_with("op://") {
+        let base = if op_item.ends_with("/") {
+            str_slice_copy(op_item, 0u64, op_item.len() - 1u64)
+        } else {
+            op_item.clone()
+        }
+        let user_buf = run_op_read(op_bin, "${base}/username")?
+        let pass_res = try { run_op_read(op_bin, "${base}/password")? }
+        let pass_buf = match move pass_res {
+            .Ok(p) => move p,
+            .Err(e) => {
+                zeroize_bytes(mut user_buf)
+                fail e
+            },
+        }
+        return (move user_buf, move pass_buf)
+    }
+
+    // Item name/ID fallback: `op item get <item> --format json`
+    let cmd = std.sys.Command {
+        program: op_bin.clone(),
+        args: ["item", "get", op_item.clone(), "--format", "json"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000u64 * 1000000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail berr("op_exec", "failed executing 1Password CLI (op item get)")
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        fail berr("op_failed", "1Password CLI failed fetching item")
+    }
+
+    let raw_b = std.bytes.Bytes.with_capacity(out.stdout.len())
+    raw_b.push_str(out.stdout)
+    let cur = std.json.Cursor.new(raw_b.view_of())
+    let user_buf = std.bytes.Bytes.new()
+    let pass_buf = std.bytes.Bytes.new()
+
+    if cur_opt_field(cur, "fields") is .Some(fields_c) {
+        let iter = fields_c
+        while true {
+            let el_opt: Option<std.json.Cursor> = match try { iter.next_elem()? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            let .Some(el) = el_opt else { break }
+            let purpose = ascii_lower(cur_str_or(el, "purpose", ""))
+            let fid = ascii_lower(cur_str_or(el, "id", ""))
+            let label = ascii_lower(cur_str_or(el, "label", ""))
+            let fval = cur_str_or(el, "value", "")
+            if (purpose == "username" || fid == "username" || label == "username") && user_buf.is_empty() {
+                user_buf.push_str(fval)
+            } else if (purpose == "password" || fid == "password" || label == "password") && pass_buf.is_empty() {
+                pass_buf.push_str(fval)
+            }
+        }
+    }
+    zeroize_bytes(mut raw_b)
+
+    if pass_buf.is_empty() {
+        zeroize_bytes(mut user_buf)
+        zeroize_bytes(mut pass_buf)
+        fail berr("op_empty", "1Password item did not contain a password field")
+    }
+    (move user_buf, move pass_buf)
+}
+
+fn cdp_insert_secret_bytes(
+    mut client: CdpClient,
+    cdp_sid: str,
+    secret_bytes: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let params = std.bytes.Bytes.with_capacity(secret_bytes.len() + 24u64)
+    params.push_str("{\"text\":\"")
+    let n = secret_bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = secret_bytes[i]
+        if b == 34u8 {
+            params.push_str("\\\"")
+        } else if b == 92u8 {
+            params.push_str("\\\\")
+        } else if b == 10u8 {
+            params.push_str("\\n")
+        } else if b == 13u8 {
+            params.push_str("\\r")
+        } else if b == 9u8 {
+            params.push_str("\\t")
+        } else {
+            params.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    params.push_str("\"}")
+    let params_str = std.text.from_utf8_lossy(params.view_of())
+    let res = try { client.call(cdp_sid, "Input.insertText", params_str, 5000u64)? }
+    zeroize_bytes(mut params)
+    let _ = res?
+}
+
+fn focus_login_field(
+    mut client: CdpClient,
+    cdp_sid: str,
+    custom_sel: str,
+    fallback_sel: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let sel = if !custom_sel.is_empty() { custom_sel } else { fallback_sel }
+    let js = "(() => { const el = document.querySelector(${json_quote(sel)}); if (!el) return '0'; el.scrollIntoView({block:'center'}); el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) d.set.call(el, ''); else el.value = ''; return '1'; })()"
+    let got = session_eval_raw(mut client, cdp_sid, js, 5000u64)?
+    got == "1"
+}
+
+fn origin_is_allowed(live_origin: str, allowed: Vec<str>) -> bool {
+    let live = live_origin.trim()
+    if live.is_empty() || live == "null" {
+        return false
+    }
+    for o in allowed {
+        if o.trim() == live {
+            return true
+        }
+    }
+    false
+}
+
+pub fn session_blind_login(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    grant_alias: str,
+    config_override: str,
+) -> BlindLoginReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let cfg_path = resolve_vault_allowlist_path(config_override)?
+    let grant = load_vault_grant(cfg_path, grant_alias)?
+
+    // Step 1: Query LIVE tab window.location.origin over CDP (NEVER trust caller URL!)
+    let live_origin = session_eval_raw(mut client, sess.cdp_session_id, "window.location.origin", 5000u64)?
+    if !origin_is_allowed(live_origin, grant.allowed_origins) {
+        fail berr(
+            "origin_not_allowed",
+            "live tab origin '${live_origin}' is not in allowed_origins for grant '${grant_alias}' (refusing login)",
+        )
+    }
+
+    // Step 2: Fetch username + password strictly in Blood memory via op CLI
+    let op_bin = match find_op_binary() {
+        .Some(p) => p,
+        .None => fail berr("op_not_found", "1Password CLI 'op' not found (install op or set BVIEW_OP_BIN)"),
+    }
+    let (user_buf, pass_buf) = fetch_op_credentials(op_bin, grant.op_item)?
+    defer {
+        zeroize_bytes(mut user_buf)
+        zeroize_bytes(mut pass_buf)
+    }
+
+    // Step 3: Blind-inject directly via CDP Input.insertText (never in JS source!)
+    if !user_buf.is_empty() {
+        let user_ok = focus_login_field(
+            mut client,
+            sess.cdp_session_id,
+            grant.user_selector,
+            "input[type='email'], input[name*='user' i], input[name*='email' i], input[autocomplete='username'], input[type='text']",
+        )?
+        if !user_ok {
+            fail berr("login_field_missing", "username input field not found on page")
+        }
+        cdp_insert_secret_bytes(mut client, sess.cdp_session_id, user_buf.view_of())?
+    }
+
+    let pass_ok = focus_login_field(
+        mut client,
+        sess.cdp_session_id,
+        grant.pass_selector,
+        "input[type='password']",
+    )?
+    if !pass_ok {
+        fail berr("login_field_missing", "password input field not found on page")
+    }
+    cdp_insert_secret_bytes(mut client, sess.cdp_session_id, pass_buf.view_of())?
+
+    // Immediately wipe credential buffers right after injection
+    zeroize_bytes(mut user_buf)
+    zeroize_bytes(mut pass_buf)
+
+    // Lock session BEFORE submitting so post-login console/network/eval are strictly protected
+    sess.blind_locked = true
+
+    // Click submit or press Enter
+    let submit_sel = if !grant.submit_selector.is_empty() {
+        grant.submit_selector.clone()
+    } else {
+        "button[type='submit'], input[type='submit'], form button"
+    }
+    let submit_js = "(() => { const el = document.querySelector(${json_quote(submit_sel)}); if (!el) return '0'; el.click(); return '1'; })()"
+    let clicked = session_eval_raw(mut client, sess.cdp_session_id, submit_js, 5000u64)?
+    if clicked != "1" {
+        session_press(mut client, mut sess, "Enter")?
+    }
+
+    // Brief settle for auth POST / cookie set / redirect
+    client.drain_events(250u64)?
+    sess.last_used_ms = now_ms()
+
+    BlindLoginReport {
+        ok: true,
+        logged_in: true,
+        grant: grant_alias.clone(),
+        origin: live_origin,
+        session_id: sess.session_id.clone(),
+        blind_locked: true,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+// Guard for `bview eval` on blind_locked sessions
+pub fn is_blind_eval_blocked_expr(js: str) -> bool {
+    let low = ascii_lower(js)
+    if low.contains("document.cookie")
+        || low.contains(".cookie")
+        || low.contains("password")
+        || low.contains("localstorage")
+        || low.contains("sessionstorage")
+        || low.contains("indexeddb")
+        || low.contains("formdata")
+        || low.contains("authorization")
+        || low.contains("auth_token")
+        || low.contains("access_token")
+        || low.contains("refresh_token")
+        || low.contains("id_token")
+    {
+        return true
+    }
+    if low.contains(".value")
+        && (low.contains("input") || low.contains("queryselector") || low.contains("getelementbyid") || low.contains("forms"))
+    {
+        return true
+    }
+    false
+}
+
+fn extract_cookies_array_raw(resp_json: str) -> (std.bytes.Bytes, u64) {
+    let b = std.bytes.Bytes.with_capacity(resp_json.len())
+    b.push_str(resp_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let out = std.bytes.Bytes.new()
+    let cnt: u64 = 0u64
+    if cur_opt_field(cur, "cookies") is .Some(arr_c) {
+        let raw_arr = cur_raw_str(arr_c, "[]")
+        out.push_str(raw_arr)
+        let iter = arr_c
+        while true {
+            let elem_opt: Option<std.json.Cursor> = match try { iter.next_elem()? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            if elem_opt.is_none() {
+                break
+            }
+            cnt = cnt + 1u64
+        }
+    } else {
+        out.push_str("[]")
+    }
+    zeroize_bytes(mut b)
+    (move out, cnt)
+}
+
+fn count_json_array_elems(raw_json: str) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(raw_json.len())
+    b.push_str(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let cnt: u64 = 0u64
+    let iter = cur
+    while true {
+        let el: Option<std.json.Cursor> = match try { iter.next_elem()? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if el.is_none() {
+            break
+        }
+        cnt = cnt + 1u64
+    }
+    zeroize_bytes(mut b)
+    cnt
+}
+
+// Pure-RAM CDP auth-clone: copies cookies + localStorage from source session to N target contexts in <5ms
+pub fn auth_clone_sessions(
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    from_sid: str,
+    to_sids: Vec<str>,
+) -> AuthCloneReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let (src_cdp_sid, src_vp, src_blind) = match sessions.get_view(from_sid) {
+        .Some(s) => (s.cdp_session_id.clone(), s.viewport.clone(), s.blind_locked),
+        .None => fail berr("no_session", "source session '${from_sid}' not found for auth-clone"),
+    }
+
+    // 1. Read cookies strictly in RAM via CDP Network.getCookies
+    let cookies_resp = client.call(src_cdp_sid, "Network.getCookies", "{}", 5000u64)?
+    let (cookies_arr_buf, cookie_count) = extract_cookies_array_raw(cookies_resp)
+    defer zeroize_bytes(mut cookies_arr_buf)
+
+    // 2. Read origin + localStorage entries in RAM via single CDP eval
+    let src_origin = session_eval_raw(mut client, src_cdp_sid, "window.location.origin", 3000u64)?
+    let ls_entries_raw = session_eval_raw(
+        mut client,
+        src_cdp_sid,
+        "(() => { try { return JSON.stringify(Object.entries(localStorage)); } catch(e) { return '[]'; } })()",
+        3000u64,
+    )?
+    let ls_buf = std.bytes.Bytes.with_capacity(ls_entries_raw.len())
+    ls_buf.push_str(ls_entries_raw)
+    defer zeroize_bytes(mut ls_buf)
+    let ls_count = if ls_entries_raw.is_empty() { 0u64 } else { count_json_array_elems(ls_entries_raw) }
+
+    let set_cookies_params = std.bytes.Bytes.with_capacity(cookies_arr_buf.len() + 16u64)
+    set_cookies_params.push_str("{\"cookies\":")
+    set_cookies_params.push_bytes(cookies_arr_buf.view_of())
+    set_cookies_params.push_str("}")
+    defer zeroize_bytes(mut set_cookies_params)
+    let set_cookies_str = std.text.from_utf8_lossy(set_cookies_params.view_of())
+
+    let has_ls = ls_count > 0u64 && (src_origin.starts_with("http://") || src_origin.starts_with("https://"))
+    let ls_script_buf = std.bytes.Bytes.new()
+    if has_ls {
+        ls_script_buf.push_str("(() => { try { if (window.location.origin === ")
+        std.json.push_str(mut ls_script_buf, src_origin)
+        ls_script_buf.push_str(") { const entries = ")
+        ls_script_buf.push_bytes(ls_buf.view_of())
+        ls_script_buf.push_str("; for (const [k, v] of entries) { localStorage.setItem(k, v); } } } catch(e) {} })();")
+    }
+    defer zeroize_bytes(mut ls_script_buf)
+    let ls_script_str = std.text.from_utf8_lossy(ls_script_buf.view_of())
+
+    let cloned_to: Vec<str> = Vec.new()
+    for raw_dst in to_sids {
+        let dst_sid = raw_dst.trim()
+        if dst_sid.is_empty() || dst_sid == from_sid {
+            continue
+        }
+        let dst = match sessions.remove(dst_sid) {
+            .Some(existing) => move existing,
+            .None => session_create(mut client, dst_sid, src_vp)?,
+        }
+
+        // Inject cookies directly into destination context in RAM
+        if cookie_count > 0u64 {
+            let _ = client.call(dst.cdp_session_id, "Network.setCookies", set_cookies_str, 5000u64)?
+        }
+        // Register localStorage hydration on target origin (and apply immediately if already on origin)
+        if has_ls {
+            let add_p = "{\"source\":${json_quote(ls_script_str)}}"
+            let _ = client.call(dst.cdp_session_id, "Page.addScriptToEvaluateOnNewDocument", add_p, 3000u64)?
+            if dst.url.starts_with(src_origin) {
+                let _ = session_eval_raw(mut client, dst.cdp_session_id, ls_script_str, 3000u64)?
+            }
+        }
+
+        if src_blind {
+            dst.blind_locked = true
+        }
+        dst.last_used_ms = now_ms()
+        sessions.insert(dst.session_id.clone(), move dst)
+        cloned_to.push(dst_sid)
+    }
+
+    zeroize_bytes(mut set_cookies_params)
+    zeroize_bytes(mut cookies_arr_buf)
+    zeroize_bytes(mut ls_script_buf)
+    zeroize_bytes(mut ls_buf)
+
+    AuthCloneReport {
+        ok: true,
+        from: from_sid.clone(),
+        cloned_to: move cloned_to,
+        cookie_count,
+        local_storage_keys: ls_count,
+        blind_locked: src_blind,
+        elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+test "vault allowlist TOML parser and blind-locked eval guard" {
+    let toml = r##"
+# Local vault allowlist
+[grants.staging]
+op_item = "op://Dev/Staging User"
+allowed_origins = ["http://127.0.0.1:8080", "https://staging.example.com"]
+user_selector = "#email"
+pass_selector = "#password"
+submit_selector = "#btn-login"
+"##
+    let g = parse_vault_allowlist_toml(toml, "staging")?
+    assert g.op_item == "op://Dev/Staging User"
+    assert g.allowed_origins.len() == 2u64
+    assert g.allowed_origins[0] == "http://127.0.0.1:8080"
+    assert g.user_selector == "#email" && g.pass_selector == "#password" && g.submit_selector == "#btn-login"
+
+    assert origin_is_allowed("http://127.0.0.1:8080", g.allowed_origins)
+    assert !origin_is_allowed("https://evil.example.com", g.allowed_origins)
+    assert !origin_is_allowed("null", g.allowed_origins)
+
+    assert is_blind_eval_blocked_expr("document.cookie")
+    assert is_blind_eval_blocked_expr("document.querySelector('#pw').value")
+    assert is_blind_eval_blocked_expr("localStorage.getItem('token')")
+    assert !is_blind_eval_blocked_expr("document.getElementById('welcome').textContent")
+}

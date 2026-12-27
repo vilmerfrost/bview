@@ -11,6 +11,7 @@ pub struct BrowserSession {
     pub viewport: ViewportSpec,
     pub last_used_ms: u64,
     pub refs: Vec<MapElement>,
+    pub blind_locked: bool,
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -69,6 +70,7 @@ pub fn session_create(
         viewport: vp.clone(),
         last_used_ms: now_ms(),
         refs: Vec.new(),
+        blind_locked: false,
     }
     session_set_viewport(mut client, mut sess, vp)?
     sess
@@ -171,6 +173,7 @@ pub fn session_check(
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
         elapsed_ms: elapsed,
+        annotated_path: "",
     }
     let encoded_len = std.json.encode(report).len()
     let saved_pct: f64 = if raw_dom_bytes > 0u64 && encoded_len < raw_dom_bytes {
@@ -183,6 +186,25 @@ pub fn session_check(
     report.compact_bytes = encoded_len
     report.bytes_saved_pct = saved_pct
     sess.last_used_ms = now_ms()
+    report
+}
+
+pub fn session_check_annotated(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    annotate_path: str,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let report = session_check(mut client, mut sess)?
+    if !annotate_path.is_empty() {
+        let raw_png = session_capture_png_bytes(mut client, mut sess)?
+        let annotated = annotate_bugs_png(raw_png.view_of(), report.bugs, sess.viewport)?
+        try {
+            std.sys.Fs.write(annotate_path, annotated)?
+        } catch {
+            e => fail berr("annotate_write", "failed to write annotated PNG: ${e.path}")
+        }
+        report.annotated_path = annotate_path.clone()
+    }
     report
 }
 
@@ -214,6 +236,48 @@ fn check_single_viewport_isolated(
         .Ok(r) => move r,
         .Err(e) => fail e,
     }
+}
+
+pub fn run_check_multi_viewport_annotated(
+    ws_url: str,
+    url: str,
+    viewports: Vec<ViewportSpec>,
+    timeout_ms: u64,
+    annotate_path: str,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let report = run_check_multi_viewport(ws_url, url, viewports, timeout_ms)?
+    if !annotate_path.is_empty() && !viewports.is_empty() {
+        // Pick first viewport that has bugs (or first viewport overall) for annotated bug screenshot
+        let chosen_vp = viewports[0].clone()
+        for vp in viewports {
+            let has_vp_bug = for b in report.bugs {
+                if b.viewport == vp.name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_vp_bug {
+                chosen_vp = vp.clone()
+                break
+            }
+        }
+        let vp_bugs: Vec<Bug> = Vec.new()
+        for b in report.bugs {
+            if b.viewport == chosen_vp.name {
+                vp_bugs.push(b.clone())
+            }
+        }
+        let raw_png = capture_url_png_bytes(ws_url, url, chosen_vp, timeout_ms)?
+        let annotated = annotate_bugs_png(raw_png.view_of(), vp_bugs, chosen_vp)?
+        try {
+            std.sys.Fs.write(annotate_path, annotated)?
+        } catch {
+            e => fail berr("annotate_write", "failed to write annotated PNG: ${e.path}")
+        }
+        report.annotated_path = annotate_path.clone()
+    }
+    report
 }
 
 pub fn run_check_multi_viewport(
@@ -265,6 +329,7 @@ pub fn run_check_multi_viewport(
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
         elapsed_ms: elapsed,
+        annotated_path: "",
     }
     let encoded_len = std.json.encode(merged).len()
     let saved_pct: f64 = if max_raw_bytes > 0u64 && encoded_len < max_raw_bytes {
@@ -416,16 +481,28 @@ pub fn session_eval(
     js: str,
     timeout_ms: u64,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if sess.blind_locked {
+        if is_blind_eval_blocked_expr(js) {
+            fail berr("blind_locked", "eval blocked on blind-locked session: cannot access passwords, cookies, or auth storage")
+        }
+        // Runtime defense-in-depth wrapper prevents obfuscated exfil of password inputs or cookies
+        let guarded_js = "(() => { const __r = (${js}); const __s = __r === undefined || __r === null ? '' : String(__r); const __ck = document.cookie || ''; if (__ck && __s.includes(__ck)) return '__BVIEW_BLIND_BLOCKED__'; const __pws = document.querySelectorAll('input[type=\"password\"]'); for (const __p of __pws) { if (__p.value && __p.value.length > 0 && __s.includes(__p.value)) return '__BVIEW_BLIND_BLOCKED__'; } return __s; })()"
+        let out = session_eval_raw(mut client, sess.cdp_session_id, guarded_js, timeout_ms)?
+        if out == "__BVIEW_BLIND_BLOCKED__" {
+            fail berr("blind_locked", "eval result blocked on blind-locked session (matched secret or cookie)")
+        }
+        sess.last_used_ms = now_ms()
+        return redact_text(out)
+    }
     let out = session_eval_raw(mut client, sess.cdp_session_id, js, timeout_ms)?
     sess.last_used_ms = now_ms()
     redact_text(out)
 }
 
-pub fn session_screenshot(
+pub fn session_capture_png_bytes(
     mut client: CdpClient,
     mut sess: BrowserSession,
-    out_path: str,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BviewError } {
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let res = client.call(sess.cdp_session_id, "Page.captureScreenshot", "{\"format\":\"png\"}", 10000u64)?
     let b64 = match json_get_str_field(res, "data") {
         .Some(d) => d,
@@ -438,12 +515,21 @@ pub fn session_screenshot(
     } catch {
         _ => fail berr("screenshot_b64", "failed to decode PNG base64")
     }
+    sess.last_used_ms = now_ms()
+    png_bytes
+}
+
+pub fn session_screenshot(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    out_path: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BviewError } {
+    let png_bytes = session_capture_png_bytes(mut client, mut sess)?
     let n = png_bytes.len()
     try {
         std.sys.Fs.write(out_path, png_bytes)?
     } catch {
         e => fail berr("screenshot_write", "failed to write screenshot: ${e.path}")
     }
-    sess.last_used_ms = now_ms()
     n
 }

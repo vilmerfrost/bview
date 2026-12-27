@@ -11,7 +11,7 @@ Usage:
   bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--json]
   bview nav <url> [--session ID] [--json]
   bview map [<url>] [--session ID] [--viewport ...] [--json]
-  bview check [<url>] [--session ID] [--viewport ...] [--viewports desktop,iphone15] [--json]
+  bview check [<url>] [--session ID] [--viewport ...] [--viewports desktop,iphone15] [--annotate out.png] [--json]
   bview click <selector> | --ref <N> [--session ID] [--json]
   bview fill (<selector> | --ref <N>) <value> [--session ID] [--json]
   bview type <text> [--session ID] [--json]
@@ -21,6 +21,11 @@ Usage:
   bview console [--session ID] [--json]
   bview network [--session ID] [--json]
   bview screenshot <out.png> [--session ID] [--viewport ...] [--json]
+  bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--json]
+  bview load <url> [--users N] [--duration-ms N] [--mode http|browser] [--max-error-pct N] [--confirm-remote] [--timeout-ms N] [--json]
+  bview login --grant <alias> --session <id> [--config PATH] [--json]
+  bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]
+  bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]
   bview sessions [--json]
   bview close <session_id> [--json]
   bview torture-check [--all] [--json]
@@ -31,6 +36,8 @@ Environment:
   BVIEW_CHROME_BIN=PATH  Override Chrome/Chromium binary path
   BVIEW_STATE_DIR=DIR    Override pool state directory
   BVIEW_SESSION_TTL_SEC  Idle context auto-reap TTL in seconds (default 300)
+  BVIEW_VAULT_ALLOWLIST  Override 0600 vault-allowlist.toml path for blind login
+  BVIEW_OP_BIN=PATH      Override 1Password CLI (`op`) binary path
 "#
 
 struct ParsedArgs {
@@ -44,6 +51,23 @@ struct ParsedArgs {
     by_ref: bool,
     timeout_ms: u64,
     state_dir: str,
+    // Slice 3 flags
+    users: u64,
+    duration_ms: u64,
+    mode: str,
+    max_error_pct: u64,
+    confirm_remote: bool,
+    out_path: str,
+    threshold: u64,
+    annotate_path: str,
+    grant: str,
+    config_path: str,
+    from_session: str,
+    to_sessions: str,
+    watch_dir: str,
+    status_file: str,
+    debounce_ms: u64,
+    once: bool,
 }
 
 fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { BviewError } {
@@ -58,6 +82,22 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         by_ref: false,
         timeout_ms: 10000u64,
         state_dir: default_state.clone(),
+        users: 10u64,
+        duration_ms: 2000u64,
+        mode: "http",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        out_path: "",
+        threshold: 10u64,
+        annotate_path: "",
+        grant: "",
+        config_path: "",
+        from_session: "",
+        to_sessions: "",
+        watch_dir: "",
+        status_file: "watch_status.json",
+        debounce_ms: 150u64,
+        once: false,
     }
     let n = raw.len()
     let i: u64 = 0u64
@@ -66,8 +106,11 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         if a == "--json" {
             pa.json_out = true
         } else if a == "--all" {
-            // Accepted for torture-check --all
             ()
+        } else if a == "--confirm-remote" {
+            pa.confirm_remote = true
+        } else if a == "--once" {
+            pa.once = true
         } else if a == "--session" && i + 1u64 < n {
             i = i + 1u64
             pa.session_id = raw[i].clone()
@@ -97,6 +140,63 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         } else if a == "--state-dir" && i + 1u64 < n {
             i = i + 1u64
             pa.state_dir = raw[i].clone()
+        } else if a == "--users" && i + 1u64 < n {
+            i = i + 1u64
+            let u: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_users", "invalid --users value: ${raw[i]}")
+            }
+            pa.users = u
+        } else if a == "--duration-ms" && i + 1u64 < n {
+            i = i + 1u64
+            let d: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_duration", "invalid --duration-ms value: ${raw[i]}")
+            }
+            pa.duration_ms = d
+        } else if a == "--mode" && i + 1u64 < n {
+            i = i + 1u64
+            pa.mode = ascii_lower(raw[i].trim())
+        } else if a == "--max-error-pct" && i + 1u64 < n {
+            i = i + 1u64
+            let m: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_max_error_pct", "invalid --max-error-pct value: ${raw[i]}")
+            }
+            pa.max_error_pct = m
+        } else if a == "--out" && i + 1u64 < n {
+            i = i + 1u64
+            pa.out_path = raw[i].clone()
+        } else if a == "--threshold" && i + 1u64 < n {
+            i = i + 1u64
+            let th: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_threshold", "invalid --threshold value: ${raw[i]}")
+            }
+            pa.threshold = th
+        } else if a == "--annotate" && i + 1u64 < n {
+            i = i + 1u64
+            pa.annotate_path = raw[i].clone()
+        } else if a == "--grant" && i + 1u64 < n {
+            i = i + 1u64
+            pa.grant = raw[i].clone()
+        } else if a == "--config" && i + 1u64 < n {
+            i = i + 1u64
+            pa.config_path = raw[i].clone()
+        } else if a == "--from" && i + 1u64 < n {
+            i = i + 1u64
+            pa.from_session = raw[i].clone()
+        } else if a == "--to" && i + 1u64 < n {
+            i = i + 1u64
+            pa.to_sessions = raw[i].clone()
+        } else if a == "--dir" && i + 1u64 < n {
+            i = i + 1u64
+            pa.watch_dir = raw[i].clone()
+        } else if a == "--status-file" && i + 1u64 < n {
+            i = i + 1u64
+            pa.status_file = raw[i].clone()
+        } else if a == "--debounce-ms" && i + 1u64 < n {
+            i = i + 1u64
+            let db: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_debounce", "invalid --debounce-ms value: ${raw[i]}")
+            }
+            pa.debounce_ms = db
         } else if pa.cmd.is_empty() {
             pa.cmd = a.clone()
         } else {
@@ -146,7 +246,7 @@ fn format_torture_human(rep: TortureReport) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let cmd = pa.cmd
     if cmd.is_empty() || cmd == "--help" || cmd == "-h" || cmd == "help" {
         out_println(USAGE)
@@ -200,6 +300,170 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 }
                 if rep.ok { 0u8 } else { 1u8 }
             },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    if cmd == "load" {
+        if pa.pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview load <url> [--users N] [--duration-ms N] [--mode http|browser] [--max-error-pct N] [--confirm-remote]")
+            return 2u8
+        }
+        let load_opts = LoadOptions {
+            url: pa.pos[0].clone(),
+            users: pa.users,
+            duration_ms: pa.duration_ms,
+            mode: if pa.mode.is_empty() { "http" } else { pa.mode.clone() },
+            max_error_pct: pa.max_error_pct,
+            confirm_remote: pa.confirm_remote,
+            timeout_ms: if pa.timeout_ms == 10000u64 { 3000u64 } else { pa.timeout_ms },
+        }
+        let rep_res: Result<LoadReport, BviewError> = if load_opts.mode == "browser" {
+            let safe_res = try { enforce_load_safety(load_opts.url, load_opts.confirm_remote)? }
+            match move safe_res {
+                .Err(e) => .Err(e),
+                .Ok(_) => {
+                    let st_res = try { ensure_daemon_running(pa.state_dir)? }
+                    match move st_res {
+                        .Ok(st) => try { run_load_browser(load_opts, st.ws_url)? },
+                        .Err(e) => .Err(e),
+                    }
+                },
+            }
+        } else if load_opts.mode == "http" {
+            try { run_load_http(load_opts)? }
+        } else {
+            .Err(berr("invalid_mode", "unknown --mode '${load_opts.mode}' (expected http or browser)"))
+        }
+        return match move rep_res {
+            .Ok(rep) => {
+                if pa.json_out {
+                    out_println(std.json.encode(rep))
+                } else {
+                    let tag = if rep.ok { "PASS" } else if rep.circuit_tripped { "TRIPPED" } else { "FAIL" }
+                    out_println("bview load [${tag}] mode=${rep.mode} users=${rep.users} reqs=${rep.total_requests} rps=${rep.req_per_sec} 2xx=${rep.status_2xx} 5xx=${rep.status_5xx} to=${rep.timeouts} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms p99=${rep.p99_ms}ms max=${rep.max_ms}ms tripped=${rep.circuit_tripped}")
+                }
+                if rep.ok { 0u8 } else { 1u8 }
+            },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    if cmd == "diff" {
+        if pa.pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--json]")
+            return 2u8
+        }
+        let vp_res = try { parse_viewport(pa.viewport)? }
+        let vp = match move vp_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                return 2u8
+            },
+        }
+        let need_chrome = looks_like_url(pa.pos[0]) || looks_like_url(pa.pos[1])
+        let ws_opt: Option<str> = if need_chrome {
+            match try { ensure_daemon_running(pa.state_dir)? } {
+                .Ok(st) => .Some(st.ws_url),
+                .Err(e) => {
+                    if pa.json_out {
+                        out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                    } else {
+                        std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    }
+                    return 1u8
+                },
+            }
+        } else {
+            .None
+        }
+        let diff_res = try {
+            run_png_diff(pa.pos[0], pa.pos[1], pa.out_path, vp, pa.threshold, ws_opt, pa.timeout_ms)?
+        }
+        return match move diff_res {
+            .Ok(rep) => {
+                if pa.json_out {
+                    out_println(std.json.encode(rep))
+                } else {
+                    let tag = if rep.ok { "MATCH" } else { "DIFF" }
+                    out_println("bview diff [${tag}] ${rep.diff_pixels}/${rep.total_pixels} px (${rep.diff_pct}%) regions=${rep.regions.len()} (${rep.elapsed_ms}ms)")
+                }
+                if rep.ok { 0u8 } else { 1u8 }
+            },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    if cmd == "watch" {
+        if pa.pos.is_empty() || pa.watch_dir.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]")
+            return 2u8
+        }
+        let vp_csv = if !pa.viewports.is_empty() {
+            pa.viewports.clone()
+        } else if !pa.viewport.is_empty() {
+            pa.viewport.clone()
+        } else {
+            "desktop,iphone15"
+        }
+        let vps_res = try { parse_viewports(vp_csv)? }
+        let vps = match move vps_res {
+            .Ok(v) => move v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                return 2u8
+            },
+        }
+        let st_res = try { ensure_daemon_running(pa.state_dir)? }
+        let st = match move st_res {
+            .Ok(s) => move s,
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                return 1u8
+            },
+        }
+        let w_opts = WatchOptions {
+            url: pa.pos[0].clone(),
+            watch_dir: pa.watch_dir.clone(),
+            viewports: move vps,
+            status_file: pa.status_file.clone(),
+            debounce_ms: pa.debounce_ms,
+            once: pa.once,
+            json_out: pa.json_out,
+            ws_url: st.ws_url.clone(),
+            timeout_ms: pa.timeout_ms,
+        }
+        let w_res = try {
+            run_watch_loop(w_opts)?
+        }
+        return match move w_res {
+            .Ok(code) => code,
             .Err(e) => {
                 if pa.json_out {
                     out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
@@ -307,6 +571,11 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     req.ref_id = pa.ref_id
     req.by_ref = pa.by_ref
     req.timeout_ms = pa.timeout_ms
+    req.annotate_path = pa.annotate_path.clone()
+    req.grant = pa.grant.clone()
+    req.config_path = pa.config_path.clone()
+    req.from_session = pa.from_session.clone()
+    req.to_sessions = pa.to_sessions.clone()
 
     if cmd == "open" || cmd == "nav" {
         if pa.pos.is_empty() {
@@ -366,6 +635,16 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             return 2u8
         }
         req.out_path = pa.pos[0].clone()
+    } else if cmd == "login" {
+        if req.grant.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview login --grant <alias> --session <id> [--config PATH] [--json]")
+            return 2u8
+        }
+    } else if cmd == "auth-clone" {
+        if req.from_session.is_empty() || req.to_sessions.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]")
+            return 2u8
+        }
     } else if cmd == "close" {
         if !pa.pos.is_empty() {
             req.session_id = pa.pos[0].clone()

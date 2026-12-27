@@ -81,7 +81,7 @@ fn handle_daemon_request(
     st: DaemonState,
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
-) -> (DaemonResponse, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) -> (DaemonResponse, bool) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     if req.token != st.token {
         return (daemon_err("unauthorized", "invalid daemon auth token"), false)
     }
@@ -122,6 +122,7 @@ fn handle_daemon_request(
                     console_count: c_cnt,
                     network_count: n_cnt,
                     last_used_ms: s.last_used_ms,
+                    blind_locked: s.blind_locked,
                 })
             }
         }
@@ -154,6 +155,7 @@ fn handle_daemon_request(
                     console_count: client.get_console(sess.cdp_session_id).len(),
                     network_count: client.get_network(sess.cdp_session_id).len(),
                     last_used_ms: sess.last_used_ms,
+                    blind_locked: sess.blind_locked,
                 }
                 daemon_ok(std.json.encode(info))
             },
@@ -193,13 +195,15 @@ fn handle_daemon_request(
                 .Ok(v) => move v,
                 .Err(e) => return (daemon_err(e.code, e.message), false),
             }
-            let chk_res = try { run_check_multi_viewport(st.ws_url, req.url, vps, timeout)? }
+            let chk_res = try {
+                run_check_multi_viewport_annotated(st.ws_url, req.url, vps, timeout, req.annotate_path)?
+            }
             return match move chk_res {
                 .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
                 .Err(e) => (daemon_err(e.code, e.message), false),
             }
         }
-        // Single-session check (with optional navigation)
+        // Single-session check (with optional navigation + annotation)
         let sess_res = try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
         let sess = match move sess_res {
             .Ok(s) => move s,
@@ -212,13 +216,31 @@ fn handle_daemon_request(
                 return (daemon_err(e.code, e.message), false)
             }
         }
-        let chk_res = try { session_check(mut client, mut sess)? }
+        let chk_res = try { session_check_annotated(mut client, mut sess, req.annotate_path)? }
         let out = match move chk_res {
             .Ok(rep) => daemon_ok(std.json.encode(rep)),
             .Err(e) => daemon_err(e.code, e.message),
         }
         sessions.insert(sess.session_id.clone(), move sess)
         return (out, false)
+    }
+
+    if cmd == "auth-clone" {
+        let to_list: Vec<str> = Vec.new()
+        for part in req.to_sessions.split(",") {
+            let t = part.trim()
+            if !t.is_empty() {
+                to_list.push(t)
+            }
+        }
+        if req.from_session.is_empty() || to_list.is_empty() {
+            return (daemon_err("invalid_args", "auth-clone requires --from <src> and --to <dst1,dst2,...>"), false)
+        }
+        let res = try { auth_clone_sessions(mut client, mut sessions, req.from_session, to_list)? }
+        return match move res {
+            .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
+            .Err(e) => (daemon_err(e.code, e.message), false),
+        }
     }
 
     // All remaining commands operate on an existing session
@@ -272,6 +294,11 @@ fn handle_daemon_request(
         } else {
             let entries = client.get_network(sess.cdp_session_id)
             daemon_ok(std.json.encode(entries))
+        }
+    } else if cmd == "login" {
+        match try { session_blind_login(mut client, mut sess, req.grant, req.config_path)? } {
+            .Ok(rep) => daemon_ok(std.json.encode(rep)),
+            .Err(e) => daemon_err(e.code, e.message),
         }
     } else if cmd == "screenshot" {
         let vp_err: Option<BviewError> = .None
