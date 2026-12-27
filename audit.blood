@@ -12,6 +12,8 @@ namespace bview
 @derive(std.Json, std.Eq)
 pub struct AuditPageResult {
     pub url: str,
+    @std.Json(omit_empty)
+    pub final_url: str = "",
     pub ok: bool,
     pub ready: bool,
     pub status: str,
@@ -1329,7 +1331,7 @@ pub fn run_site_audit(
                     a11y: eff_opts.a11y,
                     steps_json: "",
                     always_vp_suffix: true,
-                    save_jpeg_clean: eff_opts.portable_html,
+                    save_jpeg_clean: false,
                 },
             )?
         }
@@ -1349,13 +1351,18 @@ pub fn run_site_audit(
             },
         }
 
+        let req_page_path = url_path_only(u)
         let page_kept_bugs: Vec<Bug> = Vec.new()
         let page_ignored: u64 = 0u64
         for b in rep.bugs {
             if bug_is_ignored(b, ignore_pats) {
                 page_ignored = page_ignored + 1u64
             } else {
-                page_kept_bugs.push(b.clone())
+                // Key every page bug to the audited route path so redirected pages (e.g. / -> /overview)
+                // always match their own summary row & detail card without colliding with other routes!
+                let stamped = b.clone()
+                stamped.page = req_page_path.clone()
+                page_kept_bugs.push(move stamped)
             }
         }
         let compact_vrs: Vec<ViewportCheckResult> = Vec.new()
@@ -1369,8 +1376,15 @@ pub fn run_site_audit(
         let page_grouped = group_bugs(page_kept_bugs)
         let page_ready = rep.ready && !rep.settle_capped
         let page_status = compute_check_status_full(page_ready, rep.settle_capped, rep.network_error, page_sum)
+        let fin_clean = clean_network_url(rep.url)
+        let fin_redirect_url = if !fin_clean.is_empty() && url_path_only(fin_clean) != req_page_path {
+            fin_clean
+        } else {
+            ""
+        }
         let pr = AuditPageResult {
             url: clean_network_url(u),
+            final_url: fin_redirect_url,
             ok: page_status == "pass",
             ready: page_ready,
             status: page_status,
@@ -1415,11 +1429,11 @@ pub fn run_site_audit(
         )
     }
 
-    // Always generate crisp, dynamically-budgeted JPEG thumbnails via Chrome CDP before closing sess:
-    // - Computes exact HTML shell size estimate and per-page byte budget under a HARD 820 KB total ceiling (<850 KB cap!).
-    // - Embeds 1 crisp 960-1080px wide quality-62 annotated JPEG per page (~35-42 KB each on 16-page audits = ~720 KB total!),
-    //   keeping ALL full-HD sibling PNGs on disk wired via data-full="./slug-vp.png".
-    let jpeg_uris: Map<str, str> = Map.new()
+    // Generate razor-sharp WebP thumbnails (1280px q=82 when within budget) via Chrome CDP before closing sess:
+    // - Guaranteed equal per-page budget (`budget_bytes / page_count`, hard cap 880 KB total HTML) so EVERY audited page
+    //   (including page 17/17!) ALWAYS gets its own crisp embedded `data:image/webp;base64,...` screenshot.
+    // - Keeps ALL full-HD sibling PNGs on disk wired via data-full="./slug-vp.png".
+    let thumb_uris: Map<str, str> = Map.new()
     if !eff_opts.disable_html_report {
         let total_slides: u64 = 0u64
         let pages_with_shots: u64 = 0u64
@@ -1432,45 +1446,26 @@ pub fn run_site_audit(
             }
         }
         if total_slides > 0u64 && pages_with_shots > 0u64 {
-            // Accurate shell estimate (CSS + JS + tables + SLIDES metadata; IMGS[] is deduplicated!)
-            let shell_est: u64 = 32000u64 + snaps.len() * 1400u64 + est_groups * 780u64 + total_slides * 240u64
+            // Conservative shell estimate so report.blood's 880 KB hard cap NEVER drops the last page's WebP!
+            let shell_est: u64 = 38000u64 + snaps.len() * 1800u64 + est_groups * 1100u64 + total_slides * 280u64
             let hard_total_cap: u64 = if eff_opts.portable_html {
                 4000000u64
             } else if pages_with_shots <= 2u64 && total_slides <= 4u64 {
                 140000u64
             } else {
-                820000u64
+                860000u64
             }
             let img_budget: u64 = if hard_total_cap > shell_est {
                 hard_total_cap - shell_est
             } else {
-                0u64
+                pages_with_shots * 6000u64
             }
-            let per_page_budget: u64 = img_budget / pages_with_shots
-            let start_w: u64 = if eff_opts.portable_html {
-                1200u64
-            } else if per_page_budget >= 38000u64 {
-                1040u64
-            } else if per_page_budget >= 26000u64 {
-                960u64
-            } else if per_page_budget >= 18000u64 {
-                820u64
-            } else {
-                640u64
-            }
-            let start_q: u64 = if eff_opts.portable_html {
-                75u64
-            } else if per_page_budget >= 26000u64 {
-                62u64
-            } else if per_page_budget >= 18000u64 {
-                52u64
-            } else {
-                44u64
-            }
+            let start_w: u64 = 1280u64
+            let start_q: u64 = 82u64
             let used_bytes: u64 = 0u64
 
-            // Priority Pass 1: Embed ONE sharp annotated JPEG per page (prefer 1440x900 / desktop, else first)
-            // strictly respecting each page's exact share of the remaining budget so EVERY page gets a crisp image!
+            // Priority Pass 1: Guaranteed equal per-page slot for ONE sharp WebP per page (prefer 1440x900 / desktop, else first).
+            // Earlier pages NEVER exhaust the budget for later pages (every page 1..N is guaranteed its own WebP!).
             let pages_done_img: u64 = 0u64
             for sn in snaps {
                 if sn.annotated_files.is_empty() {
@@ -1488,10 +1483,15 @@ pub fn run_site_audit(
                 }
                 let rem_pages = if pages_with_shots > pages_done_img { pages_with_shots - pages_done_img } else { 1u64 }
                 let rem_budget = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
-                let this_page_cap = if eff_opts.portable_html { 500000u64 } else { rem_budget / rem_pages }
+                let this_page_cap: u64 = if eff_opts.portable_html {
+                    500000u64
+                } else {
+                    let share = rem_budget / rem_pages
+                    if share > 32u64 { share - 16u64 } else { 4000u64 }
+                }
                 let ap = sn.annotated_files[pri_idx]
-                if !jpeg_uris.contains(ap) && this_page_cap >= 4000u64 {
-                    let uri = encode_jpeg_within_budget_cdp(
+                if !thumb_uris.contains(ap) {
+                    let uri = encode_webp_within_budget_cdp(
                         mut client,
                         sess.cdp_session_id,
                         ap,
@@ -1500,9 +1500,9 @@ pub fn run_site_audit(
                         this_page_cap,
                         eff_opts.portable_html,
                     )
-                    if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                    if !uri.is_empty() {
                         used_bytes = used_bytes + uri.len()
-                        jpeg_uris.insert(ap.clone(), uri)
+                        thumb_uris.insert(ap.clone(), uri)
                     }
                 }
                 pages_done_img = pages_done_img + 1u64
@@ -1527,22 +1527,11 @@ pub fn run_site_audit(
                     if pri_idx < sn.clean_files.len() {
                         let cp = sn.clean_files[pri_idx]
                         let rem_b = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
-                        if !jpeg_uris.contains(cp) && (eff_opts.portable_html || rem_b >= 12000u64) {
-                            let jpg_side = "${cp}.jpg"
-                            let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
-                                match try { std.sys.Fs.read(jpg_side)? } {
-                                    .Ok(jb) if !jb.is_empty() => {
-                                        fs_remove_quiet(jpg_side)
-                                        "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
-                                    },
-                                    _ => encode_jpeg_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html),
-                                }
-                            } else {
-                                encode_jpeg_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html)
-                            }
+                        if !thumb_uris.contains(cp) && (eff_opts.portable_html || rem_b >= 12000u64) {
+                            let uri = encode_webp_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html)
                             if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
                                 used_bytes = used_bytes + uri.len()
-                                jpeg_uris.insert(cp.clone(), uri)
+                                thumb_uris.insert(cp.clone(), uri)
                             }
                         }
                     }
@@ -1550,20 +1539,20 @@ pub fn run_site_audit(
                 if eff_opts.portable_html {
                     for sn in snaps {
                         for ap in sn.annotated_files {
-                            if !jpeg_uris.contains(ap) && used_bytes < img_budget {
-                                let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, start_w, start_q, true)
+                            if !thumb_uris.contains(ap) && used_bytes < img_budget {
+                                let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, sess.cdp_session_id, ap, start_w, start_q, true)
                                 if !uri.is_empty() {
                                     used_bytes = used_bytes + uri.len()
-                                    jpeg_uris.insert(ap.clone(), uri)
+                                    thumb_uris.insert(ap.clone(), uri)
                                 }
                             }
                         }
                         for cp in sn.clean_files {
-                            if !jpeg_uris.contains(cp) && used_bytes < img_budget {
-                                let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, true)
+                            if !thumb_uris.contains(cp) && used_bytes < img_budget {
+                                let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, true)
                                 if !uri.is_empty() {
                                     used_bytes = used_bytes + uri.len()
-                                    jpeg_uris.insert(cp.clone(), uri)
+                                    thumb_uris.insert(cp.clone(), uri)
                                 }
                             }
                         }
@@ -1605,9 +1594,9 @@ pub fn run_site_audit(
     // Auto-generate compact HTML report in run_dir (and at --html-report if specified); NEVER return a ghost path!
     if !eff_opts.disable_html_report {
         let run_html = std.path.join(run_dir, "report.html")
-        let _ = generate_offline_html_report_opts(final_rep, snaps, run_html, eff_opts.portable_html, jpeg_uris)?
+        let _ = generate_offline_html_report_opts(final_rep, snaps, run_html, eff_opts.portable_html, thumb_uris)?
         if !final_html_path.is_empty() && final_html_path != run_html {
-            let _ = generate_offline_html_report_opts(final_rep, snaps, final_html_path, eff_opts.portable_html, jpeg_uris)?
+            let _ = generate_offline_html_report_opts(final_rep, snaps, final_html_path, eff_opts.portable_html, thumb_uris)?
         }
         if !final_html_path.is_empty() && !fs_exists_ok(final_html_path) {
             fail berr("html_report_write", "HTML report file was not created at '${final_html_path}'")

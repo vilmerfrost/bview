@@ -220,6 +220,29 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
       1
     ];
   }
+  function pseudoBgLayer(el, pseudo) {
+    try {
+      const pcs = getComputedStyle(el, pseudo);
+      if (!pcs) return null;
+      const cnt = (pcs.content || '').trim();
+      if (!cnt || cnt === 'none' || cnt === 'normal') return null;
+      if (pcs.display === 'none' || pcs.visibility === 'hidden') return null;
+      const pop = parseFloat(pcs.opacity);
+      if (Number.isFinite(pop) && pop < 0.05) return null;
+      const zi = parseInt(pcs.zIndex, 10);
+      if (!(Number.isFinite(zi) && zi < 0)) return null;
+      const pw = parseFloat(pcs.width);
+      const ph = parseFloat(pcs.height);
+      if ((Number.isFinite(pw) && pw <= 0) || (Number.isFinite(ph) && ph <= 0)) return null;
+      if (pcs.backgroundImage && pcs.backgroundImage !== 'none') return 'IMAGE';
+      const pbg = parseRgba(pcs.backgroundColor);
+      if (pbg[3] <= 0) return null;
+      const effA = Number.isFinite(pop) ? pbg[3] * Math.max(0, Math.min(1, pop)) : pbg[3];
+      return [pbg[0], pbg[1], pbg[2], effA];
+    } catch (_) {
+      return null;
+    }
+  }
   function effectiveBg(el) {
     const layers = [];
     let cur = el;
@@ -227,7 +250,20 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
       const cs = getComputedStyle(cur);
       if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
       const bg = parseRgba(cs.backgroundColor);
-      if (bg[3] > 0) layers.push(bg);
+      if (bg[3] > 0) {
+        layers.push(bg);
+      } else {
+        let pseudoOpaque = false;
+        for (const ps of ['::after', '::before']) {
+          const pl = pseudoBgLayer(cur, ps);
+          if (pl === 'IMAGE') return null;
+          if (pl && pl[3] > 0) {
+            layers.push(pl);
+            if (pl[3] >= 0.99) { pseudoOpaque = true; break; }
+          }
+        }
+        if (pseudoOpaque) break;
+      }
       if (bg[3] >= 0.99) break;
       cur = cur.parentElement;
     }

@@ -6,9 +6,10 @@ All numbers below were measured directly on Apple Silicon macOS with the Blood `
 
 | Metric | Measured Value | Target |
 |---|---|---|
-| Release binary size (`./bview`) | `4.5 MB` (`4,694,642 B`) | Pure Blood, zero Node / Playwright / ImageMagick / Python |
-| Sharp zoomable `report.html` (16 pages × 4 viewports, `html_report: true`, NO explicit `annotate`) | **`351,190 B`** (`343.0 KB`) | `< 850 KB` hard cap (`64` full-HD sibling PNG pairs + `16` crisp embedded JPEGs + zoom/pan lightbox) |
-| Compact sandbox-ready `report.html` (2 pages × 2 viewports, WITH embedded JPEGs) | **`89,943 B`–`103,389 B`** (`87.8–101.0 KB`) | `< 150 KB` (deduplicated `IMGS[]` + opportunistic HD PNG upgrade + zoom/pan lightbox) |
+| Release binary size (`./bview`) | `4.5 MB` (`4,727,698 B`) | Pure Blood, zero Node / Playwright / ImageMagick / Python |
+| Razor-sharp WebP `report.html` (17 pages × 2 viewports, guaranteed `17/17` WebP slots + `/`→`/overview` redirect) | **`263,190 B`** (`257.0 KB`) | `< 880 KB` hard cap (all `17/17` pages embedded as crisp `1280 px` `q=82` WebP, `300%` zoom `1312→3840 px`) |
+| Sharp WebP zoomable `report.html` (16 pages × 4 viewports, `html_report: true`, NO explicit `annotate`) | **`273,537 B`** (`267.1 KB`) | `< 850 KB` / `< 880 KB` hard cap (`64` full-HD sibling PNG pairs + `16` crisp `1280 px` `q=82` WebPs + zoom/pan lightbox) |
+| Compact sandbox-ready `report.html` (2 pages × 2 viewports, WITH embedded `1280 px` WebPs) | **`74,640 B`–`87,041 B`** (`72.9–85.0 KB`) | `< 150 KB` (deduplicated `IMGS[]` WebP + opportunistic HD PNG upgrade + working `150–300%` zoom/pan lightbox) |
 | Codebase UI+API route discovery (`bview discover`) | **`0–2 ms`** | `< 5 ms` across Vue/React/Next/FastAPI/Flask/custom Python/Azure (`host.json` `/api` prefix) |
 | Async audit cancellation (`bview audit-cancel`) | **`64 ms`** | `< 100 ms` |
 | 50-user HTTP Keep-Alive load test RSS | `12.9 MB` | `< 20 MB` |
@@ -34,7 +35,7 @@ Fixture: realistic bloated modern SPA (`> 40 KB` nested wrapper `<div>`s, utilit
 
 ## Adversarial Torture Suite (`./bview torture-check --all`)
 
-Total end-to-end suite time: **`103,833 ms`** (**`34/34 PASS`**, `0` leftover Chrome processes):
+Total end-to-end suite time: **`111,356 ms`** (**`36/36 PASS`**, `0` leftover Chrome processes):
 
 | # | Check | Time | Result | Verified Outcome |
 |---|---|---:|---|---|
@@ -71,7 +72,9 @@ Total end-to-end suite time: **`103,833 ms`** (**`34/34 PASS`**, `0` leftover Ch
 | 31 | `slice52_t3_report_human_and_cleanup` | `3,802 ms` | PASS | MCP `html_report: true` → `<run_dir>/report.html` (`103,389 B` `< 900 KB`, embedded `data:image/jpeg;base64,` thumbnails + plain-English titles + `"Copy fix for agent"` + wrapped `.vp-tag` chips + empty-filter card hiding, `0` literal `"true"` file); `bview_login(url)` auto-opened session & logged in; `doctor --cleanup` skipped busy daemon (`skipped_busy=true`) then stopped idle `0`-session daemon (`daemon=false, chrome_procs=0`) |
 | 32 | `slice52_guard_precision_untagged_and_discover` | `2,144 ms` | PASS | Expanded `--read-only` blocked `9` mutating/bulk-tab controls (including `Approve all`/`Delete all` with `role="tab"`) & allowed `"Review & Publish"` tab; `0` rounding/clearance/1px-divider FPs (`st=0, fc=0, tc=0`); caught `1280×800` standalone button-touching-card + `3×` `<button>` `"Untagged"` image tiles (`tc=1, dup=1, st=1, fc=1`); `bview discover` emitted `0` `"/GET"` and preserved all `/api` router/blueprint/decorator prefixes |
 | 33 | `slice53_ref_click_invite_and_map_settle` | `3,431 ms` | PASS | `bview map` + `click --ref e4` on 5 identical-class deeply-nested rows clicked exact `"Product 3"` (NEVER row 1!); signed-in async audit containing `/invite` marked `/invite` as `redirected` and completed `3/3` pages without aborting as `auth_lost`; `bview map --settle-ms` waited `613 ms` for `600 ms` spinner (`ready: true`, button present) and honestly reported `ready: false, settle_capped: true` when capped |
-| 34 | `slice53_sharp_budget_lightbox_discover_and_untagged` | `12,179 ms` | PASS | 16-page × 4-viewport MCP `bview_audit` with `html_report: true` (NO explicit `annotate`) auto-captured `64` PNG pairs and embedded crisp JPEGs in **`351,190 B`** (`< 850 KB`) with lightbox zoom (`Fit`/`100%`/`150%`/`200%`/`300%`/`−`/`+`); Azure Functions `host.json` + `@ui_route("ui/budget")` emitted `/api/ui/budget` & rejected `/products/$:sku` template interpolations; 10 stacked `<li>` rows with parent 1px border gave `0` `TOUCHING_CONTROLS` while `3×` nested `<span class="badge">Untagged</span>` cards were caught as `DUPLICATE_ITEM_LABEL` |
+| 34 | `slice53_sharp_budget_lightbox_discover_and_untagged` | `11,907 ms` | PASS | 16-page × 4-viewport MCP `bview_audit` with `html_report: true` (NO explicit `annotate`) auto-captured `64` PNG pairs and embedded crisp WebPs in **`273,537 B`** (`< 850 KB`) with lightbox zoom (`Fit`/`100%`/`150%`/`200%`/`300%`/`−`/`+`); Azure Functions `host.json` + `@ui_route("ui/budget")` emitted `/api/ui/budget` & rejected `/products/$:sku` template interpolations; 10 stacked `<li>` rows with parent 1px border gave `0` `TOUCHING_CONTROLS` while `3×` nested `<span class="badge">Untagged</span>` cards were caught as `DUPLICATE_ITEM_LABEL` |
+| 35 | `slice54_webp_all_pages_zoom_and_redirect` | `8,244 ms` | PASS | 17-page × 2-viewport MCP `bview_audit` embedded valid `data:image/webp;base64,` for **ALL `17/17` pages** (including page 17 `/products/97000050758` at `9,311 B`) in **`263,190 B`** (`< 900 KB`, `0` JPEGs); live Chrome lightbox `300%` zoom enlarged `#lb-img` from `1312 px → 3840 px` (`flex-shrink: 0`, `scrollOk=true`); redirected `/` → `/overview` matched exact issue counts across summary table & detail card (`tableCount=3`, `cardMetaCount=3`, `cardRows=3`, `cardNoIssues=false`) |
+| 36 | `slice54_below_fold_untagged_category_and_before_bg` | `342 ms` | PASS | Caught below-fold `3× "Untagged"` thumbnail cards at `y >= 1800 px` on both `1280×800` & `1440×900` (`u1280=true`, `u1440=true`, `belowFold=true`); `3` sibling cards with distinct `<h3>` titles (`bssh`/`bmerge`/`broute`) sharing a `"Remote & Fleet"` category badge gave `0` `DUPLICATE_ITEM_LABEL` false alarms (`catFP=false`); `<mark>` with `::before { background: #E51732; z-index: -1 }` gave `0` `LOW_CONTRAST` false alarms (`lowContrast=0`) |
 
 ## Reproduce Locally
 

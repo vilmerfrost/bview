@@ -541,9 +541,11 @@ struct ReportSlide {
     annot_img_idx: i64,
     annot_src: str,
     annot_full: str,
+    annot_exact: bool,
     clean_img_idx: i64,
     clean_src: str,
     clean_full: str,
+    clean_exact: bool,
     caption: str,
 }
 
@@ -568,33 +570,33 @@ fn resolve_shot_pair(
     file_path: str,
     out_path: str,
     portable_html: bool,
-    jpeg_uris: Map<str, str>,
+    thumb_uris: Map<str, str>,
     fallback_thumb: str,
-) -> (str, str) needs { std.sys.Fs } {
+) -> (str, str, bool) needs { std.sys.Fs } {
     if file_path.is_empty() {
-        return ("", "")
+        return ("", "", false)
     }
     let rel = relative_asset_path(out_path, file_path)
-    if jpeg_uris.lookup(file_path) is .Some(juri) {
-        if !juri.is_empty() {
-            return (juri, rel)
+    if thumb_uris.lookup(file_path) is .Some(turi) {
+        if !turi.is_empty() {
+            return (turi, rel, true)
         }
     }
     if portable_html {
         let png_uri = file_to_png_data_uri(file_path)
         if !png_uri.is_empty() {
-            return (png_uri, rel)
+            return (png_uri, rel, true)
         }
     }
     if !fallback_thumb.is_empty() {
-        return (fallback_thumb.clone(), rel)
+        return (fallback_thumb.clone(), rel, false)
     }
-    (rel.clone(), rel)
+    (rel.clone(), rel, false)
 }
 
-fn find_page_fallback_thumb(files: Vec<str>, jpeg_uris: Map<str, str>) -> str {
+fn find_page_fallback_thumb(files: Vec<str>, thumb_uris: Map<str, str>) -> str {
     for f in files {
-        if jpeg_uris.lookup(f) is .Some(u) {
+        if thumb_uris.lookup(f) is .Some(u) {
             if !u.is_empty() {
                 return u
             }
@@ -603,12 +605,38 @@ fn find_page_fallback_thumb(files: Vec<str>, jpeg_uris: Map<str, str>) -> str {
     ""
 }
 
+fn groups_for_page_index(
+    rep: AuditReport,
+    snaps: Vec<AuditPageSnapshot>,
+    page_idx: u64,
+) -> Vec<GroupedBug> {
+    if page_idx < snaps.len() {
+        return group_bugs(snaps[page_idx].bugs)
+    }
+    let out: Vec<GroupedBug> = Vec.new()
+    if page_idx >= rep.pages.len() {
+        return out
+    }
+    let p = rep.pages[page_idx]
+    let req_path = url_path_only(p.url)
+    let fin_path = if !p.final_url.is_empty() { url_path_only(p.final_url) } else { "" }
+    for g in rep.grouped_bugs {
+        let match_req = g.page == req_path
+        let match_fin = !fin_path.is_empty() && g.page == fin_path
+        let match_single = rep.pages.len() == 1u64 && g.page.is_empty()
+        if match_req || match_fin || match_single {
+            out.push(g.clone())
+        }
+    }
+    out
+}
+
 pub fn generate_offline_html_report_opts(
     rep: AuditReport,
     snaps: Vec<AuditPageSnapshot>,
     out_path: str,
     portable_html: bool,
-    jpeg_uris: Map<str, str>,
+    thumb_uris: Map<str, str>,
 ) -> str needs { std.sys.Fs } fails { BviewError } {
     ensure_parent_dir(out_path)?
 
@@ -618,8 +646,17 @@ pub fn generate_offline_html_report_opts(
         ""
     }
 
+    // Key each page's grouped findings directly to its audited page_index so redirected routes
+    // (e.g. / -> /overview) ALWAYS agree between the summary table, detail card, and lightbox caption!
+    let page_grouped_list: Vec<Vec<GroupedBug>> = Vec.new()
+    let pgi_build: u64 = 0u64
+    while pgi_build < rep.pages.len() {
+        page_grouped_list.push(groups_for_page_index(rep, snaps, pgi_build))
+        pgi_build = pgi_build + 1u64
+    }
+
     // Build slide list mapped per page & viewport so findings link straight to their lightbox slide
-    // Deduplicate embedded data:image/* URIs into a single IMGS[] pool so each JPEG appears ONCE in HTML!
+    // Deduplicate embedded data:image/webp URIs into a single IMGS[] pool so each WebP appears ONCE in HTML!
     let slides: Vec<ReportSlide> = Vec.new()
     let img_pool: Vec<str> = Vec.new()
     let img_index: Map<str, u64> = Map.new()
@@ -631,14 +668,13 @@ pub fn generate_offline_html_report_opts(
         while pi < snaps.len() {
             let sn = snaps[pi]
             let p_path = url_path_only(sn.url)
-            let p_groups: Vec<GroupedBug> = Vec.new()
-            for g in rep.grouped_bugs {
-                if g.page == p_path {
-                    p_groups.push(g.clone())
-                }
+            let p_groups = if pi < page_grouped_list.len() {
+                page_grouped_list[pi].clone()
+            } else {
+                group_bugs(sn.bugs)
             }
-            let fb_annot = find_page_fallback_thumb(sn.annotated_files, jpeg_uris)
-            let fb_clean = find_page_fallback_thumb(sn.clean_files, jpeg_uris)
+            let fb_annot = find_page_fallback_thumb(sn.annotated_files, thumb_uris)
+            let fb_clean = find_page_fallback_thumb(sn.clean_files, thumb_uris)
             let eff_fb_clean = if !fb_clean.is_empty() { fb_clean } else { fb_annot.clone() }
             let si: u64 = 0u64
             while si < sn.annotated_files.len() {
@@ -647,8 +683,8 @@ pub fn generate_offline_html_report_opts(
                 let vp = extract_vp_from_filename(ap, rep.viewports)
                 let vp_disp = format_vp_display(vp)
                 let vp_short = format_vp_short(vp)
-                let (a_src_raw, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
-                let (c_src_raw, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
+                let (a_src_raw, a_full, a_exact) = resolve_shot_pair(ap, out_path, portable_html, thumb_uris, fb_annot)
+                let (c_src_raw, c_full, c_exact) = resolve_shot_pair(cp, out_path, portable_html, thumb_uris, eff_fb_clean)
                 if !a_src_raw.is_empty() {
                     let (a_idx, a_src) = register_report_img(a_src_raw, mut img_pool, mut img_index)
                     let (c_idx, c_src) = register_report_img(c_src_raw, mut img_pool, mut img_index)
@@ -656,7 +692,7 @@ pub fn generate_offline_html_report_opts(
                     if !page_first_slide.contains(pi) {
                         page_first_slide.insert(pi, sidx)
                     }
-                    let pv_key = "${p_path}|${vp}"
+                    let pv_key = "${pi}|${vp}"
                     if !page_vp_slide.contains(pv_key) {
                         page_vp_slide.insert(pv_key, sidx)
                     }
@@ -670,9 +706,11 @@ pub fn generate_offline_html_report_opts(
                         annot_img_idx: a_idx,
                         annot_src: a_src,
                         annot_full: a_full,
+                        annot_exact: a_exact,
                         clean_img_idx: c_idx,
                         clean_src: c_src,
                         clean_full: c_full,
+                        clean_exact: c_exact,
                         caption: cap,
                     })
                 }
@@ -682,9 +720,10 @@ pub fn generate_offline_html_report_opts(
         }
     } else if !rep.annotated_files.is_empty() {
         // Fallback when called via legacy wrapper without per-page snapshots
-        let fb_annot = find_page_fallback_thumb(rep.annotated_files, jpeg_uris)
-        let fb_clean = find_page_fallback_thumb(rep.clean_files, jpeg_uris)
+        let fb_annot = find_page_fallback_thumb(rep.annotated_files, thumb_uris)
+        let fb_clean = find_page_fallback_thumb(rep.clean_files, thumb_uris)
         let eff_fb_clean = if !fb_clean.is_empty() { fb_clean } else { fb_annot.clone() }
+        let cap_groups = if !page_grouped_list.is_empty() { page_grouped_list[0].clone() } else { rep.grouped_bugs.clone() }
         let si: u64 = 0u64
         while si < rep.annotated_files.len() {
             let ap = rep.annotated_files[si]
@@ -692,19 +731,19 @@ pub fn generate_offline_html_report_opts(
             let vp = extract_vp_from_filename(ap, rep.viewports)
             let vp_disp = format_vp_display(vp)
             let vp_short = format_vp_short(vp)
-            let (a_src_raw, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
-            let (c_src_raw, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
+            let (a_src_raw, a_full, a_exact) = resolve_shot_pair(ap, out_path, portable_html, thumb_uris, fb_annot)
+            let (c_src_raw, c_full, c_exact) = resolve_shot_pair(cp, out_path, portable_html, thumb_uris, eff_fb_clean)
             let p_path = if !rep.pages.is_empty() { url_path_only(rep.pages[0].url) } else { "/" }
             if !a_src_raw.is_empty() {
                 let (a_idx, a_src) = register_report_img(a_src_raw, mut img_pool, mut img_index)
                 let (c_idx, c_src) = register_report_img(c_src_raw, mut img_pool, mut img_index)
                 let sidx = slides.len()
                 if !page_first_slide.contains(0u64) { page_first_slide.insert(0u64, sidx) }
-                let pv_key = "${p_path}|${vp}"
+                let pv_key = "0|${vp}"
                 if !page_vp_slide.contains(pv_key) { page_vp_slide.insert(pv_key, sidx) }
                 let cr_ms = if !rep.pages.is_empty() { rep.pages[0].content_ready_ms } else { 0u64 }
                 let cr_cap = if !rep.pages.is_empty() { rep.pages[0].settle_capped } else { rep.settle_capped }
-                let cap = build_slide_caption(p_path, vp_disp, rep.grouped_bugs, cr_ms, cr_cap)
+                let cap = build_slide_caption(p_path, vp_disp, cap_groups, cr_ms, cr_cap)
                 slides.push(ReportSlide {
                     page_idx: 0u64,
                     page_path: p_path,
@@ -714,9 +753,11 @@ pub fn generate_offline_html_report_opts(
                     annot_img_idx: a_idx,
                     annot_src: a_src,
                     annot_full: a_full,
+                    annot_exact: a_exact,
                     clean_img_idx: c_idx,
                     clean_src: c_src,
                     clean_full: c_full,
+                    clean_exact: c_exact,
                     caption: cap,
                 })
             }
@@ -784,13 +825,14 @@ pub fn generate_offline_html_report_opts(
     h.push_str(".lb-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n")
     h.push_str(".lb-zoom-bar{display:inline-flex;align-items:center;gap:4px;padding-right:8px;margin-right:2px;border-right:1px solid #27272a}\n")
     h.push_str(".lb-btn{background:#18181b;color:#fafafa;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit;white-space:nowrap}\n")
-    h.push_str(".lb-btn:hover{background:#27272a}.lb-btn.active{background:#fafafa;color:#09090b;border-color:#fafafa}\n")
+    h.push_str(".lb-btn:hover{background:#27272a}.lb-btn.active{background:#fafafa;color:#09090b;border-color:#fafafa}.lb-btn.is-fallback{opacity:0.55;border-style:dashed;cursor:not-allowed}\n")
+    h.push_str(".lb-sandbox-note{font-size:11px;color:#a1a1aa;background:#18181b;border:1px solid #27272a;border-radius:5px;padding:3px 8px;white-space:nowrap}\n")
     h.push_str(".lb-stage{flex:1;position:relative;display:flex;align-items:center;justify-content:center;padding:18px 64px;overflow:auto;min-height:0}\n")
-    h.push_str(".lb-stage.is-zoomed{align-items:flex-start;justify-content:flex-start;padding:24px;cursor:grab}\n")
+    h.push_str(".lb-stage.is-zoomed{align-items:flex-start;justify-content:flex-start;padding:24px;cursor:grab;overflow:auto}\n")
     h.push_str(".lb-stage.is-zoomed.is-dragging{cursor:grabbing;user-select:none}\n")
     h.push_str(".lb-stage img{border-radius:6px;border:1px solid #27272a;box-shadow:0 16px 48px rgba(0,0,0,0.45);display:block;user-select:none;-webkit-user-drag:none}\n")
     h.push_str(".lb-stage img.zoom-fit{width:min(92vw,1360px);height:auto;max-height:calc(100vh - 128px);object-fit:contain;cursor:zoom-in}\n")
-    h.push_str(".lb-stage.is-zoomed img{max-width:none;max-height:none;height:auto;cursor:grab}\n")
+    h.push_str(".lb-stage.is-zoomed img{flex-shrink:0;max-width:none;max-height:none;height:auto;cursor:grab}\n")
     h.push_str(".lb-stage.is-zoomed.is-dragging img{cursor:grabbing}\n")
     h.push_str(".lb-nav{position:fixed;top:50%;transform:translateY(-50%);width:40px;height:40px;border-radius:8px;background:#18181b;color:#fafafa;border:1px solid #3f3f46;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:10}\n")
     h.push_str(".lb-nav:hover{background:#27272a}.lb-prev{left:14px}.lb-next{right:14px}\n")
@@ -822,6 +864,11 @@ pub fn generate_offline_html_report_opts(
     let pti: u64 = 0u64
     for p in rep.pages {
         let short_p = url_path_only(p.url)
+        let redir_note = if !p.final_url.is_empty() && url_path_only(p.final_url) != short_p {
+            " <span style=\"color:var(--muted);font-size:11px\">→ ${html_escape(url_path_only(p.final_url))}</span>"
+        } else {
+            ""
+        }
         let run_extra = match p.run_timings {
             .Some(rt) => " (med ${format_duration_human(rt.median_ms, false)} / min ${format_duration_human(rt.min_ms, false)} / max ${format_duration_human(rt.max_ms, false)}, n=${rt.runs})",
             .None => "",
@@ -829,12 +876,13 @@ pub fn generate_offline_html_report_opts(
         let pl_str = format_duration_human(p.page_load_ms, false)
         let cr_str = format_duration_human(p.content_ready_ms, p.settle_capped)
         let slow_str = if p.slowest_request_ms > 0u64 { format_duration_human(p.slowest_request_ms, false) } else { "—" }
-        h.push_str("<tr><td><a href=\"#page-${pti}\" style=\"color:inherit;text-decoration:none\"><code>${html_escape(short_p)}</code></a></td>")
+        let row_unique = if pti < page_grouped_list.len() { page_grouped_list[pti].len() } else { p.unique_bug_count }
+        h.push_str("<tr><td><a href=\"#page-${pti}\" style=\"color:inherit;text-decoration:none\"><code>${html_escape(short_p)}</code>${redir_note}</a></td>")
         h.push_str("<td><span class=\"status-pill\"><span class=\"dot ${status_dot_class(p.status)}\"></span>${html_escape(status_display_text(p.status))}</span></td>")
         h.push_str("<td class=\"num\">${html_escape(pl_str)}${html_escape(run_extra)}</td>")
         h.push_str("<td class=\"num\">${html_escape(cr_str)}</td>")
         h.push_str("<td class=\"num\">${html_escape(slow_str)}</td>")
-        h.push_str("<td class=\"num\">${p.unique_bug_count} <span style=\"color:var(--muted)\">(${p.bug_count})</span></td></tr>\n")
+        h.push_str("<td class=\"num\">${row_unique} <span style=\"color:var(--muted)\">(${p.bug_count})</span></td></tr>\n")
         pti = pti + 1u64
     }
     h.push_str("</tbody></table></div>\n")
@@ -887,11 +935,15 @@ pub fn generate_offline_html_report_opts(
     let pg_i: u64 = 0u64
     for p in rep.pages {
         let p_path = url_path_only(p.url)
-        let p_groups: Vec<GroupedBug> = Vec.new()
-        for g in rep.grouped_bugs {
-            if g.page == p_path || (rep.pages.len() == 1u64 && g.page.is_empty()) {
-                p_groups.push(g.clone())
-            }
+        let p_redir_note = if !p.final_url.is_empty() && url_path_only(p.final_url) != p_path {
+            "<span style=\"color:var(--muted);font-size:12px\">→ ${html_escape(url_path_only(p.final_url))}</span>"
+        } else {
+            ""
+        }
+        let p_groups = if pg_i < page_grouped_list.len() {
+            page_grouped_list[pg_i].clone()
+        } else {
+            groups_for_page_index(rep, snaps, pg_i)
         }
         let p_slide_idxs: Vec<u64> = Vec.new()
         let s_scan: u64 = 0u64
@@ -906,7 +958,7 @@ pub fn generate_offline_html_report_opts(
         let ready_str = format_duration_human(p.content_ready_ms, p.settle_capped)
 
         h.push_str("<details open class=\"page-card\" id=\"page-${pg_i}\"><summary>")
-        h.push_str("<div class=\"page-head-l\"><span class=\"dot ${status_dot_class(p.status)}\"></span><span class=\"page-path\">${html_escape(p_path)}</span><span style=\"color:var(--muted);font-size:12px\">${html_escape(status_display_text(p.status))}</span></div>")
+        h.push_str("<div class=\"page-head-l\"><span class=\"dot ${status_dot_class(p.status)}\"></span><span class=\"page-path\">${html_escape(p_path)}</span>${p_redir_note}<span style=\"color:var(--muted);font-size:12px\">${html_escape(status_display_text(p.status))}</span></div>")
         h.push_str("<div class=\"page-meta\"><span>${p_groups.len()} unique</span><span>Load ${html_escape(format_duration_human(p.page_load_ms, false))}</span><span>Ready ${html_escape(ready_str)}</span></div>")
         h.push_str("</summary><div class=\"${body_cls}\"><div class=\"page-findings\">")
 
@@ -918,7 +970,7 @@ pub fn generate_offline_html_report_opts(
                 let vps_csv = std.text.join(g.viewports, ",")
                 let sev_dot = if g.severity == "critical" { "dot-crit" } else if g.severity == "high" { "dot-high" } else if g.severity == "medium" { "dot-warn" } else { "dot-low" }
                 let first_vp = if !g.viewports.is_empty() { g.viewports[0].clone() } else { "" }
-                let target_slide: i64 = match page_vp_slide.get_view("${p_path}|${first_vp}") {
+                let target_slide: i64 = match page_vp_slide.get_view("${pg_i}|${first_vp}") {
                     .Some(s_idx) => s_idx.to_i64(),
                     .None => match page_first_slide.get_view(pg_i) {
                         .Some(s0) => s0.to_i64(),
@@ -998,6 +1050,7 @@ pub fn generate_offline_html_report_opts(
     h.push_str("<div class=\"lb-zoom-bar\" id=\"lb-zoom-bar\"><button class=\"lb-btn\" id=\"lb-zoom-out\" onclick=\"stepLightboxZoom(-1)\" aria-label=\"Zoom out\">−</button><button class=\"lb-btn active\" data-zoom=\"fit\" onclick=\"setLightboxZoom('fit')\">Fit</button><button class=\"lb-btn\" data-zoom=\"100\" onclick=\"setLightboxZoom(100)\">100%</button><button class=\"lb-btn\" data-zoom=\"150\" onclick=\"setLightboxZoom(150)\">150%</button><button class=\"lb-btn\" data-zoom=\"200\" onclick=\"setLightboxZoom(200)\">200%</button><button class=\"lb-btn\" data-zoom=\"300\" onclick=\"setLightboxZoom(300)\">300%</button><button class=\"lb-btn\" id=\"lb-zoom-in\" onclick=\"stepLightboxZoom(1)\" aria-label=\"Zoom in\">+</button></div>")
     h.push_str("<div id=\"lb-vp-bar\" style=\"display:inline-flex;gap:4px\"></div>")
     h.push_str("<button class=\"lb-btn\" id=\"lb-mode-btn\" onclick=\"toggleLightboxMode()\">Annotated</button>")
+    h.push_str("<span class=\"lb-sandbox-note hidden\" id=\"lb-sandbox-note\">Full-HD PNGs &amp; all viewports available when opened in browser</span>")
     h.push_str("<button class=\"lb-btn\" onclick=\"closeLightbox()\" aria-label=\"Close\">Esc ×</button></div></div>\n")
     h.push_str("<button class=\"lb-nav lb-prev\" id=\"lb-prev\" onclick=\"stepLightbox(-1)\" aria-label=\"Previous\">←</button>\n")
     h.push_str("<div class=\"lb-stage\" id=\"lb-stage\" onclick=\"if(event.target===this)closeLightbox()\"><img id=\"lb-img\" class=\"zoom-fit\" src=\"\" alt=\"Screenshot\" draggable=\"false\"></div>\n")
@@ -1005,24 +1058,28 @@ pub fn generate_offline_html_report_opts(
     h.push_str("<div class=\"lb-hint\">← / → navigate · Space toggle Clean / Annotated · Click or Ctrl/Cmd+Scroll zoom (Fit / 100%–300%) · Drag to pan · Esc close</div>\n</div>\n")
 
     // Pure inline vanilla JS (ZERO external scripts / CDNs!)
-    // Build JS tail first so we know exact shell byte count before emitting IMGS[] under the hard 850 KB cap!
+    // Build JS tail first so we know exact shell byte count before emitting IMGS[] under the hard 880 KB cap!
     let tail = std.bytes.Bytes.with_capacity(8192u64)
     tail.push_str("const SLIDES=[")
     let si_j: u64 = 0u64
     while si_j < slides.len() {
         let sl = slides[si_j]
         if si_j > 0u64 { tail.push_byte(44u8) }
-        tail.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annotImg\":${sl.annot_img_idx},\"annot\":${json_quote(sl.annot_src)},\"annotFull\":${json_quote(sl.annot_full)},\"cleanImg\":${sl.clean_img_idx},\"clean\":${json_quote(sl.clean_src)},\"cleanFull\":${json_quote(sl.clean_full)},\"caption\":${json_quote(sl.caption)}}")
+        let ae = if sl.annot_exact { "true" } else { "false" }
+        let ce = if sl.clean_exact { "true" } else { "false" }
+        tail.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annotImg\":${sl.annot_img_idx},\"annot\":${json_quote(sl.annot_src)},\"annotFull\":${json_quote(sl.annot_full)},\"annotExact\":${ae},\"cleanImg\":${sl.clean_img_idx},\"clean\":${json_quote(sl.clean_src)},\"cleanFull\":${json_quote(sl.clean_full)},\"cleanExact\":${ce},\"caption\":${json_quote(sl.caption)}}")
         si_j = si_j + 1u64
     }
     tail.push_str("];\n")
-    tail.push_str("let curSev='all',curVp='all',curShotMode='annotated',lbIdx=-1,lbMode='annotated',lbZoom='fit';\n")
+    tail.push_str("let curSev='all',curVp='all',curShotMode='annotated',lbIdx=-1,lbMode='annotated',lbZoom='fit',siblingFullLoaded=false,siblingFullFailed=false;\n")
     tail.push_str("const ZOOM_LEVELS=['fit',100,150,200,300];\n")
+    tail.push_str("const SANDBOX_MSG='Full-HD PNGs & all viewports available when opened in browser';\n")
     tail.push_str("const lbDrag={active:false,moved:false,sx:0,sy:0,sl:0,st:0};\n")
     tail.push_str("function canUpgradeFull(){return location.protocol==='file:'||location.protocol==='http:'||location.protocol==='https:';}\n")
+    tail.push_str("function isEmbeddedOnly(){return !siblingFullLoaded&&(!canUpgradeFull()||siblingFullFailed);}\n")
     tail.push_str("function imgFromPool(idx,fb){if(typeof idx==='number'&&idx>=0&&idx<IMGS.length&&IMGS[idx])return IMGS[idx];return fb||'';}\n")
     tail.push_str("function hydrateImgs(){for(const img of document.querySelectorAll('img[data-img]')){const idx=Number(img.dataset.img);const src=imgFromPool(idx,img.dataset.full||'');if(src)img.src=src;}}\n")
-    tail.push_str("function upgradeImg(el,fullUrl,guard){if(!el||!fullUrl||fullUrl.startsWith('data:')||!canUpgradeFull())return;const p=new Image();p.onload=()=>{if(p.naturalWidth>0&&(!guard||guard())){el.src=fullUrl;if(el.id==='lb-img')applyLightboxZoom();}};p.onerror=()=>{};p.src=fullUrl;}\n")
+    tail.push_str("function upgradeImg(el,fullUrl,guard){if(!el||!fullUrl||fullUrl.startsWith('data:')||!canUpgradeFull())return;const p=new Image();p.onload=()=>{if(p.naturalWidth>0&&(!guard||guard())){siblingFullLoaded=true;siblingFullFailed=false;el.src=fullUrl;if(el.id==='lb-img'){applyLightboxZoom();updateLightboxChrome();}}};p.onerror=()=>{if(el.id==='lb-img'){siblingFullFailed=true;updateLightboxChrome();}};p.src=fullUrl;}\n")
     tail.push_str("function upgradeAllThumbs(){if(!canUpgradeFull())return;for(const img of document.querySelectorAll('img[data-full]')){upgradeImg(img,img.dataset.full,null);}}\n")
     tail.push_str("function toggleTheme(){const r=document.documentElement;const next=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=next;const b=document.getElementById('theme-btn');if(b)b.textContent=next==='dark'?'Light mode':'Dark mode';}\n")
     tail.push_str("function sevLabel(s){return s==='critical'?'Critical':s==='high'?'High':s==='medium'?'Medium':s==='low'?'Low':s;}\n")
@@ -1032,14 +1089,15 @@ pub fn generate_offline_html_report_opts(
     tail.push_str("function setShotMode(m){curShotMode=m;const showClean=(m==='clean');const ma=document.getElementById('mode-annot');const mc=document.getElementById('mode-clean');if(ma)ma.classList.toggle('active',!showClean);if(mc)mc.classList.toggle('active',showClean);for(const i of document.querySelectorAll('.shot-annot'))i.classList.toggle('hidden',showClean);for(const i of document.querySelectorAll('.shot-clean'))i.classList.toggle('hidden',!showClean);}\n")
     tail.push_str("function copyFix(btn){const txt=btn.dataset.copy||'';const done=()=>{const prev=btn.textContent;btn.textContent='Copied!';setTimeout(()=>{btn.textContent=prev;},1400);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done).catch(()=>{fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n")
     tail.push_str("function fallbackCopy(txt){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);}catch(_){}}\n")
-    tail.push_str("function applyLightboxZoom(){const st=document.getElementById('lb-stage');const img=document.getElementById('lb-img');if(!st||!img)return;for(const b of document.querySelectorAll('#lb-zoom-bar button[data-zoom]')){b.classList.toggle('active',String(lbZoom)===b.dataset.zoom);}if(lbZoom==='fit'){st.classList.remove('is-zoomed','is-dragging');img.classList.add('zoom-fit');img.style.width='';}else{img.classList.remove('zoom-fit');st.classList.add('is-zoomed');const baseW=Math.max(img.naturalWidth||0,Math.min(window.innerWidth*0.92,1280));img.style.width=Math.round(baseW*(Number(lbZoom)/100))+'px';}}\n")
+    tail.push_str("function applyLightboxZoom(){const st=document.getElementById('lb-stage');const img=document.getElementById('lb-img');if(!st||!img)return;for(const b of document.querySelectorAll('#lb-zoom-bar button[data-zoom]')){b.classList.toggle('active',String(lbZoom)===b.dataset.zoom);}if(lbZoom==='fit'){st.classList.remove('is-zoomed','is-dragging');img.classList.add('zoom-fit');img.style.width='';img.style.minWidth='';}else{img.classList.remove('zoom-fit');st.classList.add('is-zoomed');const natW=img.naturalWidth||0;const baseW=natW>=600?natW:Math.max(natW,Math.min(window.innerWidth*0.92,1280));const targetW=Math.round(baseW*(Number(lbZoom)/100));img.style.width=targetW+'px';img.style.minWidth=targetW+'px';}}\n")
     tail.push_str("function setLightboxZoom(z){lbZoom=z;applyLightboxZoom();}\n")
     tail.push_str("function stepLightboxZoom(d){let i=ZOOM_LEVELS.indexOf(lbZoom);if(i<0)i=0;const ni=Math.max(0,Math.min(ZOOM_LEVELS.length-1,i+d));setLightboxZoom(ZOOM_LEVELS[ni]);}\n")
-    tail.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const myIdx=lbIdx,myMode=lbMode;const s=SLIDES[lbIdx];document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const cleanSrc=imgFromPool(s.cleanImg,s.clean||s.cleanFull);const annotSrc=imgFromPool(s.annotImg,s.annot||s.annotFull);const useClean=(lbMode==='clean'&&!!cleanSrc);const lbImg=document.getElementById('lb-img');lbImg.onload=()=>applyLightboxZoom();lbImg.src=useClean?cleanSrc:annotSrc;applyLightboxZoom();upgradeImg(lbImg,useClean?s.cleanFull:s.annotFull,()=>lbIdx===myIdx&&lbMode===myMode);const mb=document.getElementById('lb-mode-btn');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);const vbar=document.getElementById('lb-vp-bar');vbar.innerHTML='';for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx){const b=document.createElement('button');b.className='lb-btn'+(i===lbIdx?' active':'');b.textContent=SLIDES[i].vpShort;b.onclick=()=>openLightbox(i,lbMode);vbar.appendChild(b);}}}\n")
+    tail.push_str("function updateLightboxChrome(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const s=SLIDES[lbIdx];const embOnly=isEmbeddedOnly();const pageSlides=[];for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx)pageSlides.push({idx:i,sl:SLIDES[i]});}const anyNonEmb=embOnly&&(!s.cleanExact||pageSlides.some(p=>!p.sl.annotExact));const note=document.getElementById('lb-sandbox-note');if(note)note.classList.toggle('hidden',!anyNonEmb);const mb=document.getElementById('lb-mode-btn');if(mb){const cleanBlocked=embOnly&&!s.cleanExact;if(cleanBlocked){mb.textContent='Annotated (Clean in browser)';mb.classList.remove('active');mb.classList.add('is-fallback');mb.disabled=true;mb.title=SANDBOX_MSG;}else{const useClean=(lbMode==='clean');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);mb.classList.remove('is-fallback');mb.disabled=false;mb.title='';}}const vbar=document.getElementById('lb-vp-bar');if(vbar){vbar.innerHTML='';for(const p of pageSlides){const b=document.createElement('button');const isNonEmb=embOnly&&!p.sl.annotExact;b.className='lb-btn'+(p.idx===lbIdx?' active':'')+(isNonEmb?' is-fallback':'');b.textContent=p.sl.vpShort;if(isNonEmb){b.title=SANDBOX_MSG;if(p.idx!==lbIdx)b.disabled=true;}else{b.onclick=()=>openLightbox(p.idx,lbMode);}vbar.appendChild(b);}}}\n")
+    tail.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const myIdx=lbIdx;const s=SLIDES[lbIdx];if(isEmbeddedOnly()&&!s.cleanExact&&lbMode==='clean')lbMode='annotated';const myMode=lbMode;document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const cleanSrc=imgFromPool(s.cleanImg,s.clean||s.cleanFull);const annotSrc=imgFromPool(s.annotImg,s.annot||s.annotFull);const useClean=(lbMode==='clean'&&!!cleanSrc);const lbImg=document.getElementById('lb-img');lbImg.onload=()=>applyLightboxZoom();lbImg.src=useClean?cleanSrc:annotSrc;applyLightboxZoom();updateLightboxChrome();upgradeImg(lbImg,useClean?s.cleanFull:s.annotFull,()=>lbIdx===myIdx&&lbMode===myMode);}\n")
     tail.push_str("function openLightbox(idx,mode){if(idx<0||idx>=SLIDES.length)return;lbIdx=idx;lbMode=mode||'annotated';lbZoom='fit';renderLightbox();document.getElementById('lightbox').classList.remove('hidden');}\n")
     tail.push_str("function closeLightbox(){lbIdx=-1;lbDrag.active=false;document.getElementById('lightbox').classList.add('hidden');}\n")
     tail.push_str("function stepLightbox(d){if(lbIdx<0||SLIDES.length===0)return;lbIdx=(lbIdx+d+SLIDES.length)%SLIDES.length;lbZoom='fit';renderLightbox();}\n")
-    tail.push_str("function toggleLightboxMode(){if(lbIdx<0)return;lbMode=(lbMode==='clean')?'annotated':'clean';renderLightbox();}\n")
+    tail.push_str("function toggleLightboxMode(){if(lbIdx<0)return;const s=SLIDES[lbIdx];if(isEmbeddedOnly()&&!s.cleanExact)return;lbMode=(lbMode==='clean')?'annotated':'clean';renderLightbox();}\n")
     tail.push_str("const lbStage=document.getElementById('lb-stage');const lbImgEl=document.getElementById('lb-img');\n")
     tail.push_str("if(lbImgEl){lbImgEl.addEventListener('click',function(e){e.stopPropagation();if(lbDrag.moved){lbDrag.moved=false;return;}setLightboxZoom(lbZoom==='fit'?200:'fit');});}\n")
     tail.push_str("if(lbStage){lbStage.addEventListener('wheel',function(e){if(lbIdx<0)return;if(e.ctrlKey||e.metaKey){e.preventDefault();stepLightboxZoom(e.deltaY<0?1:-1);}},{passive:false});lbStage.addEventListener('mousedown',function(e){if(lbZoom==='fit'||e.button!==0)return;lbDrag.active=true;lbDrag.moved=false;lbDrag.sx=e.clientX;lbDrag.sy=e.clientY;lbDrag.sl=lbStage.scrollLeft;lbDrag.st=lbStage.scrollTop;lbStage.classList.add('is-dragging');});window.addEventListener('mousemove',function(e){if(!lbDrag.active)return;const dx=e.clientX-lbDrag.sx,dy=e.clientY-lbDrag.sy;if(Math.abs(dx)>4||Math.abs(dy)>4)lbDrag.moved=true;lbStage.scrollLeft=lbDrag.sl-dx;lbStage.scrollTop=lbDrag.st-dy;});window.addEventListener('mouseup',function(){if(!lbDrag.active)return;lbDrag.active=false;lbStage.classList.remove('is-dragging');});}\n")
@@ -1047,10 +1105,10 @@ pub fn generate_offline_html_report_opts(
     tail.push_str("hydrateImgs();if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',upgradeAllThumbs);}else{upgradeAllThumbs();}\n")
     tail.push_str("</script>\n</body>\n</html>\n")
 
-    // Emit deduplicated IMGS[] table with strict hard <850 KB cap (840,000 B ceiling when !portable_html)
+    // Emit deduplicated IMGS[] table with strict hard 880 KB cap (every page's primary WebP is budgeted to fit!)
     h.push_str("<script>\nconst IMGS=[")
     let shell_total = h.len() + tail.len() + 16u64
-    let hard_cap: u64 = 840000u64
+    let hard_cap: u64 = 880000u64
     let cur_total = shell_total
     let im_i: u64 = 0u64
     while im_i < img_pool.len() {

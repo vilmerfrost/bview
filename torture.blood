@@ -752,6 +752,19 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         let num_str = str_slice_copy(target, 10u64, target.len())
         let html = "<!doctype html><html><head><meta charset='utf-8'><title>Page ${num_str}</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fafafa;color:#111}.hdr{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:#fff;border:1px solid #e4e4e7;border-radius:8px;margin-bottom:18px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{background:#fff;border:1px solid #e4e4e7;border-radius:8px;padding:16px;min-height:110px}</style></head><body><div class='hdr'><strong>Workspace Route ${num_str}</strong><span>Active</span></div><div class='grid'><div class='card'><h3>Metric A-${num_str}</h3><p>Healthy throughput across node ${num_str}.</p></div><div class='card'><h3>Metric B-${num_str}</h3><p>Verified status for item ${num_str}.</p></div><div class='card'><h3>Metric C-${num_str}</h3><p>Latency stable on route ${num_str}.</p></div></div></body></html>"
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/" {
+        send_http_response(conn, FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /overview\r\n", body: "" })
+    } else if target == "/overview" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Workspace Overview</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.ov-hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}#ov-clip{width:70px;white-space:nowrap;overflow:hidden;border:1px solid #334155;padding:6px;background:#fff;color:#111}#ov-tiny{width:16px;height:16px;padding:0;border:1px solid #334155;background:#fff;color:#111;font-size:10px}#ov-low-c{color:#d4d4d8;background:#ffffff;font-size:13px;margin-top:12px}</style></head><body><div class='ov-hdr'><h1>Workspace Overview</h1><button id='ov-clip' type='button'>Publish All Changes Now</button></div><button id='ov-tiny' type='button' aria-label='Info'>i</button><p id='ov-low-c'>Subtle unreadable status text</p></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/products/97000050758" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Product 97000050758</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fafafa;color:#111}.pdp{background:#fff;border:1px solid #e4e4e7;border-radius:8px;padding:20px;max-width:720px}</style></head><body><div class='pdp'><h1>SKU 97000050758</h1><p>Final page 17 of 17 in catalog audit — guaranteed sharp WebP slot.</p></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s54-below-fold-and-fp" {
+        let svg_icon = "<svg width='40' height='40' viewBox='0 0 40 40' xmlns='http://www.w3.org/2000/svg'><rect width='40' height='40' rx='8' fill='%2318181b'/></svg>"
+        let svg_img = "data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%22120%22 height=%2290%22><rect width=%22120%22 height=%2290%22 fill=%22%23cbd5e1%22/></svg>"
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.4 Precision</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#09090b;color:#fafafa}.hero{padding:20px;background:#09090b;margin-bottom:24px;border:1px solid #27272a;border-radius:8px}.hero h1{margin:0;font-size:28px;color:#fafafa}mark.ink-stamp{position:relative;z-index:0;background:transparent;color:#000000;padding:0 6px}mark.ink-stamp::before{content:'';position:absolute;inset:-2px -4px;background:#E51732;z-index:-1;border-radius:3px}.tool-grid{display:grid;grid-template-columns:repeat(3,240px);gap:16px;margin-bottom:24px}.tool-card{background:#18181b;border:1px solid #27272a;border-radius:8px;padding:16px;color:#fafafa}.tool-card h3{margin:10px 0 6px;font-size:16px;color:#fafafa}.tool-card p{margin:0;font-size:13px;color:#d4d4d8}.cat-badge{display:inline-block;padding:2px 8px;border-radius:4px;background:#27272a;color:#fafafa;font-size:12px;margin-top:8px}.fold-spacer{height:1750px;background:#111113;border:1px dashed #27272a;margin:24px 0;padding:16px;color:#d4d4d8}.below-fold-grid{position:relative;display:grid;grid-template-columns:repeat(3,180px);gap:14px}.bf-card{background:#18181b;border:1px solid #27272a;border-radius:8px;padding:10px;color:#fafafa}.bf-card img{width:120px;height:90px;display:block;margin-bottom:8px}.bf-badge{display:inline-block;padding:2px 8px;border-radius:4px;background:#27272a;color:#fafafa;font-size:12px}</style></head><body><section class='hero'><h1>Pure <mark class='ink-stamp'>Blood 0.0.25</mark> Toolkit</h1></section><div class='tool-grid'><article class='tool-card'>${svg_icon}<span class='cat-badge'>Remote &amp; Fleet</span><h3>bssh</h3><p>Fast fleet SSH multiplexer.</p></article><article class='tool-card'>${svg_icon}<span class='cat-badge'>Remote &amp; Fleet</span><h3>bmerge</h3><p>Deterministic branch merge runner.</p></article><article class='tool-card'>${svg_icon}<span class='cat-badge'>Remote &amp; Fleet</span><h3>broute</h3><p>Edge traffic router inspector.</p></article></div><div class='fold-spacer'>Below-fold spacer pushing thumbnail grid past y=1900px</div><div class='below-fold-grid'><div class='bf-card' id='bf-1'><img src='${svg_img}' alt='Item 1'><span class='bf-badge'>Untagged</span></div><div class='bf-card' id='bf-2'><img src='${svg_img}' alt='Item 2'><span class='bf-badge'>Untagged</span></div><div class='bf-card' id='bf-3'><img src='${svg_img}' alt='Item 3'><span class='bf-badge'>Untagged</span></div></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
     } else if target == "/s53-review-and-untagged" {
         let li_b = std.bytes.Bytes.with_capacity(2048u64)
         let li_i: u64 = 1u64
@@ -4481,7 +4494,7 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
     )
     let portable_opt: Option<str> = try { std.sys.Fs.read_text(portable_path)? }
     let portable_ok = match portable_opt {
-        .Some(ptxt) => ptxt.contains("data:image/jpeg;base64,") && !ptxt.contains("<script src="),
+        .Some(ptxt) => ptxt.contains("data:image/webp;base64,") && !ptxt.contains("<script src="),
         .None => false,
     }
     html_ok = html_ok && portable_ok
@@ -5032,7 +5045,7 @@ fn check_31_slice52_t3_report_human_and_cleanup(
                 report_bytes = htxt.len()
                 report_human_ok = report_bytes > 5000u64
                     && report_bytes < 921600u64
-                    && htxt.contains("data:image/jpeg;base64,")
+                    && htxt.contains("data:image/webp;base64,")
                     && htxt.contains("data-full=\"./")
                     && htxt.contains("Cut-off focus ring")
                     && htxt.contains("Button too small to click easily")
@@ -5044,7 +5057,7 @@ fn check_31_slice52_t3_report_human_and_cleanup(
                     && htxt.contains("vp-tag")
                     && htxt.contains("filter-empty")
                     && htxt.contains("visRows")
-                rpt_dbg = "bytes=${report_bytes},jpg=${htxt.contains("data:image/jpeg;base64,")},copy=${htxt.contains("Copy fix for agent")}"
+                rpt_dbg = "bytes=${report_bytes},webp=${htxt.contains("data:image/webp;base64,")},copy=${htxt.contains("Copy fix for agent")}"
             }
         }
     }
@@ -5427,11 +5440,11 @@ fn check_34_slice53_sharp_budget_lightbox_discover_and_untagged(
                 let htxt_opt: Option<str> = try { std.sys.Fs.read_text(ar.html_report_path)? }
                 if htxt_opt is .Some(htxt) {
                     report16_bytes = htxt.len()
-                    let has_jpg = htxt.contains("data:image/jpeg;base64,")
+                    let has_webp = htxt.contains("data:image/webp;base64,")
                     let has_full = htxt.contains("data-full=\"./")
                     budget_ok = ar.pages_checked == 16u64
                         && ar.annotated_files.len() == 64u64
-                        && has_jpg
+                        && has_webp
                         && has_full
                         && report16_bytes > 20000u64
                         && report16_bytes < 870400u64
@@ -5449,7 +5462,7 @@ fn check_34_slice53_sharp_budget_lightbox_discover_and_untagged(
                         && htxt.contains(">200%</button>")
                         && htxt.contains(">−<")
                         && htxt.contains(">+<")
-                    rpt16_dbg = "bytes=${report16_bytes},shots=${ar.annotated_files.len()},jpg=${has_jpg},full=${has_full}"
+                    rpt16_dbg = "bytes=${report16_bytes},shots=${ar.annotated_files.len()},webp=${has_webp},full=${has_full}"
                 }
             }
         }
@@ -5538,6 +5551,233 @@ export const routes = [
     TortureCaseResult { name: "slice53_sharp_budget_lightbox_discover_and_untagged", passed, elapsed_ms: elapsed, detail }
 }
 
+// Check 35: Slice 5.4 — 17-page audit embeds valid data:image/webp;base64, for ALL 17/17 pages (including page 17 /products/97000050758!), stays < 900 KB, .lb-stage.is-zoomed img has flex-shrink:0 & ACTUALLY enlarges at 300% in real Chrome, and redirected / -> /overview shows matching issue counts in summary table & detail card!
+fn check_35_slice54_webp_all_pages_zoom_and_redirect(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s54-c35")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice54_webp_all_pages_zoom_and_redirect", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice54_webp_all_pages_zoom_and_redirect", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    let (up_rc, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+
+    // Build 17-page audit: page 1 = "/" (302 -> /overview with planted bugs), pages 2..16 = /s53-page-2..16, page 17 = /products/97000050758
+    let urls17_b = std.bytes.Bytes.with_capacity(640u64)
+    urls17_b.push_str("${base_url}/")
+    let pi: u64 = 2u64
+    while pi <= 16u64 {
+        urls17_b.push_str(",${base_url}/s53-page-${pi}")
+        pi = pi + 1u64
+    }
+    urls17_b.push_str(",${base_url}/products/97000050758")
+    let urls17 = std.text.from_utf8_lossy(urls17_b.view_of())
+
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_audit\",\"arguments\":{\"urls\":${json_quote(urls17)},\"viewports\":\"1280x800,1440x900\",\"html_report\":true,\"settle_ms\":100}}}"
+    let webp_all17_ok = false
+    let size_ok = false
+    let zoom_ok = false
+    let redir_ok = false
+    let sandbox_label_ok = false
+    let report17_bytes: u64 = 0u64
+    let dbg = ""
+
+    if up_rc == 0u8 {
+        if handle_mcp_line(mcp_req, state_dir) is .Some(mresp) {
+            let rb = std.bytes.Bytes.with_capacity(mresp.len())
+            rb.push_str(mresp)
+            let cur = std.json.Cursor.new(rb.view_of())
+            let inner = ""
+            if cur_opt_field(cur, "result") is .Some(rc) {
+                if cur_opt_field(rc, "content") is .Some(cc) {
+                    let it = cc
+                    let el_opt: Option<std.json.Cursor> = match try { it.next_elem()? } { .Ok(v) => v, .Err(_) => .None }
+                    if el_opt is .Some(el) {
+                        inner = cur_str_or(el, "text", "")
+                    }
+                }
+            }
+            if try { std.json.decode<AuditReport>(inner)? } is .Ok(ar) {
+                let htxt_opt: Option<str> = try { std.sys.Fs.read_text(ar.html_report_path)? }
+                if htxt_opt is .Some(htxt) {
+                    report17_bytes = htxt.len()
+                    size_ok = ar.pages_checked == 17u64
+                        && report17_bytes > 20000u64
+                        && report17_bytes < 921600u64
+                        && htxt.contains("data:image/webp;base64,")
+                        && !htxt.contains("data:image/jpeg;base64,")
+                        && htxt.contains(".lb-stage.is-zoomed img{flex-shrink:0;")
+                    sandbox_label_ok = htxt.contains("Full-HD PNGs & all viewports available when opened in browser")
+
+                    // Open the generated report.html in REAL headless Chrome to verify:
+                    // 1) ALL 17/17 pages (including page 17 /products/97000050758) have a valid data:image/webp;base64, in IMGS[]!
+                    // 2) Lightbox 300% zoom ACTUALLY enlarges #lb-img width (>2.2x Fit) with flex-shrink:0!
+                    // 3) Redirected "/" -> "/overview" shows matching positive issue counts in summary table & #page-0 card!
+                    if try { CdpClient.connect(ws_url, 8000u64)? } is .Ok(client) {
+                        if try { session_create(mut client, "s54-rpt-verify", viewport_desktop())? } is .Ok(sess) {
+                            let file_url = "file://${ar.html_report_path}"
+                            if try { session_navigate_settled(mut client, mut sess, file_url, 8000u64, 300u64)? } is .Ok(_) {
+                                let verify_js = r##"new Promise((resolve) => {
+                                  try {
+                                    const pagesWithWebp = new Set();
+                                    let page17WebpLen = 0;
+                                    for (const sl of SLIDES) {
+                                      const u = (sl.annotImg >= 0 && sl.annotImg < IMGS.length) ? IMGS[sl.annotImg] : '';
+                                      if (u && u.startsWith('data:image/webp;base64,') && u.length > 200) {
+                                        pagesWithWebp.add(sl.pageIdx);
+                                        if (sl.pageIdx === 16) page17WebpLen = u.length;
+                                      }
+                                    }
+                                    // Verify redirected "/" summary table row vs #page-0 detail card
+                                    const rowLink = document.querySelector('a[href="#page-0"]');
+                                    const rowTr = rowLink ? rowLink.closest('tr') : null;
+                                    const tableCells = rowTr ? rowTr.querySelectorAll('td') : [];
+                                    const tableTxt = tableCells.length >= 6 ? (tableCells[5].textContent || '').trim() : '';
+                                    const tableCount = parseInt(tableTxt, 10) || 0;
+                                    const card = document.getElementById('page-0');
+                                    const cardMeta = card ? (card.querySelector('.page-meta') ? card.querySelector('.page-meta').textContent : '') : '';
+                                    const cardMetaCount = parseInt(cardMeta, 10) || 0;
+                                    const cardRows = card ? card.querySelectorAll('.bug-row').length : 0;
+                                    const cardNoIssues = card ? (card.textContent || '').includes('No issues detected') : true;
+
+                                    // Live lightbox 300% zoom verification
+                                    openLightbox(0, 'annotated');
+                                    const img = document.getElementById('lb-img');
+                                    const stage = document.getElementById('lb-stage');
+                                    setTimeout(() => {
+                                      const fitW = Math.round(img.getBoundingClientRect().width);
+                                      setLightboxZoom(300);
+                                      setTimeout(() => {
+                                        const z300W = Math.round(img.getBoundingClientRect().width);
+                                        const fs = getComputedStyle(img).flexShrink;
+                                        const scrollOk = stage.scrollWidth > stage.clientWidth;
+                                        resolve(JSON.stringify({
+                                          webpPages: pagesWithWebp.size,
+                                          page17WebpLen: page17WebpLen,
+                                          fitW: fitW,
+                                          z300W: z300W,
+                                          flexShrink: fs,
+                                          scrollOk: scrollOk,
+                                          tableCount: tableCount,
+                                          cardMetaCount: cardMetaCount,
+                                          cardRows: cardRows,
+                                          cardNoIssues: cardNoIssues
+                                        }));
+                                      }, 60);
+                                    }, 120);
+                                  } catch (e) {
+                                    resolve(JSON.stringify({ err: String(e) }));
+                                  }
+                                })"##
+                                if try { session_eval_raw(mut client, sess.cdp_session_id, verify_js, 8000u64)? } is .Ok(vres) {
+                                    dbg = vres.clone()
+                                    let vb = std.bytes.Bytes.with_capacity(vres.len())
+                                    vb.push_str(vres)
+                                    let vc = std.json.Cursor.new(vb.view_of())
+                                    let wp = cur_i64_or(vc, "webpPages", 0i64)
+                                    let p17 = cur_i64_or(vc, "page17WebpLen", 0i64)
+                                    let fit_w = cur_i64_or(vc, "fitW", 0i64)
+                                    let z300_w = cur_i64_or(vc, "z300W", 0i64)
+                                    let fsh = cur_str_or(vc, "flexShrink", "")
+                                    let scr_ok = cur_bool_or(vc, "scrollOk", false)
+                                    let t_cnt = cur_i64_or(vc, "tableCount", 0i64)
+                                    let cm_cnt = cur_i64_or(vc, "cardMetaCount", 0i64)
+                                    let cr_cnt = cur_i64_or(vc, "cardRows", 0i64)
+                                    let no_iss = cur_bool_or(vc, "cardNoIssues", true)
+                                    webp_all17_ok = wp == 17i64 && p17 > 200i64
+                                    zoom_ok = fsh == "0" && fit_w > 200i64 && z300_w >= fit_w * 2i64 && scr_ok
+                                    redir_ok = t_cnt >= 2i64 && cm_cnt == t_cnt && cr_cnt == t_cnt && !no_iss
+                                }
+                            }
+                            session_close(mut client, sess)
+                        }
+                        CdpClient.close(move client)
+                    }
+                }
+            }
+        }
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = size_ok && webp_all17_ok && zoom_ok && redir_ok && sandbox_label_ok
+    let detail = if passed {
+        "17/17 pages embedded crisp data:image/webp;base64, (including page 17 /products/97000050758!) in ${report17_bytes}B (<900KB), 300% zoom enlarged live with flex-shrink:0, / -> /overview matched table & card counts (${dbg})"
+    } else {
+        "size=${size_ok}(${report17_bytes}B) webp17=${webp_all17_ok} zoom=${zoom_ok} redir=${redir_ok} sandbox=${sandbox_label_ok} dbg=${dbg}"
+    }
+    TortureCaseResult { name: "slice54_webp_all_pages_zoom_and_redirect", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 36: Slice 5.4 — Below-fold 3x "Untagged" thumbnail cards at top: 1900px ARE caught on 1280x800 & 1440x900; 3 sibling cards with distinct <h3> titles sharing "Remote & Fleet" category badge give 0 DUPLICATE_ITEM_LABEL false alarms; and <mark> with ::before { background: #E51732; z-index: -1 } gives 0 LOW_CONTRAST false alarms!
+fn check_36_slice54_below_fold_untagged_category_and_before_bg(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let vp_1280 = ViewportSpec { name: "1280x800", width: 1280u64, height: 800u64, dpr: 1.0, mobile: false }
+    let vp_1440 = ViewportSpec { name: "1440x900", width: 1440u64, height: 900u64, dpr: 1.0, mobile: false }
+    let passed = false
+    let dbg = ""
+    match try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s54-below-fold-and-fp",
+            [vp_1280, vp_1440],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    } {
+        .Ok(r) => {
+            let untagged_1280 = false
+            let untagged_1440 = false
+            let untagged_below_fold = false
+            let cat_fp = false
+            for b in r.bugs {
+                if b.kind == "DUPLICATE_ITEM_LABEL" {
+                    if b.detail.contains("Untagged") {
+                        if b.viewport == "1280x800" { untagged_1280 = true }
+                        if b.viewport == "1440x900" { untagged_1440 = true }
+                        if b.y >= 1800.0 { untagged_below_fold = true }
+                    }
+                    if b.detail.contains("Remote") || b.label.contains("Remote") {
+                        cat_fp = true
+                    }
+                }
+            }
+            let lc = r.summary.low_contrast
+            dbg = "u1280=${untagged_1280},u1440=${untagged_1440},belowFold=${untagged_below_fold},catFP=${cat_fp},lowContrast=${lc},dupTotal=${r.summary.duplicate_item_label}"
+            passed = untagged_1280 && untagged_1440 && untagged_below_fold && !cat_fp && lc == 0u64
+        },
+        .Err(e) => {
+            dbg = e.message
+        },
+    }
+    let elapsed = t.elapsed_ms()
+    let detail = if passed {
+        "caught below-fold 3× \"Untagged\" at y>=1800px on 1280x800 & 1440x900, 0 DUPLICATE_ITEM_LABEL FPs on 3 cards with distinct <h3> sharing \"Remote & Fleet\", and 0 LOW_CONTRAST FPs on <mark>::before #E51732 (${dbg})"
+    } else {
+        dbg
+    }
+    TortureCaseResult { name: "slice54_below_fold_untagged_category_and_before_bg", passed, elapsed_ms: elapsed, detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -5611,6 +5851,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_32_slice52_guard_precision_untagged_and_discover(ws_url, base_url))
         cases.push(check_33_slice53_ref_click_invite_and_map_settle(base_url))
         cases.push(check_34_slice53_sharp_budget_lightbox_discover_and_untagged(ws_url, base_url))
+        cases.push(check_35_slice54_webp_all_pages_zoom_and_redirect(ws_url, base_url))
+        cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -5627,7 +5869,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 34u64,
+        ok: passed == total && total == 36u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

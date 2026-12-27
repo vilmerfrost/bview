@@ -81,6 +81,7 @@ pub struct ItemLabelEntry {
     pub selector: str,
     pub label: str,
     pub is_card_or_thumb: bool = false,
+    pub card_title: str = "",
     pub x: f64,
     pub y: f64,
     pub w: f64,
@@ -430,6 +431,37 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       }
     }
     return false;
+  }
+
+  function isCollapsedClip(el) {
+    let cur = el.parentElement;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const pcs = getComputedStyle(cur);
+      if (pcs.overflowX === 'hidden' || pcs.overflowX === 'clip' || pcs.overflowY === 'hidden' || pcs.overflowY === 'clip') {
+        const ar = cur.getBoundingClientRect();
+        if (ar.width <= 1 || ar.height <= 1) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function extractCardPrimaryTitle(card, excludeEl) {
+    if (!card || card.nodeType !== 1) return '';
+    const exclTxt = excludeEl ? (excludeEl.innerText || excludeEl.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
+    const headings = card.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    for (const h of headings) {
+      if (h === excludeEl || (excludeEl && excludeEl.contains(h)) || isHidden(h)) continue;
+      const t = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length >= 1 && t.toLowerCase() !== exclTxt) return t.slice(0, 80);
+    }
+    const strongs = card.querySelectorAll('strong, b, dt, [class*="title"], [class*="name"], [class*="heading"]');
+    for (const s of strongs) {
+      if (s === excludeEl || (excludeEl && (excludeEl.contains(s) || s.contains(excludeEl))) || isHidden(s)) continue;
+      const t = (s.innerText || s.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length >= 1 && t.toLowerCase() !== exclTxt) return t.slice(0, 80);
+    }
+    return '';
   }
 
   function isScrolledOutOfAncestorClip(el, r) {
@@ -1026,8 +1058,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       }
     }
 
-    // Collect sibling card/thumbnail item labels for DUPLICATE_ITEM_LABEL (>=3 identical untagged/placeholder or image-tile labels)
-    if (!srOnly && !clippedOut && el.children.length >= 3 && itemLabelGroups.length < 120 && tag !== 'tr' && tag !== 'table' && tag !== 'thead' && tag !== 'select') {
+    // Collect sibling card/thumbnail item labels for DUPLICATE_ITEM_LABEL across the FULL document height (do NOT skip below-fold cards!)
+    if (!srOnly && !isCollapsedClip(el) && el.children.length >= 3 && itemLabelGroups.length < 240 && tag !== 'tr' && tag !== 'table' && tag !== 'thead' && tag !== 'select') {
       const lblItems = [];
       for (const ch of el.children) {
         if (isHidden(ch)) continue;
@@ -1035,7 +1067,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         if (!cardTags.has(ctag) && ctag !== 'button') continue;
         const cr = ch.getBoundingClientRect();
         const ccs = getComputedStyle(ch);
-        if (cr.width < 32 || cr.height < 24 || isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
+        if (cr.width < 32 || cr.height < 24 || isSrOnly(ch, ccs, cr) || isCollapsedClip(ch)) continue;
         // Extract caption/badge/aria/alt label text from card or <button> image tile
         let txt = '';
         const childImg = ch.querySelector('img');
@@ -1075,6 +1107,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
             selector: cssPath(ch),
             label: txt,
             is_card_or_thumb: isCardThumb,
+            card_title: extractCardPrimaryTitle(ch, null),
             x: Math.round(cr.left * 10) / 10,
             y: Math.round(cr.top * 10) / 10,
             w: Math.round(cr.width * 10) / 10,
@@ -1324,9 +1357,10 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   }
   function findMediaCardAncestor(el) {
     let cur = el;
+    const maxCardH = Math.max(vh * 0.85, 800);
     for (let d = 0; d < 5 && cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement; d++) {
       const cr = cur.getBoundingClientRect();
-      if (cr.width >= 48 && cr.height >= 40 && cr.width < vw * 0.85 && cr.height < vh * 0.85 && hasThumbOrMediaBox(cur)) {
+      if (cr.width >= 48 && cr.height >= 40 && cr.width < vw * 0.85 && cr.height < maxCardH && hasThumbOrMediaBox(cur)) {
         return cur;
       }
       cur = cur.parentElement;
@@ -1339,7 +1373,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     if (isHidden(bel)) continue;
     const br = bel.getBoundingClientRect();
     const bcs = getComputedStyle(bel);
-    if (br.width <= 0 || br.height <= 0 || isSrOnly(bel, bcs, br) || isScrolledOutOfAncestorClip(bel, br)) continue;
+    // Scan full document height (do NOT skip below-fold media/thumbnail cards!)
+    if (br.width <= 0 || br.height <= 0 || isSrOnly(bel, bcs, br) || isCollapsedClip(bel)) continue;
     const own = getOwnTrimmedText(bel);
     if (own.length < 2 || own.length > 24) continue;
     const low = own.toLowerCase();
@@ -1371,6 +1406,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         selector: cssPath(card || bel),
         label: own,
         is_card_or_thumb: !!card || isPhWord,
+        card_title: card ? extractCardPrimaryTitle(card, bel) : '',
         x: Math.round(mr.left * 10) / 10,
         y: Math.round(mr.top * 10) / 10,
         w: Math.round(mr.width * 10) / 10,
@@ -1379,7 +1415,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     }
   }
   for (const [, bk] of badgeBuckets) {
-    if (bk.items.length >= 3 && itemLabelGroups.length < 160) {
+    if (bk.items.length >= 3 && itemLabelGroups.length < 300) {
       itemLabelGroups.push({ container_selector: bk.container, items: bk.items });
     }
   }
@@ -2188,8 +2224,20 @@ fn classify_duplicate_item_labels(
                     let all_media_tiles = for d in dups {
                         if !d.is_card_or_thumb { break false }
                     } else { true }
+                    // Zero false alarm on shared category tags: if sibling cards each have distinct primary heading titles
+                    // (e.g. bssh / bmerge / broute sharing "Remote & Fleet"), skip UNLESS the repeated label is a placeholder word!
+                    let seen_titles: Map<str, bool> = Map.new()
+                    let all_distinct_titles = for d in dups {
+                        let ct = ascii_lower(d.card_title.trim())
+                        if ct.is_empty() || ct == lk || seen_titles.contains(ct) {
+                            break false
+                        }
+                        seen_titles.insert(ct, true)
+                    } else {
+                        true
+                    }
                     let should_flag = is_placeholder_item_label(lk)
-                        || (all_media_tiles && lk.len() <= 24u64 && !is_generic_action_word(lk))
+                        || (!all_distinct_titles && all_media_tiles && lk.len() <= 24u64 && !is_generic_action_word(lk))
                     if should_flag {
                         let first = dups[0]
                         let dedup_key = "${ascii_lower(grp.container_selector)}|${lk}"
@@ -2877,4 +2925,29 @@ test "geometry grouping, empty image, row misalignment, and zero-fp sr-only/chec
     assert grouped.len() == 1u64
     assert grouped[0].count == 10u64
     assert grouped[0].viewports.len() == 2u64
+}
+
+test "duplicate item label exempts shared category tags on cards with distinct headings while catching untagged" {
+    let cat_grp = ItemLabelGroup {
+        container_selector: "#tool-grid",
+        items: [
+            ItemLabelEntry { selector: "#card-1", label: "Remote & Fleet", is_card_or_thumb: true, card_title: "bssh", x: 0.0, y: 100.0, w: 220.0, h: 140.0 },
+            ItemLabelEntry { selector: "#card-2", label: "Remote & Fleet", is_card_or_thumb: true, card_title: "bmerge", x: 240.0, y: 100.0, w: 220.0, h: 140.0 },
+            ItemLabelEntry { selector: "#card-3", label: "Remote & Fleet", is_card_or_thumb: true, card_title: "broute", x: 480.0, y: 100.0, w: 220.0, h: 140.0 },
+        ],
+    }
+    let untagged_grp = ItemLabelGroup {
+        container_selector: "#below-fold-thumbs",
+        items: [
+            ItemLabelEntry { selector: "#thumb-1", label: "Untagged", is_card_or_thumb: true, card_title: "Product 1", x: 0.0, y: 1900.0, w: 160.0, h: 120.0 },
+            ItemLabelEntry { selector: "#thumb-2", label: "Untagged", is_card_or_thumb: true, card_title: "Product 2", x: 180.0, y: 1900.0, w: 160.0, h: 120.0 },
+            ItemLabelEntry { selector: "#thumb-3", label: "Untagged", is_card_or_thumb: true, card_title: "Product 3", x: 360.0, y: 1900.0, w: 160.0, h: 120.0 },
+        ],
+    }
+    let out: Vec<Bug> = Vec.new()
+    classify_duplicate_item_labels([cat_grp, untagged_grp], "1440x900", mut out)
+    assert out.len() == 1u64
+    assert out[0].kind == "DUPLICATE_ITEM_LABEL"
+    assert out[0].detail.contains("Untagged")
+    assert !out[0].detail.contains("Remote & Fleet")
 }

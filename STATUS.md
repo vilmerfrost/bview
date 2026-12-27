@@ -1,7 +1,7 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 (Lightbox Zoom + Hard `<850 KB` Sharp Report + Bulletproof Ref Clicks + Final 6 Field Fixes) + 34/34 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + 36/36 Adversarial Torture Suite
 
 ## Completed Capabilities
 
@@ -83,11 +83,26 @@
   - **Deep nested `"Untagged"` / placeholder card caption scan:** Scans visible badge/caption elements (`span`, `div`, `p`, `figcaption`, `small`, `label`, `button` media tiles) for placeholder words (`untagged`, `untitled`, `no label`, `unknown`, `placeholder`, `no image`, `unnamed`) and identical short captions (`2–24` chars) inside `>= 3` media/thumbnail cards, grouping into one `DUPLICATE_ITEM_LABEL` finding (`3× "Untagged"`).
   - **Settle-aware `bview_map`:** Runs `wait_for_page_settle` honoring `settle_ms` before snapshotting already-open sessions and honestly reports `ready: false`, `settle_capped: true`, `status: "SETTLE_CAPPED"` when capped.
 
+### Slice 5.4 — Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast
+- [x] **Razor-Sharp WebP Embedded Screenshots + Guaranteed Per-Page Slot (`check.blood`, `audit.blood`, `report.blood`):**
+  - Switched all embedded report screenshots from blurry JPEG (`q=62`) to **crisp `WebP` (`data:image/webp;base64,`, `q=82`, full sharp `1280 px` width when within budget)** via single-IPC adaptive Chrome canvas encoding (`encode_webp_within_budget_cdp`).
+  - Enforced guaranteed equal per-page slots (`rem_budget / rem_pages` under an `880 KB` hard total HTML cap) so EVERY audited page (including page `17/17` `/products/97000050758`) ALWAYS receives its own embedded WebP (`263,190 B` / `257.0 KB` for 17 pages × 2 viewports; `273,537 B` / `267.1 KB` for 16 pages × 4 viewports).
+  - Added subtle sandboxed-preview labeling (`"Full-HD PNGs & all viewports available when opened in browser"`) on non-embedded viewports and Clean toggle when sibling full-HD PNGs cannot load, instead of silently switching tabs to the exact same image.
+- [x] **Working Lightbox Zoom (`150%`, `200%`, `300%` Actually Enlarge the Image!):**
+  - Added `flex-shrink: 0; max-width: none; max-height: none;` and explicit `width` + `minWidth` pixel sizing on `.lb-stage.is-zoomed img` so `150%`/`200%`/`300%` truly enlarge in flex containers (`1312 px → 3840 px` verified live in Chrome) with smooth drag-to-pan and scrolling.
+- [x] **Below-Fold `DUPLICATE_ITEM_LABEL` + Zero Category-Tag False Alarms (`geometry.blood`):**
+  - Scans all visible media/thumbnail cards across the full document height (no longer skipping cards below `window.innerHeight`, catching `3× "Untagged"` at `top: 1900 px` on both `1280×800` and `1440×900`).
+  - Extracts each card's primary heading title (`h1`–`h6` / strong title text) and only flags `DUPLICATE_ITEM_LABEL` when EITHER the repeated label is a placeholder/untagged word OR the sibling cards do NOT each have distinct primary titles — eliminating false alarms on shared category tags like `"Remote & Fleet"` across `bssh`/`bmerge`/`broute`.
+- [x] **Redirect Page Card Matching (`audit.blood`, `report.blood`):**
+  - Keyed per-page bugs and `report.html` findings directly to each audited `page_index` (and stamped audited route path + optional `final_url`), guaranteeing `/` → `/overview` summary table rows, detail cards, and lightbox captions always agree on exact issue counts.
+- [x] **`::before` / `::after` Pseudo-Element Background Contrast (`a11y.blood`):**
+  - When computing an element's effective background color, if the element itself has transparent background (`alpha === 0`), inspects `::after` and `::before` pseudo-elements positioned behind text (`z-index < 0`), eliminating `1.0:1` `LOW_CONTRAST` false alarms on ink-stamp `<mark>` elements with colored `::before` backgrounds (`#E51732`).
+
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`15/15` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.5 MB` / `4,694,642 B` native binary)
-- `./bview torture-check --all`: PASS (`34/34` real headless Chrome checks in `103,833 ms`, `0` leftover Chrome processes)
+- `blood test`: PASS (`16/16` unit tests passing)
+- `blood build --release -o ./bview`: PASS (`4.5 MB` / `4,727,698 B` native binary)
+- `./bview torture-check --all`: PASS (`36/36` real headless Chrome checks in `111,356 ms`, `0` leftover Chrome processes)
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)
