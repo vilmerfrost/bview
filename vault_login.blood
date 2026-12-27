@@ -4,6 +4,9 @@ namespace bview
 // Strict 0600 local grant allowlist, live CDP window.location.origin verification,
 // zero-CLI-arg secret fetch, immediate memory zeroization, blind_locked session guard.
 
+pub const LOGIN_IPC_TIMEOUT_MS: u64 = 60000u64
+pub const OP_CLI_TIMEOUT_MS: u64 = 55000u64
+
 pub struct VaultGrant {
     pub alias: str,
     pub op_item: str,
@@ -11,6 +14,18 @@ pub struct VaultGrant {
     pub user_selector: str,
     pub pass_selector: str,
     pub submit_selector: str,
+}
+
+@derive(std.Json)
+pub struct LoginStatusReport {
+    pub ok: bool,
+    pub session_id: str,
+    pub logged_in: bool,
+    pub blind_locked: bool,
+    pub origin: str,
+    pub url: str,
+    @std.Json(omit_empty)
+    pub grant: str = "",
 }
 
 @derive(std.Json)
@@ -282,7 +297,7 @@ fn run_op_read(op_bin: str, secret_ref: str) -> std.bytes.Bytes needs { std.sys.
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 30000u64 * 1000000u64,
+        timeout_ns: OP_CLI_TIMEOUT_MS * 1000000u64,
     }
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => fail berr("op_exec", "failed executing 1Password CLI (op)")
@@ -323,7 +338,7 @@ fn fetch_op_credentials(op_bin: str, op_item: str) -> (std.bytes.Bytes, std.byte
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 30000u64 * 1000000u64,
+        timeout_ns: OP_CLI_TIMEOUT_MS * 1000000u64,
     }
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => fail berr("op_exec", "failed executing 1Password CLI (op item get)")
@@ -660,6 +675,8 @@ pub fn session_blind_login_opts(
             .Ok(_) => (),
             .Err(_) => (),
         }
+        sess.logged_in = false
+        sess.login_grant = ""
         sess.last_used_ms = now_ms()
         return BlindLoginReport {
             ok: false,
@@ -680,6 +697,8 @@ pub fn session_blind_login_opts(
             sess.url = cur_u
         }
     }
+    sess.logged_in = true
+    sess.login_grant = grant_alias.clone()
     sess.last_used_ms = now_ms()
 
     BlindLoginReport {
@@ -691,6 +710,31 @@ pub fn session_blind_login_opts(
         session_id: sess.session_id.clone(),
         blind_locked: true,
         elapsed_ms: timer.elapsed_ms(),
+    }
+}
+
+pub fn session_login_status(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+) -> LoginStatusReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let live_origin = match try { session_eval_raw(mut client, sess.cdp_session_id, "window.location.origin", 3000u64)? } {
+        .Ok(o) => o,
+        .Err(_) => fail berr("session_lost", "session '${sess.session_id}' target closed or unreachable"),
+    }
+    let live_url = match try { session_eval_raw(mut client, sess.cdp_session_id, "window.location.href", 3000u64)? } {
+        .Ok(u) => if !u.is_empty() { u } else { sess.url.clone() },
+        .Err(_) => sess.url.clone(),
+    }
+    sess.url = live_url.clone()
+    sess.last_used_ms = now_ms()
+    LoginStatusReport {
+        ok: true,
+        session_id: sess.session_id.clone(),
+        logged_in: sess.logged_in,
+        blind_locked: sess.blind_locked,
+        origin: redact_text(live_origin),
+        url: clean_network_url(live_url),
+        grant: sess.login_grant.clone(),
     }
 }
 
@@ -828,9 +872,9 @@ pub fn auth_clone_sessions(
     to_sids: Vec<str>,
 ) -> AuthCloneReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let timer = std.time.Timer.start()
-    let (src_cdp_sid, src_vp, src_blind) = match sessions.get_view(from_sid) {
-        .Some(s) => (s.cdp_session_id.clone(), s.viewport.clone(), s.blind_locked),
-        .None => fail berr("no_session", "source session '${from_sid}' not found for auth-clone"),
+    let (src_cdp_sid, src_vp, src_blind, src_logged_in, src_grant) = match sessions.get_view(from_sid) {
+        .Some(s) => (s.cdp_session_id.clone(), s.viewport.clone(), s.blind_locked, s.logged_in, s.login_grant.clone()),
+        .None => fail berr("session_lost", "source session '${from_sid}' not found for auth-clone"),
     }
 
     // 1. Read cookies strictly in RAM via CDP Network.getCookies
@@ -896,6 +940,10 @@ pub fn auth_clone_sessions(
 
         if src_blind {
             dst.blind_locked = true
+        }
+        if src_logged_in {
+            dst.logged_in = true
+            dst.login_grant = src_grant.clone()
         }
         dst.last_used_ms = now_ms()
         sessions.insert(dst.session_id.clone(), move dst)

@@ -841,7 +841,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
             let raw_url = cur_str_or(req_c, "url", "")
             let meth = cur_str_or(req_c, "method", "GET")
             bucket.pending.insert(req_id.clone(), PendingNetReq {
-                url: redact_text(raw_url),
+                url: clean_network_url(raw_url),
                 method: meth,
                 resource_type: rtype.clone(),
                 start_ms: cur_ms,
@@ -858,6 +858,9 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
             let raw_url = cur_str_or(rc, "url", "")
             let status = cur_i64_or(rc, "status", 0i64)
             let status_text = cur_str_or(rc, "statusText", "")
+            let from_disk = cur_bool_or(rc, "fromDiskCache", false)
+            let from_prefetch = cur_bool_or(rc, "fromPrefetchCache", false)
+            let from_cache = (status == 304i64) || from_disk || from_prefetch
             let (meth, dur_ms) = match bucket.pending.get_view(req_id) {
                 .Some(p) => {
                     let dt = if cur_ms >= p.start_ms { cur_ms - p.start_ms } else { 0u64 }
@@ -865,7 +868,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 },
                 .None => ("GET", 0u64),
             }
-            let clean_url = redact_text(raw_url)
+            let clean_url = clean_network_url(raw_url)
             let is_ok = status >= 200i64 && status < 400i64
             let err_txt = if is_ok { "" } else { redact_text(status_text) }
             if dur_ms > bucket.slowest_request_ms {
@@ -881,6 +884,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 error_text: err_txt,
                 resource_type: rtype,
                 duration_ms: dur_ms,
+                from_cache,
             })
         }
     } else if method == "Network.loadingFinished" {
@@ -914,13 +918,14 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 .None => ("", "GET", 0u64),
             }
             bucket.push_network(NetworkEntry {
-                url: redact_text(url),
+                url: clean_network_url(url),
                 method: meth,
                 status: 0i64,
                 ok: false,
                 error_text: redact_text(err_txt),
                 resource_type: rtype,
                 duration_ms: dur_ms,
+                from_cache: false,
             })
         }
     }

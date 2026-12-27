@@ -42,6 +42,16 @@ pub struct RowGroup {
 }
 
 @derive(std.Json)
+pub struct PlaceholderSlot {
+    pub selector: str,
+    pub label: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json)
 pub struct GeomElem {
     pub idx: i64,
     pub parent_idx: i64,
@@ -72,12 +82,19 @@ pub struct GeomElem {
     pub img_complete: bool,
     pub img_natural_w: i64,
     pub img_src_empty: bool = false,
+    pub img_loading: str = "",
+    pub img_is_lazy: bool = false,
+    pub img_offscreen: bool = false,
     pub hidden: bool,
     pub is_sr_only: bool = false,
     pub is_checkbox_or_radio: bool = false,
     pub is_media_overlay_control: bool = false,
     pub clipped_out_of_view: bool = false,
     pub has_own_text: bool,
+    pub has_visible_text: bool = true,
+    pub pseudo_only_overflow: bool = false,
+    pub is_media_wrapper: bool = false,
+    pub text_overflows_box: bool = true,
     pub hit_top_idx: i64,
     pub hit_top_selector: str,
     pub hit_top_is_modal: bool,
@@ -87,6 +104,8 @@ pub struct GeomElem {
 @derive(std.Json)
 pub struct GeomSnapshot {
     pub url: str,
+    pub title: str = "",
+    pub body_snippet: str = "",
     pub vw: f64,
     pub vh: f64,
     pub doc_scroll_w: f64,
@@ -95,6 +114,7 @@ pub struct GeomSnapshot {
     pub has_open_modal: bool,
     pub elements: Vec<GeomElem>,
     pub row_groups: Vec<RowGroup> = [],
+    pub empty_placeholders: Vec<PlaceholderSlot> = [],
 }
 
 // Single fast JS probe for `bview map`: extracts ONLY visible interactive/semantic elements.
@@ -386,6 +406,111 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return false;
   }
 
+  function collectVisibleTextNodes(root) {
+    const nodes = [];
+    function walk(n) {
+      if (!n) return;
+      if (n.nodeType === 3) {
+        if (n.textContent && n.textContent.trim().length > 0) nodes.push(n);
+        return;
+      }
+      if (n.nodeType !== 1) return;
+      const t = n.tagName.toLowerCase();
+      if (t === 'script' || t === 'style' || t === 'noscript' || t === 'template' || t === 'svg') return;
+      if (n !== root) {
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+        const nr = n.getBoundingClientRect();
+        if (isSrOnly(n, cs, nr)) return;
+      }
+      for (const ch of n.childNodes) walk(ch);
+    }
+    walk(root);
+    return nodes;
+  }
+
+  function hasEmptyPseudoExpander(el) {
+    for (const ps of ['::before', '::after']) {
+      try {
+        const pcs = getComputedStyle(el, ps);
+        if (!pcs) continue;
+        const cnt = (pcs.content || '').trim();
+        if (!cnt || cnt === 'none' || cnt === 'normal') continue;
+        const inner = cnt.replace(/^["']|["']$/g, '').trim();
+        if (inner.length === 0) {
+          const pw = parseFloat(pcs.width) || 0;
+          const ph = parseFloat(pcs.height) || 0;
+          if (pcs.position === 'absolute' || pcs.position === 'fixed' || pw > 0 || ph > 0) {
+            return true;
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function checkTextOverflowsBox(el, r, textNodes) {
+    if (!textNodes || textNodes.length === 0) return false;
+    try {
+      const range = document.createRange();
+      for (const tn of textNodes) {
+        range.selectNodeContents(tn);
+        const tr = range.getBoundingClientRect();
+        if (tr.width <= 0 && tr.height <= 0) continue;
+        if (tr.right > r.right + 2 || tr.left < r.left - 2 || tr.bottom > r.bottom + 2 || tr.top < r.top - 2) {
+          return true;
+        }
+        if (el.clientWidth > 0 && tr.width > el.clientWidth + 2) return true;
+        if (el.clientHeight > 0 && tr.height > el.clientHeight + 2) return true;
+      }
+    } catch (_) {
+      return el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2;
+    }
+    return false;
+  }
+
+  const placeholderRe = /(thumb|thumbnail|preview|photo|avatar|media|product-img)/i;
+  const placeholderSkipTags = new Set(['img', 'svg', 'video', 'canvas', 'picture', 'input', 'button', 'select', 'textarea', 'script', 'style', 'noscript']);
+
+  function matchesPlaceholderHints(el) {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (cls && placeholderRe.test(cls)) return true;
+    const id = el.id || '';
+    if (id && placeholderRe.test(id)) return true;
+    const aria = el.getAttribute('aria-label') || '';
+    if (aria && placeholderRe.test(aria)) return true;
+    if (el.attributes) {
+      for (const attr of el.attributes) {
+        if (attr.name && attr.name.startsWith('data-')) {
+          if (placeholderRe.test(attr.name) || placeholderRe.test(attr.value || '')) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasVisualMediaContent(el, cs) {
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+    const imgs = el.querySelectorAll('img');
+    for (const im of imgs) {
+      if (!isHidden(im) && im.complete && im.naturalWidth > 0) return true;
+    }
+    const svgs = el.querySelectorAll('svg, video, canvas');
+    for (const s of svgs) {
+      if (!isHidden(s)) {
+        const sr = s.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) return true;
+      }
+    }
+    const descs = el.querySelectorAll('*');
+    for (const d of descs) {
+      if (isHidden(d)) continue;
+      const dcs = getComputedStyle(d);
+      if (dcs.backgroundImage && dcs.backgroundImage !== 'none') return true;
+    }
+    return false;
+  }
+
   function safeLabel(el) {
     const tag = el.tagName.toLowerCase();
     const itype = (el.getAttribute('type') || '').toLowerCase();
@@ -404,6 +529,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   const idxMap = new Map();
   const kept = [];
   const rowGroups = [];
+  const rawPlaceholderNodes = [];
 
   for (const el of allNodes) {
     const tag = el.tagName.toLowerCase();
@@ -418,6 +544,13 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const cs = getComputedStyle(el);
     const srOnly = isSrOnly(el, cs, r);
     const clippedOut = isScrolledOutOfAncestorClip(el, r);
+
+    // Optional EMPTY_PLACEHOLDER candidate collection (visible >=32x32 thumb/avatar/preview/media slots with no loaded img/svg/background-image)
+    if (!srOnly && !clippedOut && !placeholderSkipTags.has(tag) && r.width >= 32 && r.height >= 32 && matchesPlaceholderHints(el)) {
+      if (!hasVisualMediaContent(el, cs)) {
+        rawPlaceholderNodes.push({ el, r });
+      }
+    }
 
     // Collect horizontal flex/grid card/thumbnail row groups for ROW_MISALIGNMENT check
     if (!srOnly && !clippedOut && (cs.display === 'flex' || cs.display === 'inline-flex' || cs.display === 'grid' || cs.display === 'inline-grid') && cs.flexDirection !== 'column' && cs.flexDirection !== 'column-reverse') {
@@ -487,7 +620,13 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     }
 
     let imgSrcEmpty = false;
+    let imgLoading = '';
+    let imgIsLazy = false;
+    let imgOffscreen = false;
     if (isImg) {
+      imgLoading = (el.getAttribute('loading') || '').toLowerCase();
+      imgIsLazy = imgLoading === 'lazy' || el.hasAttribute('data-src') || el.hasAttribute('data-lazy') || el.hasAttribute('data-lazy-src');
+      imgOffscreen = (r.bottom < -50 || r.top > vh + 50 || r.right < -50 || r.left > vw + 50);
       const rawSrc = (el.getAttribute('src') || '').trim();
       const rawSrcset = (el.getAttribute('srcset') || '').trim();
       if ((!rawSrc && !rawSrcset) || rawSrc === '#' || rawSrc === 'about:blank') {
@@ -496,6 +635,13 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         imgSrcEmpty = true;
       }
     }
+
+    const visTextNodes = collectVisibleTextNodes(el);
+    const hasVisibleText = visTextNodes.length > 0;
+    const isMediaWrapper = !isImg && !!el.querySelector('img, picture, video, svg, canvas');
+    const mayNeedTextCheck = el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2;
+    const textOverflowsBox = mayNeedTextCheck ? checkTextOverflowsBox(el, r, visTextNodes) : false;
+    const pseudoOnlyOverflow = mayNeedTextCheck && hasEmptyPseudoExpander(el) && !textOverflowsBox;
 
     const zi = parseInt(cs.zIndex, 10);
     elements.push({
@@ -528,12 +674,19 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       img_complete: isImg ? !!el.complete : false,
       img_natural_w: isImg ? (el.naturalWidth || 0) : 0,
       img_src_empty: imgSrcEmpty,
+      img_loading: imgLoading,
+      img_is_lazy: imgIsLazy,
+      img_offscreen: imgOffscreen,
       hidden: hidden,
       is_sr_only: srOnly,
       is_checkbox_or_radio: isCheckboxOrRadio(el),
       is_media_overlay_control: isMediaOverlayControl(el, cs, r, isInter),
       clipped_out_of_view: clippedOut,
       has_own_text: hasDirectText(el),
+      has_visible_text: hasVisibleText,
+      pseudo_only_overflow: pseudoOnlyOverflow,
+      is_media_wrapper: isMediaWrapper,
+      text_overflows_box: textOverflowsBox,
       hit_top_idx: hitTopIdx,
       hit_top_selector: hitTopSelector,
       hit_top_is_modal: hitTopIsModal,
@@ -541,8 +694,33 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     });
   }
 
+  // Keep leaf placeholder slots only (avoid double-flagging wrapper + inner slot)
+  const emptyPlaceholders = [];
+  for (let i = 0; i < rawPlaceholderNodes.length; i++) {
+    const cur = rawPlaceholderNodes[i];
+    let hasDescPlaceholder = false;
+    for (let j = 0; j < rawPlaceholderNodes.length; j++) {
+      if (i !== j && cur.el.contains(rawPlaceholderNodes[j].el)) {
+        hasDescPlaceholder = true;
+        break;
+      }
+    }
+    if (!hasDescPlaceholder) {
+      emptyPlaceholders.push({
+        selector: cssPath(cur.el),
+        label: safeLabel(cur.el),
+        x: Math.round(cur.r.left * 10) / 10,
+        y: Math.round(cur.r.top * 10) / 10,
+        w: Math.round(cur.r.width * 10) / 10,
+        h: Math.round(cur.r.height * 10) / 10
+      });
+    }
+  }
+
   return JSON.stringify({
     url: location.href,
+    title: (document.title || '').slice(0, 200),
+    body_snippet: (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ').trim().slice(0, 600),
     vw: vw,
     vh: vh,
     doc_scroll_w: docScrollW,
@@ -550,7 +728,8 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     raw_dom_bytes: rawBytes,
     has_open_modal: hasOpenModal,
     elements: elements,
-    row_groups: rowGroups
+    row_groups: rowGroups,
+    empty_placeholders: emptyPlaceholders
   });
 })()"#
 
@@ -754,6 +933,8 @@ fn summary_add_bug(mut sum: CheckSummary, kind: str) {
         sum.broken_image = sum.broken_image + 1u64
     } else if kind == "EMPTY_IMAGE" {
         sum.empty_image = sum.empty_image + 1u64
+    } else if kind == "EMPTY_PLACEHOLDER" {
+        sum.empty_placeholder = sum.empty_placeholder + 1u64
     } else if kind == "ROW_MISALIGNMENT" {
         sum.row_misalignment = sum.row_misalignment + 1u64
     } else if kind == "STUCK_LOADING" {
@@ -836,14 +1017,26 @@ fn vec_str_contains(v: Vec<str>, needle: str) -> bool {
     false
 }
 
-// Deduplicate identical pattern/kind bugs across list items and viewports into crisp GroupedBug summaries
+// Deduplicate identical network errors, console errors, and layout bugs across list items and viewports
+// into crisp GroupedBug summaries (15 distinct failed URLs across 4 viewports -> 15 unique grouped bugs!)
 pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
     let groups: Vec<GroupedBug> = Vec.new()
     let key_to_idx: Map<str, u64> = Map.new()
 
     for b in bugs {
-        let pat = normalize_bug_selector(b.selector)
-        let key = "${b.kind}|${pat}"
+        let (pat, key) = if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
+            let p = b.selector.clone()
+            (p.clone(), "${b.kind}|${b.label}|${p}")
+        } else if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" {
+            let p = if b.selector.is_empty() { b.detail.clone() } else { "${b.selector}: ${b.detail}" }
+            (p.clone(), "${b.kind}|${p}")
+        } else if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {
+            let p = b.selector.clone()
+            (p.clone(), "${b.kind}|${p}")
+        } else {
+            let p = normalize_bug_selector(b.selector)
+            (p.clone(), "${b.kind}|${p}")
+        }
         match key_to_idx.get_view(key) {
             .Some(idx_v) => {
                 let gi = idx_v
@@ -1027,6 +1220,7 @@ pub fn classify_geometry_bugs(
     viewport_name: str,
     console_logs: Vec<ConsoleEntry>,
     network_logs: Vec<NetworkEntry>,
+    detect_placeholders: bool,
 ) -> Vec<Bug> {
     let bugs: Vec<Bug> = Vec.new()
     let elems = snap.elements
@@ -1115,7 +1309,18 @@ pub fn classify_geometry_bugs(
         let clean_label = redact_text(el.label)
 
         // 1. EMPTY_IMAGE vs BROKEN_IMAGE (critical)
+        // Zero-FP: skip offscreen lazy/unintersected images completely outside viewport (>50px outside)
         if el.is_img {
+            let offscreen = el.img_offscreen
+                || (el.y + el.h) < -50.0
+                || el.y > (snap.vh + 50.0)
+                || (el.x + el.w) < -50.0
+                || el.x > (snap.vw + 50.0)
+            let lazy_or_unintersected = el.img_loading == "lazy" || el.img_is_lazy || !el.img_complete
+            if offscreen && lazy_or_unintersected {
+                idx = idx + 1u64
+                continue
+            }
             if el.img_src_empty && el.w >= 24.0 && el.h >= 24.0 {
                 let wi = el.w.to_i64()
                 let hi = el.h.to_i64()
@@ -1189,10 +1394,21 @@ pub fn classify_geometry_bugs(
         }
 
         // 3. CLIPPED text / pill / button / heading
-        if el.w > 0.0 && el.h > 0.0 && el.is_text_control && el.tag != "input" && el.tag != "textarea" && el.tag != "select" {
+        // Zero-FP: never flag checkboxes/switches/radios, elements with NO visible text,
+        // empty ::before/::after click-area expanders, or thumbnail/media wrappers with <=8px non-text overflow!
+        if el.w > 0.0 && el.h > 0.0
+            && el.is_text_control
+            && !el.is_checkbox_or_radio
+            && el.has_visible_text
+            && !el.pseudo_only_overflow
+            && el.tag != "input" && el.tag != "textarea" && el.tag != "select"
+        {
             let intentional_scroll = is_scroll_overflow(el.overflow_x) || is_scroll_overflow(el.overflow_y)
             let intentional_ellipsis = el.text_overflow == "ellipsis" && el.is_table_or_list_cell
-            if !intentional_scroll && !intentional_ellipsis {
+            let dx_ov = el.scroll_w - el.client_w
+            let dy_ov = el.scroll_h - el.client_h
+            let tiny_media_overflow = el.is_media_wrapper && dx_ov <= 8.0 && dy_ov <= 8.0 && !el.text_overflows_box
+            if !intentional_scroll && !intentional_ellipsis && !tiny_media_overflow {
                 let horiz_clip = el.client_w > 0.0 && el.scroll_w > el.client_w + 2.0
                     && (is_clip_overflow(el.overflow_x) || el.text_overflow == "ellipsis" || el.is_interactive)
                 let vert_clip = el.client_h > 0.0 && el.scroll_h > el.client_h + 2.0
@@ -1376,6 +1592,26 @@ pub fn classify_geometry_bugs(
     // Pass 2B: Sibling card/thumbnail ROW_MISALIGNMENT detector (>4px top or height drift)
     classify_row_misalignments(snap.row_groups, viewport_name, mut bugs)
 
+    // Pass 2C: Optional EMPTY_PLACEHOLDER detector (--detect-placeholders / detect_placeholders: true)
+    if detect_placeholders {
+        for slot in snap.empty_placeholders {
+            let wi = slot.w.to_i64()
+            let hi = slot.h.to_i64()
+            bugs.push(Bug {
+                kind: "EMPTY_PLACEHOLDER",
+                severity: "medium",
+                viewport: viewport_name.clone(),
+                selector: slot.selector.clone(),
+                label: redact_text(slot.label),
+                detail: "empty thumbnail placeholder (${wi}x${hi}px, no loaded img/svg/background-image)",
+                x: slot.x,
+                y: slot.y,
+                w: slot.w,
+                h: slot.h,
+            })
+        }
+    }
+
     // Pass 3: Runtime console errors & uncaught JS exceptions
     for c in console_logs {
         if c.is_exception {
@@ -1413,12 +1649,13 @@ pub fn classify_geometry_bugs(
     // Pass 4: HTTP 4xx/5xx & failed network loads
     for net in network_logs {
         if !net.ok {
+            let clean_u = clean_network_url(net.url)
             if net.status >= 400i64 {
                 bugs.push(Bug {
                     kind: "HTTP_ERROR",
                     severity: if net.status >= 500i64 { "critical" } else { "high" },
                     viewport: viewport_name.clone(),
-                    selector: redact_text(net.url),
+                    selector: clean_u,
                     label: "${net.method} ${net.status}",
                     detail: "HTTP ${net.status} ${redact_text(net.error_text)} (${net.resource_type})",
                     x: 0.0,
@@ -1431,7 +1668,7 @@ pub fn classify_geometry_bugs(
                     kind: "NETWORK_FAILED",
                     severity: "high",
                     viewport: viewport_name.clone(),
-                    selector: redact_text(net.url),
+                    selector: clean_u,
                     label: net.method.clone(),
                     detail: "network load failed: ${redact_text(net.error_text)}",
                     x: 0.0,
@@ -1503,7 +1740,7 @@ test "pure blood geometry math catches bugs and respects zero-fp exemptions" {
         has_open_modal: false,
         elements: [clipped_btn, trap_ellipsis_td, trap_carousel_item, overlap_a, overlap_b],
     }
-    let bugs = classify_geometry_bugs(snap, "iphone15", Vec.new(), Vec.new())
+    let bugs = classify_geometry_bugs(snap, "iphone15", Vec.new(), Vec.new(), false)
     assert bugs.len() == 2u64
     assert bugs[0].kind == "CLIPPED" && bugs[0].selector == "#clip-btn" && bugs[0].severity == "high"
     assert bugs[1].kind == "OVERLAP" && bugs[1].severity == "medium"
@@ -1540,7 +1777,7 @@ test "geometry grouping, empty image, row misalignment, and zero-fp sr-only/chec
         url: "http://127.0.0.1/qa", vw: 1280.0, vh: 800.0, doc_scroll_w: 1280.0, doc_scroll_h: 800.0,
         raw_dom_bytes: 1200u64, has_open_modal: false, elements: [sr_span, empty_img], row_groups: [rg],
     }
-    let bugs = classify_geometry_bugs(snap, "desktop", Vec.new(), Vec.new())
+    let bugs = classify_geometry_bugs(snap, "desktop", Vec.new(), Vec.new(), false)
     let sum = summarize_bugs(bugs)
     assert sum.empty_image == 1u64
     assert sum.row_misalignment == 1u64

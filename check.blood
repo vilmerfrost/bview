@@ -13,10 +13,16 @@ pub struct BrowserSession {
     pub last_used_ms: u64,
     pub refs: Vec<MapElement>,
     pub blind_locked: bool,
+    pub logged_in: bool,
+    pub login_grant: str,
     pub read_only: bool,
+    pub last_page_load_ms: u64,
     pub last_load_ms: u64,
+    pub last_settle_ms_used: u64,
+    pub last_settle_capped: bool,
     pub last_settle_ready: bool,
     pub last_settle_reason: str,
+    pub last_network_error: str,
     pub last_stuck_selector: str,
     pub last_stuck_x: f64,
     pub last_stuck_y: f64,
@@ -27,6 +33,8 @@ pub struct BrowserSession {
 pub struct SettleResult {
     pub ready: bool,
     pub reason: str,
+    pub network_error: str,
+    pub capped: bool,
     pub stuck_selector: str,
     pub stuck_x: f64,
     pub stuck_y: f64,
@@ -106,10 +114,16 @@ pub fn session_create(
         last_used_ms: now_ms(),
         refs: Vec.new(),
         blind_locked: false,
+        logged_in: false,
+        login_grant: "",
         read_only: false,
+        last_page_load_ms: 0u64,
         last_load_ms: 0u64,
+        last_settle_ms_used: 0u64,
+        last_settle_capped: false,
         last_settle_ready: true,
         last_settle_reason: "",
+        last_network_error: "",
         last_stuck_selector: "",
         last_stuck_x: 0.0,
         last_stuck_y: 0.0,
@@ -118,6 +132,98 @@ pub fn session_create(
     }
     session_set_viewport(mut client, mut sess, vp)?
     sess
+}
+
+pub fn session_is_alive(
+    mut client: CdpClient,
+    sess: BrowserSession,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let params = "{\"expression\":\"1\",\"returnByValue\":true}"
+    match try { client.call(sess.cdp_session_id, "Runtime.evaluate", params, 2000u64)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn is_err_code_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+fn extract_err_prefix_token(text: str, prefix: str) -> str {
+    let pos: u64 = match try { text.find(prefix)? } {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let end = pos + prefix.len()
+    while end < text.len() && is_err_code_char(text.byte(end)) {
+        end = end + 1u64
+    }
+    str_slice_copy(text, pos, end)
+}
+
+pub fn extract_chrome_err_code(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let known: Vec<str> = [
+        "ERR_INTERNET_DISCONNECTED",
+        "ERR_NETWORK_CHANGED",
+        "ERR_NAME_NOT_RESOLVED",
+        "ERR_CONNECTION_REFUSED",
+        "ERR_TIMED_OUT",
+        "ERR_SSL_",
+        "ERR_CONNECTION_RESET",
+        "ERR_CONNECTION_CLOSED",
+        "ERR_ADDRESS_UNREACHABLE",
+        "ERR_EMPTY_RESPONSE",
+        "ERR_CERT_",
+    ]
+    for k in known {
+        let tok = extract_err_prefix_token(text, k)
+        if !tok.is_empty() {
+            return tok
+        }
+    }
+    ""
+}
+
+pub struct ChromeErrorProbe {
+    pub url: str,
+    pub title: str,
+    pub body_snippet: str,
+    pub nav_err: str,
+}
+
+pub fn detect_chrome_network_error(probe: ChromeErrorProbe) -> str {
+    if !probe.nav_err.is_empty() {
+        let tok = extract_chrome_err_code(probe.nav_err)
+        if !tok.is_empty() {
+            return tok
+        }
+        let cleaned = match try { std.text.strip_prefix(probe.nav_err.trim(), "net::")? } {
+            .Ok(s) => s,
+            .Err(_) => probe.nav_err.trim(),
+        }
+        if !cleaned.is_empty() {
+            return cleaned
+        }
+    }
+    let t_tok = extract_chrome_err_code(probe.title)
+    if !t_tok.is_empty() {
+        return t_tok
+    }
+    let b_tok = extract_chrome_err_code(probe.body_snippet)
+    if !b_tok.is_empty() {
+        return b_tok
+    }
+    if probe.url.starts_with("chrome-error://") {
+        let f_tok = extract_err_prefix_token(probe.body_snippet, "ERR_")
+        if !f_tok.is_empty() {
+            return f_tok
+        }
+        return "ERR_CHROME_ERROR_PAGE"
+    }
+    ""
 }
 
 pub fn session_close(
@@ -185,18 +291,30 @@ const CHECK_PAGE_READY_JS: str = r#"(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+  const href = location.href || '';
+  const bodyTxtProbe = document.body ? (document.body.innerText || '').slice(0, 600) : '';
+  const errMatch = ((document.title || '') + ' ' + bodyTxtProbe).match(/ERR_(INTERNET_DISCONNECTED|NETWORK_CHANGED|NAME_NOT_RESOLVED|CONNECTION_REFUSED|TIMED_OUT|SSL_[A-Z0-9_]+|CONNECTION_RESET|ADDRESS_UNREACHABLE)/);
+  if (href.startsWith('chrome-error://') || errMatch) {
+    const code = errMatch ? errMatch[0] : 'ERR_CHROME_ERROR_PAGE';
+    return JSON.stringify({ ready: false, reason: 'network_error:' + code, selector: 'document', x: 0, y: 0, w: 0, h: 0 });
+  }
   if (document.readyState !== 'complete') {
     return JSON.stringify({ ready: false, reason: 'document_loading', selector: 'document', x: 0, y: 0, w: 0, h: 0 });
   }
   if (document.fonts && document.fonts.status === 'loading') {
     return JSON.stringify({ ready: false, reason: 'fonts_loading', selector: 'document', x: 0, y: 0, w: 0, h: 0 });
   }
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
   const imgs = document.querySelectorAll('img');
   for (const img of imgs) {
     if (img.complete) continue;
     if (!isVis(img)) continue;
     if (!img.getAttribute('src') && !img.getAttribute('srcset')) continue;
     const r = img.getBoundingClientRect();
+    const isLazy = (img.getAttribute('loading') || '').toLowerCase() === 'lazy' || img.hasAttribute('data-src') || img.hasAttribute('data-lazy');
+    const offscreen = r.bottom < -50 || r.top > vh + 50 || r.right < -50 || r.left > vw + 50;
+    if (isLazy && offscreen) continue;
     return JSON.stringify({ ready: false, reason: 'image_loading', selector: cssPath(img), x: r.left, y: r.top, w: r.width, h: r.height });
   }
   const busySel = '[aria-busy="true"], .skeleton, .spinner, .loading, [class*="skeleton"], [class*="spinner"], [data-loading="true"], [role="progressbar"]';
@@ -234,6 +352,8 @@ pub fn wait_for_page_settle(
         return SettleResult {
             ready: true,
             reason: "",
+            network_error: "",
+            capped: false,
             stuck_selector: "",
             stuck_x: 0.0,
             stuck_y: 0.0,
@@ -269,6 +389,21 @@ pub fn wait_for_page_settle(
             if try { std.json.decode<ReadyProbe>(raw)? } is .Ok(p) {
                 probe_ready = p.ready
                 if !p.ready {
+                    if p.reason.starts_with("network_error:") {
+                        let code = str_slice_copy(p.reason, 14u64, p.reason.len())
+                        return SettleResult {
+                            ready: false,
+                            reason: "network_error",
+                            network_error: code,
+                            capped: false,
+                            stuck_selector: "document",
+                            stuck_x: 0.0,
+                            stuck_y: 0.0,
+                            stuck_w: 0.0,
+                            stuck_h: 0.0,
+                            elapsed_ms: timer.elapsed_ms(),
+                        }
+                    }
                     last_reason = p.reason
                     last_sel = p.selector
                     last_x = p.x
@@ -294,6 +429,8 @@ pub fn wait_for_page_settle(
                 return SettleResult {
                     ready: true,
                     reason: "",
+                    network_error: "",
+                    capped: false,
                     stuck_selector: "",
                     stuck_x: 0.0,
                     stuck_y: 0.0,
@@ -319,15 +456,32 @@ pub fn wait_for_page_settle(
         }
     }
 
-    // Final check right at deadline: if DOM became ready and network is idle, accept!
+    // Final check right at deadline: settle hit the settle_ms ceiling (capped=true)!
     client.drain_events(15u64)?
     let final_in_flight = client.in_flight_count(cdp_sid)
     if try { session_eval_raw(mut client, cdp_sid, CHECK_PAGE_READY_JS, 1500u64)? } is .Ok(raw) {
         if try { std.json.decode<ReadyProbe>(raw)? } is .Ok(p) {
+            if !p.ready && p.reason.starts_with("network_error:") {
+                let code = str_slice_copy(p.reason, 14u64, p.reason.len())
+                return SettleResult {
+                    ready: false,
+                    reason: "network_error",
+                    network_error: code,
+                    capped: false,
+                    stuck_selector: "document",
+                    stuck_x: 0.0,
+                    stuck_y: 0.0,
+                    stuck_w: 0.0,
+                    stuck_h: 0.0,
+                    elapsed_ms: timer.elapsed_ms(),
+                }
+            }
             if p.ready && final_in_flight == 0u64 {
                 return SettleResult {
                     ready: true,
                     reason: "",
+                    network_error: "",
+                    capped: true,
                     stuck_selector: "",
                     stuck_x: 0.0,
                     stuck_y: 0.0,
@@ -350,6 +504,8 @@ pub fn wait_for_page_settle(
     SettleResult {
         ready: false,
         reason: last_reason,
+        network_error: "",
+        capped: true,
         stuck_selector: last_sel,
         stuck_x: last_x,
         stuck_y: last_y,
@@ -366,18 +522,52 @@ pub fn session_navigate_settled(
     timeout_ms: u64,
     settle_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let nav_timer = std.time.Timer.start()
+    let load_timer = std.time.Timer.start()
     client.clear_events(sess.cdp_session_id)
     let prev_loads = client.load_count(sess.cdp_session_id)
     let params = "{\"url\":${json_quote(url)}}"
-    let _ = client.call(sess.cdp_session_id, "Page.navigate", params, timeout_ms)?
+    let nav_resp = client.call(sess.cdp_session_id, "Page.navigate", params, timeout_ms)?
+    let nav_err = json_get_str_field(nav_resp, "errorText") ?? ""
+    if !nav_err.is_empty() {
+        match try { client.drain_events(40u64)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let load_ms = load_timer.elapsed_ms()
+        sess.url = url.clone()
+        sess.refs.clear()
+        sess.last_page_load_ms = load_ms
+        sess.last_load_ms = load_ms
+        sess.last_settle_ms_used = 0u64
+        sess.last_settle_capped = false
+        sess.last_settle_ready = false
+        sess.last_settle_reason = "network_error"
+        sess.last_network_error = detect_chrome_network_error(ChromeErrorProbe {
+            url: url.clone(),
+            title: "",
+            body_snippet: "",
+            nav_err,
+        })
+        sess.last_stuck_selector = "document"
+        sess.last_stuck_x = 0.0
+        sess.last_stuck_y = 0.0
+        sess.last_stuck_w = 0.0
+        sess.last_stuck_h = 0.0
+        sess.last_used_ms = now_ms()
+        return
+    }
     let _ = client.wait_for_load(sess.cdp_session_id, prev_loads, timeout_ms)?
+    let page_load_ms = load_timer.elapsed_ms()
     let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
     sess.url = url.clone()
     sess.refs.clear()
-    sess.last_load_ms = nav_timer.elapsed_ms()
+    sess.last_page_load_ms = page_load_ms
+    sess.last_load_ms = page_load_ms
+    sess.last_settle_ms_used = sr.elapsed_ms
+    sess.last_settle_capped = sr.capped
     sess.last_settle_ready = sr.ready
     sess.last_settle_reason = sr.reason
+    sess.last_network_error = sr.network_error
     sess.last_stuck_selector = sr.stuck_selector
     sess.last_stuck_x = sr.stuck_x
     sess.last_stuck_y = sr.stuck_y
@@ -445,6 +635,55 @@ pub struct CheckOpts {
     pub annotate_path: str,
     pub full_page: bool,
     pub run_settle: bool,
+    pub detect_placeholders: bool = false,
+    pub is_resize_sweep: bool = false,
+    pub emit_slow_page: bool = true,
+}
+
+pub fn write_raw_bugs_sidecar(
+    bugs: Vec<Bug>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BviewError } {
+    let dir = std.path.join(std.sys.temp_dir(), "bview-bugs")
+    ensure_dir_0700(dir)
+    let rnd: Vec<u8> = match try { std.sys.Random.bytes(6u64)? } {
+        .Ok(v) => v,
+        .Err(_) => [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8],
+    }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let pid = std.sys.Process.pid()
+    let ts = now_ms()
+    let path = std.path.join(dir, "bugs-${pid}-${ts}-${hex}.json")
+    let payload = std.json.encode(bugs)
+    try {
+        std.sys.write_text(path, payload)?
+    } catch {
+        e => fail berr("bugs_sidecar_write", "failed to write raw bugs sidecar: ${e.path}")
+    }
+    set_file_0600_quiet(path)
+    path
+}
+
+pub fn compact_check_report(
+    mut rep: CheckReport,
+    include_raw_bugs: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if include_raw_bugs || rep.bugs.is_empty() {
+        return
+    }
+    if try { write_raw_bugs_sidecar(rep.bugs)? } is .Ok(path) {
+        rep.raw_bugs_path = path
+        rep.bugs = Vec.new()
+        let encoded_len = std.json.encode(rep).len()
+        let saved_pct: f64 = if rep.raw_dom_bytes > 0u64 && encoded_len < rep.raw_dom_bytes {
+            let diff = (rep.raw_dom_bytes - encoded_len).to_f64()
+            let pct = (diff * 100.0) / rep.raw_dom_bytes.to_f64()
+            ((pct * 100.0).to_i64().to_f64()) / 100.0
+        } else {
+            0.0
+        }
+        rep.compact_bytes = encoded_len
+        rep.bytes_saved_pct = saved_pct
+    }
 }
 
 pub struct ClickOpts {
@@ -465,10 +704,15 @@ pub fn session_check_opts(
     let full_page = opts.full_page
     let run_settle = opts.run_settle
     let t = std.time.Timer.start()
-    if run_settle {
+    if run_settle && sess.last_network_error.is_empty() {
         let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
         sess.last_settle_ready = sr.ready
         sess.last_settle_reason = sr.reason
+        sess.last_settle_ms_used = sr.elapsed_ms
+        sess.last_settle_capped = sr.capped
+        if !sr.network_error.is_empty() {
+            sess.last_network_error = sr.network_error
+        }
         sess.last_stuck_selector = sr.stuck_selector
         sess.last_stuck_x = sr.stuck_x
         sess.last_stuck_y = sr.stuck_y
@@ -485,15 +729,41 @@ pub fn session_check_opts(
         e => fail berr("geom_decode", "failed to decode geometry snapshot: ${e.format()}")
     }
     let raw_dom_bytes = snap.raw_dom_bytes
-    let page_url = redact_text(snap.url)
+    let snap_url = snap.url.clone()
+    let page_url = clean_network_url(if !snap_url.is_empty() { snap_url.clone() } else { sess.url.clone() })
+    let net_err = detect_chrome_network_error(ChromeErrorProbe {
+        url: snap_url,
+        title: snap.title.clone(),
+        body_snippet: snap.body_snippet.clone(),
+        nav_err: sess.last_network_error.clone(),
+    })
     let console_logs = client.get_console(sess.cdp_session_id)
     let network_logs = client.get_network(sess.cdp_session_id)
-    let bugs = classify_geometry_bugs(snap, sess.viewport.name, console_logs, network_logs)
+    let bugs = if net_err.is_empty() {
+        classify_geometry_bugs(snap, sess.viewport.name, console_logs, network_logs, opts.detect_placeholders)
+    } else {
+        Vec.new()
+    }
 
     let (slowest_req_ms, slowest_req_url) = client.slowest_request(sess.cdp_session_id)
-    let load_ms = sess.last_load_ms
+    let page_load_ms = sess.last_page_load_ms
+    let settle_used = sess.last_settle_ms_used
+    let settle_capped = sess.last_settle_capped
 
-    if !sess.last_settle_ready {
+    if !net_err.is_empty() {
+        bugs.push(Bug {
+            kind: "NETWORK_FAILED",
+            severity: "critical",
+            viewport: sess.viewport.name.clone(),
+            selector: clean_network_url(sess.url),
+            label: net_err.clone(),
+            detail: "offline or Chrome network error interstitial (${net_err})",
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        })
+    } else if !sess.last_settle_ready {
         bugs.push(Bug {
             kind: "STUCK_LOADING",
             severity: "critical",
@@ -508,15 +778,15 @@ pub fn session_check_opts(
         })
     }
 
-    if warn_ms > 0u64 {
-        if load_ms > warn_ms {
+    if warn_ms > 0u64 && net_err.is_empty() {
+        if opts.emit_slow_page && page_load_ms > warn_ms {
             bugs.push(Bug {
                 kind: "SLOW_PAGE",
                 severity: "medium",
                 viewport: sess.viewport.name.clone(),
                 selector: page_url.clone(),
-                label: "load_ms",
-                detail: "page load took ${load_ms}ms (warn_ms=${warn_ms}ms)",
+                label: "page_load_ms",
+                detail: "page load took ${page_load_ms}ms (warn_ms=${warn_ms}ms)",
                 x: 0.0,
                 y: 0.0,
                 w: 0.0,
@@ -528,7 +798,7 @@ pub fn session_check_opts(
                 kind: "SLOW_REQUEST",
                 severity: "medium",
                 viewport: sess.viewport.name.clone(),
-                selector: if slowest_req_url.is_empty() { page_url.clone() } else { slowest_req_url.clone() },
+                selector: if slowest_req_url.is_empty() { page_url.clone() } else { clean_network_url(slowest_req_url) },
                 label: "slowest_request_ms",
                 detail: "slowest request took ${slowest_req_ms}ms (warn_ms=${warn_ms}ms)",
                 x: 0.0,
@@ -541,15 +811,9 @@ pub fn session_check_opts(
 
     let grouped = group_bugs(bugs)
     let summary = summarize_bugs(bugs)
-    let is_ready = sess.last_settle_ready
-    let is_ok = is_ready && summary.total_bugs == 0u64
-    let status_str = if !is_ready {
-        "not_ready"
-    } else if is_ok {
-        "ok"
-    } else {
-        "bugs_found"
-    }
+    let is_ready = net_err.is_empty() && sess.last_settle_ready
+    let status_str = compute_check_status(is_ready, net_err, summary)
+    let is_ok = status_str == "pass"
 
     let annot_files: Vec<str> = Vec.new()
     let clean_files: Vec<str> = Vec.new()
@@ -582,24 +846,37 @@ pub fn session_check_opts(
         ready: is_ready,
         status: status_str.clone(),
         bug_count: summary.total_bugs,
-        load_ms,
+        load_ms: if opts.is_resize_sweep { .None } else { .Some(page_load_ms) },
+        resize_settle_ms: if opts.is_resize_sweep { settle_used } else { 0u64 },
+        settle_ms_used: settle_used,
+        settle_capped,
         slowest_request_ms: slowest_req_ms,
+        network_error: net_err.clone(),
         annotated_path: eff_annot.clone(),
         clean_path: eff_clean,
     }
 
     let vps: Vec<str> = [sess.viewport.name.clone()]
+    let unique_cnt = grouped.len()
+    let total_inst = summary.total_bugs
     let report = CheckReport {
         ok: is_ok,
         ready: is_ready,
         status: status_str,
+        network_error: net_err,
         url: page_url,
         viewports: move vps,
+        unique_bug_count: unique_cnt,
+        total_bug_instances: total_inst,
         bugs: move bugs,
+        raw_bugs_path: "",
         grouped_bugs: move grouped,
         viewport_results: [vp_res],
         summary,
-        load_ms,
+        page_load_ms,
+        load_ms: page_load_ms,
+        settle_ms_used: settle_used,
+        settle_capped,
         slowest_request_ms: slowest_req_ms,
         raw_dom_bytes,
         compact_bytes: 0u64,
@@ -650,18 +927,30 @@ pub fn session_check_annotated(
     })?
 }
 
+pub struct MultiCheckOpts {
+    pub timeout_ms: u64 = 10000u64,
+    pub settle_ms: u64 = DEFAULT_SETTLE_MS,
+    pub warn_ms: u64 = DEFAULT_WARN_MS,
+    pub annotate_path: str = "",
+    pub full_page: bool = false,
+    pub detect_placeholders: bool = false,
+}
+
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
-// resizing via Emulation.setDeviceMetricsOverride, settling layout, capturing per-viewport
-// clean + annotated PNGs, and restoring the original viewport at the end.
+// resizing via Emulation.setDeviceMetricsOverride, settling layout up to max(1000ms, settle_ms/2),
+// capturing per-viewport clean + annotated PNGs, reporting page_load_ms ONCE at page level,
+// and restoring the original viewport at the end.
 pub fn session_check_multi_viewport_existing(
     mut client: CdpClient,
     mut sess: BrowserSession,
     viewports: Vec<ViewportSpec>,
-    settle_ms: u64,
-    warn_ms: u64,
-    annotate_path: str,
-    full_page: bool,
+    opts: MultiCheckOpts,
 ) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let settle_ms = opts.settle_ms
+    let warn_ms = opts.warn_ms
+    let annotate_path = opts.annotate_path
+    let full_page = opts.full_page
+    let detect_placeholders = opts.detect_placeholders
     let t = std.time.Timer.start()
     let orig_vp = sess.viewport.clone()
     let multi = viewports.len() > 1u64
@@ -672,20 +961,34 @@ pub fn session_check_multi_viewport_existing(
     let annot_files: Vec<str> = Vec.new()
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
-    let max_load_ms: u64 = sess.last_load_ms
+    let page_load_ms: u64 = sess.last_page_load_ms
+    let total_settle_ms: u64 = sess.last_settle_ms_used
+    let any_settle_capped: bool = sess.last_settle_capped
     let max_slow_req: u64 = 0u64
     let all_ready = true
-    let final_url = redact_text(sess.url)
+    let first_net_err = sess.last_network_error.clone()
+    let final_url = clean_network_url(sess.url)
 
     let first_vp = true
     for vp in viewports {
-        session_set_viewport(mut client, mut sess, vp)?
-        // Allow browser layout / resize media queries to reflow
-        match try { session_eval_raw(mut client, sess.cdp_session_id, "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))", 2000u64)? } {
-            .Ok(_) => (),
-            .Err(_) => (),
+        let vp_changed = vp != sess.viewport
+        if vp_changed {
+            session_set_viewport(mut client, mut sess, vp)?
+            // Allow browser layout / resize media queries to reflow
+            match try { session_eval_raw(mut client, sess.cdp_session_id, "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))", 2000u64)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
         }
-        let vp_settle = if first_vp { settle_ms } else if settle_ms > 500u64 { 500u64 } else { settle_ms }
+        let vp_settle = if first_vp {
+            settle_ms
+        } else if settle_ms == 0u64 {
+            0u64
+        } else {
+            let half = settle_ms / 2u64
+            if half > 1000u64 { half } else { 1000u64 }
+        }
+        let emit_slow = first_vp
         first_vp = false
         let out_p = if annotate_path.is_empty() {
             ""
@@ -698,16 +1001,25 @@ pub fn session_check_multi_viewport_existing(
             annotate_path: out_p,
             full_page,
             run_settle: true,
+            detect_placeholders,
+            is_resize_sweep: true,
+            emit_slow_page: emit_slow,
         })?
         vp_names.push(vp.name.clone())
         if !rep.ready {
             all_ready = false
         }
+        if rep.settle_capped {
+            any_settle_capped = true
+        }
+        if rep.settle_ms_used > total_settle_ms {
+            total_settle_ms = rep.settle_ms_used
+        }
+        if first_net_err.is_empty() && !rep.network_error.is_empty() {
+            first_net_err = rep.network_error.clone()
+        }
         if rep.raw_dom_bytes > max_raw_bytes {
             max_raw_bytes = rep.raw_dom_bytes
-        }
-        if rep.load_ms > max_load_ms {
-            max_load_ms = rep.load_ms
         }
         if rep.slowest_request_ms > max_slow_req {
             max_slow_req = rep.slowest_request_ms
@@ -737,28 +1049,32 @@ pub fn session_check_multi_viewport_existing(
 
     let grouped = group_bugs(all_bugs)
     let summary = summarize_bugs(all_bugs)
-    let is_ok = all_ready && summary.total_bugs == 0u64
-    let status_str = if !all_ready {
-        "not_ready"
-    } else if is_ok {
-        "ok"
-    } else {
-        "bugs_found"
-    }
+    let eff_ready = first_net_err.is_empty() && all_ready
+    let status_str = compute_check_status(eff_ready, first_net_err, summary)
+    let is_ok = status_str == "pass"
     let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let elapsed = t.elapsed_ms()
 
+    let unique_cnt = grouped.len()
+    let total_inst = summary.total_bugs
     let merged = CheckReport {
         ok: is_ok,
-        ready: all_ready,
+        ready: eff_ready,
         status: status_str,
+        network_error: first_net_err,
         url: final_url,
         viewports: move vp_names,
+        unique_bug_count: unique_cnt,
+        total_bug_instances: total_inst,
         bugs: move all_bugs,
+        raw_bugs_path: "",
         grouped_bugs: move grouped,
         viewport_results: move vp_results,
         summary,
-        load_ms: max_load_ms,
+        page_load_ms,
+        load_ms: page_load_ms,
+        settle_ms_used: total_settle_ms,
+        settle_capped: any_settle_capped,
         slowest_request_ms: max_slow_req,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
@@ -781,15 +1097,12 @@ pub fn session_check_multi_viewport_existing(
     merged
 }
 
-fn check_single_viewport_isolated(
+priv fn check_single_viewport_isolated(
     ws_url: str,
     url: str,
     vp: ViewportSpec,
-    timeout_ms: u64,
-    settle_ms: u64,
-    warn_ms: u64,
+    opts: MultiCheckOpts,
     annotate_out: str,
-    full_page: bool,
 ) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let client = CdpClient.connect(ws_url, 5000u64)?
     let sess_res = try { session_create(mut client, "check-${vp.name}", vp)? }
@@ -800,7 +1113,7 @@ fn check_single_viewport_isolated(
             fail e
         },
     }
-    let nav_res = try { session_navigate_settled(mut client, mut sess, url, timeout_ms, settle_ms)? }
+    let nav_res = try { session_navigate_settled(mut client, mut sess, url, opts.timeout_ms, opts.settle_ms)? }
     if nav_res is .Err(e) {
         session_close(mut client, sess)
         CdpClient.close(move client)
@@ -808,11 +1121,12 @@ fn check_single_viewport_isolated(
     }
     let chk_res = try {
         session_check_opts(mut client, mut sess, CheckOpts {
-            settle_ms,
-            warn_ms,
+            settle_ms: opts.settle_ms,
+            warn_ms: opts.warn_ms,
             annotate_path: annotate_out.clone(),
-            full_page,
+            full_page: opts.full_page,
             run_settle: false,
+            detect_placeholders: opts.detect_placeholders,
         })?
     }
     session_close(mut client, sess)
@@ -823,33 +1137,29 @@ fn check_single_viewport_isolated(
     }
 }
 
-pub fn run_check_multi_viewport_full(
+pub fn run_check_multi_viewport_opts(
     ws_url: str,
     url: str,
     viewports: Vec<ViewportSpec>,
-    timeout_ms: u64,
-    settle_ms: u64,
-    warn_ms: u64,
-    annotate_path: str,
-    full_page: bool,
+    opts: MultiCheckOpts,
 ) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
     let t = std.time.Timer.start()
     if viewports.len() == 1u64 {
-        let out_p = if annotate_path.is_empty() {
+        let out_p = if opts.annotate_path.is_empty() {
             ""
         } else {
-            viewport_annotate_path(annotate_path, viewports[0].name, false)
+            viewport_annotate_path(opts.annotate_path, viewports[0].name, false)
         }
-        return check_single_viewport_isolated(ws_url, url, viewports[0].clone(), timeout_ms, settle_ms, warn_ms, out_p, full_page)?
+        return check_single_viewport_isolated(ws_url, url, viewports[0].clone(), opts, out_p)?
     }
 
     let results: Vec<Result<CheckReport, BviewError>> = std.tasks.par_map(viewports, { vp =>
-        let out_p = if annotate_path.is_empty() {
+        let out_p = if opts.annotate_path.is_empty() {
             ""
         } else {
-            viewport_annotate_path(annotate_path, vp.name, true)
+            viewport_annotate_path(opts.annotate_path, vp.name, true)
         }
-        try { check_single_viewport_isolated(ws_url, url, vp, timeout_ms, settle_ms, warn_ms, out_p, full_page)? }
+        try { check_single_viewport_isolated(ws_url, url, vp, opts, out_p)? }
     })
 
     let all_bugs: Vec<Bug> = Vec.new()
@@ -859,14 +1169,26 @@ pub fn run_check_multi_viewport_full(
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
     let max_load_ms: u64 = 0u64
+    let max_settle_used: u64 = 0u64
+    let any_settle_capped = false
     let max_slow_req: u64 = 0u64
     let all_ready = true
-    let final_url = redact_text(url)
+    let first_net_err = ""
+    let final_url = clean_network_url(url)
 
     for res in move results {
         let rep = res?
         if !rep.ready {
             all_ready = false
+        }
+        if rep.settle_capped {
+            any_settle_capped = true
+        }
+        if rep.settle_ms_used > max_settle_used {
+            max_settle_used = rep.settle_ms_used
+        }
+        if first_net_err.is_empty() && !rep.network_error.is_empty() {
+            first_net_err = rep.network_error.clone()
         }
         for vn in rep.viewports {
             vp_names.push(vn.clone())
@@ -883,8 +1205,8 @@ pub fn run_check_multi_viewport_full(
         if rep.raw_dom_bytes > max_raw_bytes {
             max_raw_bytes = rep.raw_dom_bytes
         }
-        if rep.load_ms > max_load_ms {
-            max_load_ms = rep.load_ms
+        if rep.page_load_ms > max_load_ms {
+            max_load_ms = rep.page_load_ms
         }
         if rep.slowest_request_ms > max_slow_req {
             max_slow_req = rep.slowest_request_ms
@@ -900,26 +1222,30 @@ pub fn run_check_multi_viewport_full(
     let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let grouped = group_bugs(all_bugs)
     let summary = summarize_bugs(all_bugs)
-    let is_ok = all_ready && summary.total_bugs == 0u64
-    let status_str = if !all_ready {
-        "not_ready"
-    } else if is_ok {
-        "ok"
-    } else {
-        "bugs_found"
-    }
+    let eff_ready = first_net_err.is_empty() && all_ready
+    let status_str = compute_check_status(eff_ready, first_net_err, summary)
+    let is_ok = status_str == "pass"
     let elapsed = t.elapsed_ms()
+    let unique_cnt = grouped.len()
+    let total_inst = summary.total_bugs
     let merged = CheckReport {
         ok: is_ok,
-        ready: all_ready,
+        ready: eff_ready,
         status: status_str,
+        network_error: first_net_err,
         url: final_url,
         viewports: move vp_names,
+        unique_bug_count: unique_cnt,
+        total_bug_instances: total_inst,
         bugs: move all_bugs,
+        raw_bugs_path: "",
         grouped_bugs: move grouped,
         viewport_results: move vp_results,
         summary,
+        page_load_ms: max_load_ms,
         load_ms: max_load_ms,
+        settle_ms_used: max_settle_used,
+        settle_capped: any_settle_capped,
         slowest_request_ms: max_slow_req,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
@@ -940,6 +1266,26 @@ pub fn run_check_multi_viewport_full(
     merged.compact_bytes = encoded_len
     merged.bytes_saved_pct = saved_pct
     merged
+}
+
+pub fn run_check_multi_viewport_full(
+    ws_url: str,
+    url: str,
+    viewports: Vec<ViewportSpec>,
+    timeout_ms: u64,
+    settle_ms: u64,
+    warn_ms: u64,
+    annotate_path: str,
+    full_page: bool,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    run_check_multi_viewport_opts(ws_url, url, viewports, MultiCheckOpts {
+        timeout_ms,
+        settle_ms,
+        warn_ms,
+        annotate_path: annotate_path.clone(),
+        full_page,
+        detect_placeholders: false,
+    })?
 }
 
 pub fn run_check_multi_viewport_settled(

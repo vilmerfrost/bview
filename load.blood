@@ -252,6 +252,11 @@ pub struct LoadReport {
     pub p50_ms: f64,
     pub p95_ms: f64,
     pub p99_ms: f64,
+    pub ok_p50_ms: f64 = 0.0,
+    pub ok_p95_ms: f64 = 0.0,
+    pub ok_p99_ms: f64 = 0.0,
+    pub p95_capped: bool = false,
+    pub p99_capped: bool = false,
     pub max_ms: f64,
     pub error_pct: f64,
     pub circuit_tripped: bool,
@@ -260,6 +265,7 @@ pub struct LoadReport {
 
 struct WorkerOutcome {
     latencies_us: Vec<u64>,
+    ok_latencies_us: Vec<u64>,
     c2xx: u64,
     c3xx: u64,
     c401: u64,
@@ -692,6 +698,7 @@ fn finalize_load_report(
     circuit_tripped: bool,
 ) -> LoadReport {
     let all_us: Vec<u64> = Vec.new()
+    let ok_us: Vec<u64> = Vec.new()
     let c2xx: u64 = 0u64
     let c3xx: u64 = 0u64
     let c401: u64 = 0u64
@@ -717,13 +724,23 @@ fn finalize_load_report(
         for lat in o.latencies_us {
             all_us.push(lat)
         }
+        for olat in o.ok_latencies_us {
+            ok_us.push(olat)
+        }
     }
 
     let total_requests = c2xx + c3xx + c4xx + c5xx + timeouts + net_errs
     all_us.sort()
+    ok_us.sort()
     let p50 = percentile_ms(all_us.view_of(), 50u64)
     let p95 = percentile_ms(all_us.view_of(), 95u64)
     let p99 = percentile_ms(all_us.view_of(), 99u64)
+    let ok_p50 = percentile_ms(ok_us.view_of(), 50u64)
+    let ok_p95 = percentile_ms(ok_us.view_of(), 95u64)
+    let ok_p99 = percentile_ms(ok_us.view_of(), 99u64)
+    let ceiling_ms = opts.timeout_ms.to_f64() * 0.95
+    let p95_capped = timeouts > 0u64 && opts.timeout_ms > 0u64 && p95 >= ceiling_ms
+    let p99_capped = timeouts > 0u64 && opts.timeout_ms > 0u64 && p99 >= ceiling_ms
     let max_ms = if all_us.is_empty() {
         0.0
     } else {
@@ -741,7 +758,7 @@ fn finalize_load_report(
 
     LoadReport {
         ok: !circuit_tripped && total_requests > 0u64 && err_pct <= opts.max_error_pct.to_f64(),
-        url: redact_text(opts.url),
+        url: clean_network_url(opts.url),
         mode: opts.mode.clone(),
         users: opts.users,
         duration_ms: opts.duration_ms,
@@ -761,6 +778,11 @@ fn finalize_load_report(
         p50_ms: p50,
         p95_ms: p95,
         p99_ms: p99,
+        ok_p50_ms: ok_p50,
+        ok_p95_ms: ok_p95,
+        ok_p99_ms: ok_p99,
+        p95_capped,
+        p99_capped,
         max_ms,
         error_pct: err_pct,
         circuit_tripped,
@@ -845,6 +867,7 @@ pub fn run_load_http_with_cookie(
 
         outcomes = std.tasks.for_n_bounded(users, users, { _uid =>
             let lats: Vec<u64> = Vec.new()
+            let ok_lats: Vec<u64> = Vec.new()
             let c2: u64 = 0u64
             let c3: u64 = 0u64
             let c401: u64 = 0u64
@@ -860,6 +883,9 @@ pub fn run_load_http_with_cookie(
                 }
                 let (status, timed, io_err, dt_us) = single_https_get(addr, tls_client, req_buf.view_of(), timeout_ms)
                 lats.push(dt_us)
+                if !timed && !io_err && status > 0u64 {
+                    ok_lats.push(dt_us)
+                }
                 let is_bad = false
                 if timed {
                     to = to + 1u64
@@ -896,6 +922,7 @@ pub fn run_load_http_with_cookie(
 
             WorkerOutcome {
                 latencies_us: move lats,
+                ok_latencies_us: move ok_lats,
                 c2xx: c2,
                 c3xx: c3,
                 c401,
@@ -915,6 +942,7 @@ pub fn run_load_http_with_cookie(
 
         outcomes = std.tasks.for_n_bounded(users, users, { _uid =>
             let lats: Vec<u64> = Vec.new()
+            let ok_lats: Vec<u64> = Vec.new()
             let c2: u64 = 0u64
             let c3: u64 = 0u64
             let c401: u64 = 0u64
@@ -930,6 +958,9 @@ pub fn run_load_http_with_cookie(
                 }
                 let (status, timed, io_err, dt_us) = single_http_get(addr, req_buf.view_of(), timeout_ms)
                 lats.push(dt_us)
+                if !timed && !io_err && status > 0u64 {
+                    ok_lats.push(dt_us)
+                }
                 let is_bad = false
                 if timed {
                     to = to + 1u64
@@ -966,6 +997,7 @@ pub fn run_load_http_with_cookie(
 
             WorkerOutcome {
                 latencies_us: move lats,
+                ok_latencies_us: move ok_lats,
                 c2xx: c2,
                 c3xx: c3,
                 c401,
@@ -1013,6 +1045,7 @@ pub fn run_load_browser(
 
     let outcomes: Vec<WorkerOutcome> = std.tasks.for_n_bounded(users, users, { uid =>
         let lats: Vec<u64> = Vec.new()
+        let ok_lats: Vec<u64> = Vec.new()
         let c2: u64 = 0u64
         let c3: u64 = 0u64
         let c401: u64 = 0u64
@@ -1044,6 +1077,7 @@ pub fn run_load_browser(
                             let is_bad = false
                             match nav_res {
                                 .Ok(_) => {
+                                    ok_lats.push(dt_us)
                                     let net_list = client.get_network(sess.cdp_session_id)
                                     let doc_status: i64 = 200i64
                                     let saw_doc = false
@@ -1131,6 +1165,7 @@ pub fn run_load_browser(
 
         WorkerOutcome {
             latencies_us: move lats,
+            ok_latencies_us: move ok_lats,
             c2xx: c2,
             c3xx: c3,
             c401,

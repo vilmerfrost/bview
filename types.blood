@@ -304,6 +304,25 @@ pub fn redact_text(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+pub fn truncate_long_url_query(url: str) -> str {
+    let q_pos: u64 = match try { url.find("?")? } {
+        .Ok(p) => p,
+        .Err(_) => return url.clone(),
+    }
+    let query_len = url.len() - (q_pos + 1u64)
+    if query_len <= 120u64 {
+        return url.clone()
+    }
+    let prefix = str_slice_copy(url, 0u64, q_pos + 1u64)
+    let head90 = str_slice_copy(url, q_pos + 1u64, q_pos + 1u64 + 90u64)
+    let rem = query_len - 90u64
+    "${prefix}${head90}...(+${rem} chars)"
+}
+
+pub fn clean_network_url(url: str) -> str {
+    truncate_long_url_query(redact_text(url))
+}
+
 pub fn json_quote(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
     std.json.push_str(mut b, s)
@@ -328,6 +347,21 @@ pub struct NetworkEntry {
     pub error_text: str,
     pub resource_type: str,
     pub duration_ms: u64 = 0u64,
+    pub from_cache: bool = false,
+}
+
+pub fn filter_network_entries(entries: Vec<NetworkEntry>, include_all: bool) -> Vec<NetworkEntry> {
+    if include_all {
+        return entries.clone()
+    }
+    let out: Vec<NetworkEntry> = Vec.new()
+    for e in entries {
+        if e.ok && (e.status == 304i64 || e.from_cache) {
+            continue
+        }
+        out.push(e.clone())
+    }
+    out
 }
 
 @derive(std.Json, std.Eq)
@@ -394,8 +428,14 @@ pub struct ViewportCheckResult {
     pub ready: bool,
     pub status: str,
     pub bug_count: u64,
-    pub load_ms: u64,
-    pub slowest_request_ms: u64,
+    @std.Json(omit_empty)
+    pub load_ms: Option<u64> = .None,
+    pub resize_settle_ms: u64 = 0u64,
+    pub settle_ms_used: u64 = 0u64,
+    pub settle_capped: bool = false,
+    pub slowest_request_ms: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub network_error: str = "",
     @std.Json(omit_empty)
     pub annotated_path: str = "",
     @std.Json(omit_empty)
@@ -411,6 +451,7 @@ pub struct CheckSummary {
     pub occluded: u64,
     pub broken_image: u64,
     pub empty_image: u64 = 0u64,
+    pub empty_placeholder: u64 = 0u64,
     pub row_misalignment: u64 = 0u64,
     pub stuck_loading: u64 = 0u64,
     pub slow_page: u64 = 0u64,
@@ -431,6 +472,7 @@ pub fn empty_summary() -> CheckSummary {
         occluded: 0u64,
         broken_image: 0u64,
         empty_image: 0u64,
+        empty_placeholder: 0u64,
         row_misalignment: 0u64,
         stuck_loading: 0u64,
         slow_page: 0u64,
@@ -443,20 +485,47 @@ pub fn empty_summary() -> CheckSummary {
     }
 }
 
+pub fn compute_check_status(ready: bool, network_error: str, summary: CheckSummary) -> str {
+    if !network_error.is_empty() {
+        return "network_error"
+    }
+    if !ready {
+        return "not_ready"
+    }
+    if summary.total_bugs == 0u64 {
+        return "pass"
+    }
+    let slow_bugs = summary.slow_page + summary.slow_request
+    if slow_bugs > 0u64 && slow_bugs == summary.total_bugs {
+        return "slow_only"
+    }
+    "visual_bugs"
+}
+
 @derive(std.Json)
 pub struct CheckReport {
     pub ok: bool,
     pub ready: bool = true,
-    pub status: str = "ok",
+    pub status: str = "pass",
+    @std.Json(omit_empty)
+    pub network_error: str = "",
     pub url: str,
     pub viewports: Vec<str>,
-    pub bugs: Vec<Bug>,
+    pub unique_bug_count: u64 = 0u64,
+    pub total_bug_instances: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub bugs: Vec<Bug> = [],
+    @std.Json(omit_empty)
+    pub raw_bugs_path: str = "",
     @std.Json(omit_empty)
     pub grouped_bugs: Vec<GroupedBug> = [],
     @std.Json(omit_empty)
     pub viewport_results: Vec<ViewportCheckResult> = [],
     pub summary: CheckSummary,
+    pub page_load_ms: u64 = 0u64,
     pub load_ms: u64 = 0u64,
+    pub settle_ms_used: u64 = 0u64,
+    pub settle_capped: bool = false,
     pub slowest_request_ms: u64 = 0u64,
     pub raw_dom_bytes: u64,
     pub compact_bytes: u64,
@@ -539,6 +608,9 @@ pub struct DaemonRequest {
     pub annotate_path: str = "",
     pub full_page: bool = false,
     pub include_elements: bool = false,
+    pub include_raw_bugs: bool = false,
+    pub detect_placeholders: bool = false,
+    pub all_network: bool = false,
     pub clear_errors: bool = false,
     pub read_only: bool = false,
     pub grant: str = "",
@@ -583,6 +655,9 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         annotate_path: "",
         full_page: false,
         include_elements: false,
+        include_raw_bugs: false,
+        detect_placeholders: false,
+        all_network: false,
         clear_errors: false,
         read_only: false,
         grant: "",
@@ -641,4 +716,26 @@ test "secret redaction" {
     assert s3.contains("user=alice")
     assert s3.contains("password=[REDACTED]")
     assert s3.contains("&next=/home")
+
+    // Long query truncation (>120 chars -> ?<first 90>...(+N chars))
+    let long_q = "a=1234567890&b=1234567890&c=1234567890&d=1234567890&e=1234567890&f=1234567890&g=1234567890&h=1234567890&i=1234567890&j=1234567890"
+    let long_url = "https://example.com/search?${long_q}"
+    let trunc = clean_network_url(long_url)
+    assert trunc.contains("...(+${long_q.len() - 90u64} chars)")
+    assert trunc.len() < long_url.len()
+    assert clean_network_url("https://example.com/search?q=short") == "https://example.com/search?q=short"
+
+    // Status enum computation
+    let empty_s = empty_summary()
+    assert compute_check_status(true, "", empty_s) == "pass"
+    assert compute_check_status(false, "ERR_INTERNET_DISCONNECTED", empty_s) == "network_error"
+    assert compute_check_status(false, "", empty_s) == "not_ready"
+    let slow_s = empty_summary()
+    slow_s.total_bugs = 1u64
+    slow_s.slow_page = 1u64
+    assert compute_check_status(true, "", slow_s) == "slow_only"
+    let vis_s = empty_summary()
+    vis_s.total_bugs = 1u64
+    vis_s.clipped = 1u64
+    assert compute_check_status(true, "", vis_s) == "visual_bugs"
 }

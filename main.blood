@@ -11,8 +11,8 @@ Usage:
   bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [--settle-ms N] [--json]
   bview nav <url> [--session ID] [--read-only] [--settle-ms N] [--json]
   bview map [<url>] [--session ID] [--viewport ...] [--full] [--settle-ms N] [--json]
-  bview check [<url>] [--session ID] [--viewport ...] [--viewports ...] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--clear-errors] [--json]
-  bview audit <urls-csv> [--viewports ...] [--session ID] [--settle-ms N] [--warn-ms N] [--annotate PATH] [--full-page] [--baseline PATH] [--ignore PATH] [--json]
+  bview check [<url>] [--session ID] [--viewport ...] [--viewports ...] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--json]
+  bview audit <urls-csv> [--viewports ...] [--session ID] [--settle-ms N] [--warn-ms N] [--annotate PATH] [--full-page] [--full-bugs] [--detect-placeholders] [--baseline PATH] [--ignore PATH] [--json]
   bview click <selector> | --ref <N> [--session ID] [--read-only] [--json]
   bview fill (<selector> | --ref <N>) <value> [--session ID] [--json]
   bview type <text> [--session ID] [--json]
@@ -20,11 +20,12 @@ Usage:
   bview wait [<selector-or-ms>] [--text STR] [--gone-text STR] [--gone-selector CSS] [--url-contains STR] [--session ID] [--timeout-ms N] [--json]
   bview eval <js> [--session ID] [--json]
   bview console [--session ID] [--json]
-  bview network [--session ID] [--json]
+  bview network [--session ID] [--all-network] [--json]
   bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--settle-ms N] [--json]
   bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--settle-ms N] [--json]
   bview load <url> [--session ID] [--users N] [--duration-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]
   bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]
+  bview login-status --session <id> [--json]
   bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]
   bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]
   bview sessions [--json]
@@ -45,9 +46,9 @@ Environment:
 
 pub fn subcommand_usage(cmd: str) -> str {
     if cmd == "check" {
-        "Usage: bview check [<url>] [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--clear-errors] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, timing, console, and network checks.\n  --viewports CSV   Comma-separated viewports (works on new URLs AND existing sessions!)\n  --settle-ms N     Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N       Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH   Save callout-annotated PNG(s) + clean unannotated *-clean.png\n  --full-page       Capture full scrollable document (captureBeyondViewport)\n  --clear-errors    Clear stale console/network ring buffers before check\n  --timeout-ms N    Navigation timeout in ms (default 10000)\n  --json            Emit machine-readable JSON report"
+        "Usage: bview check [<url>] [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, offline/interstitial, timing, console, and network checks.\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit machine-readable JSON report"
     } else if cmd == "audit" {
-        "Usage: bview audit <urls-csv> [--viewports desktop,iphone15] [--session ID] [--settle-ms N] [--warn-ms N] [--annotate PATH] [--full-page] [--baseline PATH] [--ignore PATH] [--timeout-ms N] [--json]\n\nRun a whole-site multi-page x multi-viewport visual QA audit in one call with grouped findings, baseline diffing (new_bugs[]), and ignore patterns."
+        "Usage: bview audit <urls-csv> [--viewports desktop,iphone15] [--session ID] [--settle-ms N] [--warn-ms N] [--annotate PATH] [--full-page] [--full-bugs] [--detect-placeholders] [--baseline PATH] [--ignore PATH] [--timeout-ms N] [--json]\n\nRun a whole-site multi-page x multi-viewport visual QA audit in one call with compact grouped_bugs[], 0600 raw_bugs_path sidecar, unique_bug_count, baseline diffing (new_bugs[]), and ignore patterns."
     } else if cmd == "load" {
         "Usage: bview load <url> [--session ID] [--users N] [--duration-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]\n\nRun pure-Blood HTTP/HTTPS or headless-Chrome virtual-user load test.\n  --session ID         Pull logged-in session cookies strictly in RAM for GET-only load testing\n  --users N            Concurrent virtual users (default 10)\n  --duration-ms N      Test duration in ms (default 2000)\n  --mode http|browser  Pure-Blood HTTP/HTTPS TLS or Chrome contexts (default http)\n  --max-error-pct N    Auto circuit-breaker threshold on 5xx/timeouts/errors (default 15)\n  --ignore-status CSV  Expected HTTP status codes not counted as errors (default 401)\n  --confirm-remote     Required to target non-loopback hosts\n  --timeout-ms N       Per-request timeout in ms (default 3000)\n  --json               Emit machine-readable JSON report"
     } else if cmd == "open" {
@@ -71,13 +72,15 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "console" {
         "Usage: bview console [--session ID] [--json]\n\nRead redacted console messages and uncaught JS exceptions for a session."
     } else if cmd == "network" {
-        "Usage: bview network [--session ID] [--json]\n\nRead redacted network responses and load failures for a session."
+        "Usage: bview network [--session ID] [--all-network] [--json]\n\nRead redacted network responses and load failures for a session (hides 304/cache hits by default; pass --all-network to include them)."
     } else if cmd == "screenshot" {
         "Usage: bview screenshot <out.png> [--session ID] [--viewport desktop|iphone15|WxH] [--settle-ms N] [--json]\n\nCapture a PNG screenshot of the session after settling fonts and images."
     } else if cmd == "diff" {
         "Usage: bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15|WxH] [--threshold N] [--settle-ms N] [--timeout-ms N] [--json]\n\nPure-Blood pixel-diff two PNG files or live URLs with crimson diff regions."
     } else if cmd == "login" {
-        "Usage: bview login --grant <alias> --session <id> [--config PATH] [--json]\n\nZero-knowledge 1Password blind login against an origin-locked 0600 local allowlist."
+        "Usage: bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]\n\nZero-knowledge 1Password blind login against an origin-locked 0600 local allowlist (60s Touch ID IPC timeout)."
+    } else if cmd == "login-status" {
+        "Usage: bview login-status --session <id> [--json]\n\nCheck whether a session is currently authenticated (logged_in, blind_locked, origin, url; 0 secrets exposed)."
     } else if cmd == "auth-clone" {
         "Usage: bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]\n\nClone authenticated cookies and localStorage purely in RAM via CDP (<5ms)."
     } else if cmd == "watch" {
@@ -129,6 +132,9 @@ struct ParsedArgs {
     annotate_path: str,
     full_page: bool,
     full_map: bool,
+    include_raw_bugs: bool,
+    detect_placeholders: bool,
+    all_network: bool,
     clear_errors: bool,
     read_only: bool,
     grant: str,
@@ -175,6 +181,9 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         annotate_path: "",
         full_page: false,
         full_map: false,
+        include_raw_bugs: false,
+        detect_placeholders: false,
+        all_network: false,
         clear_errors: false,
         read_only: false,
         grant: "",
@@ -212,6 +221,12 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
             pa.full_page = true
         } else if a == "--full" {
             pa.full_map = true
+        } else if a == "--full-bugs" {
+            pa.include_raw_bugs = true
+        } else if a == "--detect-placeholders" {
+            pa.detect_placeholders = true
+        } else if a == "--all-network" {
+            pa.all_network = true
         } else if a == "--clear-errors" {
             pa.clear_errors = true
         } else if a == "--read-only" {
@@ -373,10 +388,20 @@ fn looks_like_url(s: str) -> bool {
     s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") || s.starts_with("about:") || s.starts_with("data:")
 }
 
+pub fn format_error_json(code: str, msg: str) -> str {
+    let status = if code == "session_lost" { "session_lost" } else { "tool_error" }
+    "{\"ok\":false,\"status\":${json_quote(status)},\"error_code\":${json_quote(code)},\"code\":${json_quote(code)},\"error\":${json_quote(redact_text(msg))}}"
+}
+
 fn format_check_human(rep: CheckReport) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
-    let status = if !rep.ready { "NOT_READY" } else if rep.ok { "PASS" } else { "FAIL" }
-    b.push_str("bview check ${status}: ${rep.summary.total_bugs} bugs (${rep.grouped_bugs.len()} group(s)) across ${rep.viewports.len()} viewport(s) (load=${rep.load_ms}ms, slowest_req=${rep.slowest_request_ms}ms, ${rep.elapsed_ms}ms, -${rep.bytes_saved_pct}% bytes)\n")
+    b.push_str("bview check [${rep.status}]: ${rep.unique_bug_count} unique bug(s) (${rep.total_bug_instances} instance(s)) across ${rep.viewports.len()} viewport(s) (page_load=${rep.page_load_ms}ms, settle=${rep.settle_ms_used}ms, settle_capped=${rep.settle_capped}, slowest_req=${rep.slowest_request_ms}ms, ${rep.elapsed_ms}ms, -${rep.bytes_saved_pct}% bytes)\n")
+    if !rep.network_error.is_empty() {
+        b.push_str("  network_error: ${rep.network_error}\n")
+    }
+    if !rep.raw_bugs_path.is_empty() {
+        b.push_str("  raw_bugs_path: ${rep.raw_bugs_path}\n")
+    }
     for g in rep.grouped_bugs {
         b.push_str("  [${g.severity}] ${g.summary}: ${g.sample_detail}\n")
     }
@@ -385,10 +410,12 @@ fn format_check_human(rep: CheckReport) -> str {
 
 fn format_audit_human(rep: AuditReport) -> str {
     let b = std.bytes.Bytes.with_capacity(512u64)
-    let status = if rep.ok { "PASS" } else { "FAIL" }
-    b.push_str("bview audit ${status}: ${rep.pages_checked} page(s) x ${rep.viewports.len()} viewport(s) | bugs=${rep.summary.total_bugs} groups=${rep.grouped_bugs.len()} new=${rep.new_bugs.len()} ignored=${rep.ignored_count} (${rep.elapsed_ms}ms)\n")
+    b.push_str("bview audit [${rep.status}]: ${rep.pages_checked} page(s) x ${rep.viewports.len()} viewport(s) | unique=${rep.unique_bug_count} total=${rep.total_bug_instances} new=${rep.new_bugs.len()} ignored=${rep.ignored_count} settle_capped=${rep.settle_capped} (${rep.elapsed_ms}ms)\n")
+    if !rep.raw_bugs_path.is_empty() {
+        b.push_str("  raw_bugs_path: ${rep.raw_bugs_path}\n")
+    }
     for p in rep.pages {
-        b.push_str("  [${p.status}] ${p.url} bugs=${p.bug_count} load=${p.load_ms}ms slowest_req=${p.slowest_request_ms}ms\n")
+        b.push_str("  [${p.status}] ${p.url} bugs=${p.bug_count} page_load=${p.page_load_ms}ms settle=${p.settle_ms_used}ms capped=${p.settle_capped} slowest_req=${p.slowest_request_ms}ms\n")
     }
     for g in rep.grouped_bugs {
         b.push_str("  - [${g.severity}] ${g.summary}\n")
@@ -513,7 +540,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 .Ok(resp) => {
                     if !resp.ok {
                         if pa.json_out {
-                            out_println("{\"ok\":false,\"code\":${json_quote(resp.error_code)},\"error\":${json_quote(resp.error_message)}}")
+                            out_println(format_error_json(resp.error_code, resp.error_message))
                         } else {
                             std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
                         }
@@ -525,7 +552,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                         match try { std.json.decode<LoadReport>(resp.payload_json)? } {
                             .Ok(rep) => {
                                 let tag = if rep.ok { "PASS" } else if rep.circuit_tripped { "TRIPPED" } else { "FAIL" }
-                                out_println("bview load [${tag}] mode=${rep.mode} session=${pa.session_id} users=${rep.users} reqs=${rep.total_requests} rps=${rep.req_per_sec} 2xx=${rep.status_2xx} 401=${rep.status_401} 4xx=${rep.status_4xx} 5xx=${rep.status_5xx} errs=${rep.errors} to=${rep.timeouts} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms p99=${rep.p99_ms}ms max=${rep.max_ms}ms tripped=${rep.circuit_tripped}")
+                                out_println("bview load [${tag}] mode=${rep.mode} session=${pa.session_id} users=${rep.users} reqs=${rep.total_requests} rps=${rep.req_per_sec} 2xx=${rep.status_2xx} 401=${rep.status_401} 4xx=${rep.status_4xx} 5xx=${rep.status_5xx} errs=${rep.errors} to=${rep.timeouts} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms p99=${rep.p99_ms}ms ok_p95=${rep.ok_p95_ms}ms p95_capped=${rep.p95_capped} p99_capped=${rep.p99_capped} max=${rep.max_ms}ms tripped=${rep.circuit_tripped}")
                                 return if rep.ok { 0u8 } else { 1u8 }
                             },
                             .Err(_) => out_println(resp.payload_json),
@@ -579,7 +606,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                     out_println(std.json.encode(rep))
                 } else {
                     let tag = if rep.ok { "PASS" } else if rep.circuit_tripped { "TRIPPED" } else { "FAIL" }
-                    out_println("bview load [${tag}] mode=${rep.mode} users=${rep.users} reqs=${rep.total_requests} rps=${rep.req_per_sec} 2xx=${rep.status_2xx} 401=${rep.status_401} 4xx=${rep.status_4xx} 5xx=${rep.status_5xx} errs=${rep.errors} to=${rep.timeouts} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms p99=${rep.p99_ms}ms max=${rep.max_ms}ms tripped=${rep.circuit_tripped}")
+                    out_println("bview load [${tag}] mode=${rep.mode} users=${rep.users} reqs=${rep.total_requests} rps=${rep.req_per_sec} 2xx=${rep.status_2xx} 401=${rep.status_401} 4xx=${rep.status_4xx} 5xx=${rep.status_5xx} errs=${rep.errors} to=${rep.timeouts} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms p99=${rep.p99_ms}ms ok_p95=${rep.ok_p95_ms}ms p95_capped=${rep.p95_capped} p99_capped=${rep.p99_capped} max=${rep.max_ms}ms tripped=${rep.circuit_tripped}")
                 }
                 if rep.ok { 0u8 } else { 1u8 }
             },
@@ -807,6 +834,9 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     req.annotate_path = pa.annotate_path.clone()
     req.full_page = pa.full_page
     req.include_elements = pa.full_map
+    req.include_raw_bugs = pa.include_raw_bugs
+    req.detect_placeholders = pa.detect_placeholders
+    req.all_network = pa.all_network
     req.clear_errors = pa.clear_errors
     req.read_only = pa.read_only
     req.grant = pa.grant.clone()
@@ -907,6 +937,14 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             std.sys.Stdio.eprintln("usage: bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]")
             return 2u8
         }
+    } else if cmd == "login-status" {
+        if req.session_id.is_empty() && !pa.pos.is_empty() {
+            req.session_id = pa.pos[0].clone()
+        }
+        if req.session_id.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview login-status --session <id> [--json]")
+            return 2u8
+        }
     } else if cmd == "auth-clone" {
         if req.from_session.is_empty() || req.to_sessions.is_empty() {
             std.sys.Stdio.eprintln("usage: bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]")
@@ -923,7 +961,9 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         return 2u8
     }
 
-    let rpc_timeout = if cmd == "audit" {
+    let rpc_timeout = if cmd == "login" {
+        LOGIN_IPC_TIMEOUT_MS
+    } else if cmd == "audit" {
         req.timeout_ms * 4u64 + 20000u64
     } else {
         req.timeout_ms + req.settle_ms + 15000u64
@@ -933,7 +973,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         .Ok(resp) => {
             if !resp.ok {
                 if pa.json_out {
-                    out_println("{\"ok\":false,\"code\":${json_quote(resp.error_code)},\"error\":${json_quote(resp.error_message)}}")
+                    out_println(format_error_json(resp.error_code, resp.error_message))
                 } else {
                     std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
                 }
@@ -995,7 +1035,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         },
         .Err(e) => {
             if pa.json_out {
-                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                out_println(format_error_json(e.code, e.message))
             } else {
                 std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
             }
