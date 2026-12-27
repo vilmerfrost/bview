@@ -816,6 +816,8 @@ pub struct CheckReport {
     pub annotated_files: Vec<str> = [],
     @std.Json(omit_empty)
     pub clean_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub html_report_path: str = "",
 }
 
 @derive(std.Json)
@@ -870,6 +872,7 @@ pub struct DoctorReport {
     pub cleaned_daemons: u64 = 0u64,
     pub cleaned_chrome: u64 = 0u64,
     pub stale_state_removed: bool = false,
+    pub skipped_busy: bool = false,
 }
 
 @derive(std.Json)
@@ -946,6 +949,7 @@ pub struct DaemonRequest {
     pub crawl: bool = false,
     pub params_csv: str = "",
     pub html_report_path: str = "",
+    pub disable_html_report: bool = false,
     pub portable_html: bool = false,
     pub require_auth: bool = false,
     pub role_sessions: str = "",
@@ -1010,6 +1014,7 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         crawl: false,
         params_csv: "",
         html_report_path: "",
+        disable_html_report: false,
         portable_html: false,
         require_auth: false,
         role_sessions: "",

@@ -1,7 +1,7 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 (Report UX Redesign + Live Field Fixes + Signal Precision) + 30/30 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 (Sandbox-Ready Embedded-Thumbnail Human HTML Report + Final Field Hardening) + 32/32 Adversarial Torture Suite
 
 ## Completed Capabilities
 
@@ -58,11 +58,24 @@
   - Caught 3 missed real bugs: live `.focus({ preventScroll: true })` `CLIPPED_FOCUS_OUTLINE` on `[role="tab"]`/controls inside `overflow: hidden`/`auto` ancestors, button touching adjacent card (`0–2 px` `TOUCHING_CONTROLS`), and `>= 3` sibling placeholder/untagged cards (`DUPLICATE_ITEM_LABEL`).
   - Honest `settle_capped: true` → `ready: false`, `status: "SETTLE_CAPPED"`, `≥ Xs`; human `label` on `grouped_bugs[]`; raised default `settle_ms` (`5000 ms`) & `bview_load` `timeout_ms` (`10000 ms`); MCP `duration_sec`, `auth_clone`, `bview_audit.read_only`; live daemon PID/port/uptime and Chrome child PIDs in `bview doctor`.
 
+### Slice 5.2 — Sandbox-Ready Embedded-Thumbnail Human HTML Report & Final Field Hardening
+- [x] **Human-Readable Sandbox-Ready `report.html` (`< 900 KB` WITH Real Embedded Screenshots):**
+  - Dynamically-budgeted Chrome CDP JPEG thumbnails (`data:image/jpeg;base64,...`, prioritizing every page's primary viewport first, keeping 2×2 reports ~`110–123 KB` and 16×4 reports strictly `< 900 KB`) with `data-full="./slug-vp.png"` opportunistic full-HD sibling PNG upgrade in `file:`/`http:` browsers — zero broken `<img>` icons in sandboxed HTML previews AND crisp full-HD PNGs in browsers.
+  - Plain-English issue titles & descriptions for every internal bug code (`CLIPPED_FOCUS_OUTLINE` → *"Cut-off focus ring"*, `SMALL_TARGET` → *"Button too small to click easily"*, `LOW_CONTRAST` → *"Text hard to read (low contrast)"*, etc.), bold human element labels, collapsed `<details><summary>Technical details</summary>` drawers for raw CSS selectors, and 1-click **`"Copy fix for agent"`** buttons on every row.
+  - Fixed viewport column overflow with wrapped flex `.vp-tag` chips (`1280` `1440` `1728` `1920`) and `min-width: 0; overflow-wrap: anywhere` table cells, plus automatic hiding of empty page cards (with a clean `"No <Severity> issues found across N pages"` empty state) when filtering by severity or viewport.
+- [x] **7 Field Hardening Fixes:**
+  - Expanded `--read-only` guard to also block `Generate`, `Re-run`/`Rerun`, `Sync`, `Invite`, `Request changes`, `Start run`, `Cancel`, `Send`, `Trigger`, `Reset`, `Archive`, `Revoke`, `Promote`, `Deploy`, `Create`, `Run now`, `Retry`, and bulk/mutating labels (`Approve all`, `Delete all`, `Publish all`, etc.) even on `role="tab"`, while preserving pure navigation tabs (`Review & Publish`) and non-mutating `<a href>` nav links.
+  - `bview doctor --cleanup` cleanly shuts down live idle `0`-session daemons and their Chrome child processes (`daemon=false, chrome_procs=0`), while skipping busy daemons with active sessions or running audits (`skipped_busy: true`).
+  - Proper JSON boolean/string `html_report` parsing in `mcp.blood` (`bview_audit` & `bview_check`) and CLI (`true` → `<run_dir>/report.html`, `false` → disabled, explicit path → creates parent dirs; never writes a literal file named `"true"`).
+  - Eliminated `SMALL_TARGET` rounding contradiction (`Math.round` `< 24` check), `CLIPPED_FOCUS_OUTLINE` clearance contradiction (strict `< 2.0 px` gate), and 1px-divider vertical queue/list row `TOUCHING_CONTROLS` false alarms while keeping standalone buttons touching adjacent cards caught at `1280px+` and catching `3×` `<button>` `"Untagged"` image tiles (`DUPLICATE_ITEM_LABEL`).
+  - `bview discover` rejects HTTP method names (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) so `"/GET"` is never emitted, and resolves `APIRouter(prefix=...)`, `Blueprint(..., url_prefix=...)`, `app.include_router(..., prefix=...)`, and custom `@*_route` `/api` prefixes across Python files.
+  - `bview_login` / `bview login` accepts `url` directly without requiring an existing `session_id` (auto-opens session, navigates, runs blind 1Password login, and returns `session_id` + `logged_in: true`).
+
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
 - `blood test`: PASS (`15/15` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.3 MB` native binary)
-- `./bview torture-check --all`: PASS (`30/30` real headless Chrome checks in `74,619 ms`, `0` leftover Chrome processes)
-- `./bview doctor --cleanup`: PASS (`0` orphans)
+- `blood build --release -o ./bview`: PASS (`4.4 MB` native binary)
+- `./bview torture-check --all`: PASS (`32/32` real headless Chrome checks in `81,359 ms`, `0` leftover Chrome processes)
+- `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

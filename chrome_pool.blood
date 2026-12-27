@@ -911,15 +911,96 @@ fn collect_live_chrome_pids(chrome_pid: u32, user_data_dir: str) -> Vec<u32> nee
     pids
 }
 
+fn has_active_async_audit_job() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let runs_dir = default_runs_dir()
+    if !fs_exists_ok(runs_dir) {
+        return false
+    }
+    let entries = match try { std.sys.Fs.list(runs_dir)? } {
+        .Ok(e) => move e,
+        .Err(_) => return false,
+    }
+    for ent in entries {
+        if ent.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let jpath = std.path.join(std.path.join(runs_dir, ent.name), "job.json")
+        if !fs_exists_ok(jpath) {
+            continue
+        }
+        let txt_opt: Option<str> = try { std.sys.Fs.read_text(jpath)? }
+        if txt_opt is .Some(txt) {
+            if try { std.json.decode<AuditJobStatus>(txt)? } is .Ok(jst) {
+                if jst.status == "running" && jst.worker_pid > 0u32 && pid_is_alive(jst.worker_pid) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn kill_remaining_chrome_pids(chrome_pid: u32, user_data_dir: str) needs { std.sys.Process, std.sys.Clock } {
+    let rem = collect_live_chrome_pids(chrome_pid, user_data_dir)
+    if rem.is_empty() {
+        return
+    }
+    for p in rem {
+        kill_quiet(p, std.os.SIGTERM)
+    }
+    std.time.sleep(std.time.millis(100i64))
+    let rem2 = collect_live_chrome_pids(chrome_pid, user_data_dir)
+    for p in rem2 {
+        if pid_is_alive(p) {
+            kill_quiet(p, std.sys.SIGKILL)
+        }
+    }
+}
+
 pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let cleaned_d: u64 = 0u64
     let cleaned_c: u64 = 0u64
     let stale_rem = false
+    let skipped_busy = false
     if cleanup {
         let (cd, cc, sr) = cleanup_stale_or_orphan_daemons(state_dir)
         cleaned_d = cd
         cleaned_c = cc
         stale_rem = sr
+
+        // Also cleanly shut down a live IDLE 0-session daemon (when no active op or async audit job is running!)
+        if load_daemon_state(state_dir) is .Some(st) {
+            let busy_now = read_daemon_busy(state_dir).is_some() || has_active_async_audit_job()
+            if busy_now {
+                skipped_busy = true
+            } else {
+                let st_req = empty_daemon_request(st.token, "status")
+                let st_res = try { daemon_rpc(st, st_req, 1500u64)? }
+                match move st_res {
+                    .Ok(resp) if resp.ok => {
+                        match try { std.json.decode<PoolStatus>(resp.payload_json)? } {
+                            .Ok(ps) => {
+                                if ps.session_count == 0u64 {
+                                    let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
+                                    let _ = stop_daemon(state_dir)
+                                    kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
+                                    cleaned_d = cleaned_d + 1u64
+                                    cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
+                                } else {
+                                    skipped_busy = true
+                                }
+                            },
+                            .Err(_) => {
+                                skipped_busy = true
+                            },
+                        }
+                    },
+                    _ => {
+                        skipped_busy = true
+                    },
+                }
+            }
+        }
     }
     let bin_opt = find_chrome_binary()
     let (found, bin) = match bin_opt {
@@ -973,6 +1054,7 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
         cleaned_daemons: cleaned_d,
         cleaned_chrome: cleaned_c,
         stale_state_removed: stale_rem,
+        skipped_busy,
     }
 }
 

@@ -431,12 +431,13 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
             if (ca.cx) minClr = Math.min(minClr, cLeft, cRight);
             if (ca.cy) minClr = Math.min(minClr, cTop, cBot);
             const needed = ringExtent > 0.5 ? ringExtent : (ca.hard ? 2.0 : 0.0);
-            if (needed > 0.5 && minClr < needed - 0.2 && minClr > -8.0) {
+            const minClrRounded = Math.round(minClr * 10) / 10;
+            if (needed > 0.5 && minClrRounded < 2.0 && minClr < needed - 0.2 && minClr > -8.0) {
               clippedFocus.push({
                 selector: cssPath(el),
                 label: (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50),
                 clip_ancestor: cssPath(ca.anc),
-                min_clearance_px: Math.round(minClr * 10) / 10,
+                min_clearance_px: minClrRounded,
                 x: Math.round(rNow.left * 10) / 10,
                 y: Math.round(rNow.top * 10) / 10,
                 w: Math.round(rNow.width * 10) / 10,
@@ -469,7 +470,7 @@ pub const EXTRACT_A11Y_JS: str = r#"(() => {
     const isClickCtrl = tag === 'button' || isLink || role === 'button' || role === 'link';
     if (isClickCtrl && !disabled && !isCb && smallTargets.length < 100) {
       const isInlineLink = tag === 'a' && cs.display === 'inline';
-      if (!isInlineLink && (r.width < 24 || r.height < 24)) {
+      if (!isInlineLink && (Math.round(r.width) < 24 || Math.round(r.height) < 24)) {
         smallTargets.push({
           selector: cssPath(el),
           label: accessibleName(el).slice(0, 50),
@@ -534,8 +535,11 @@ pub fn classify_a11y_bugs(
         }
     }
 
-    // 2. CLIPPED_FOCUS_OUTLINE
+    // 2. CLIPPED_FOCUS_OUTLINE (strictly verify clearance < 2.0px so contradictory messages are impossible!)
     for f in snap.clipped_focus {
+        if f.min_clearance_px >= 2.0 {
+            continue
+        }
         bugs.push(Bug {
             kind: "CLIPPED_FOCUS_OUTLINE",
             severity: "medium",
@@ -569,10 +573,13 @@ pub fn classify_a11y_bugs(
         })
     }
 
-    // 4. SMALL_TARGET (<24x24px)
+    // 4. SMALL_TARGET (<24x24px; strictly compare rounded integer dimensions so "24x24px < 24x24px" is impossible!)
     for t in snap.small_targets {
-        let wi = t.w.to_i64()
-        let hi = t.h.to_i64()
+        let wi = (t.w + 0.5).to_i64()
+        let hi = (t.h + 0.5).to_i64()
+        if wi >= 24i64 && hi >= 24i64 {
+            continue
+        }
         bugs.push(Bug {
             kind: "SMALL_TARGET",
             severity: "medium",
@@ -607,4 +614,22 @@ test "pure-Blood WCAG 2.1 contrast ratio math" {
     // Mid-dark #595959 (89) on White (255) ~= 7.0:1 (>= 4.5:1 -> PASS!)
     let pass = wcag_contrast_ratio(89u8, 89u8, 89u8, 255u8, 255u8, 255u8)
     assert pass >= 6.8 && pass <= 7.2
+
+    // Slice 5.2: Verify zero rounding/clearance contradictions in classify_a11y_bugs
+    let snap = A11ySnapshot {
+        contrast_samples: Vec.new(),
+        clipped_focus: [
+            A11yFocusSample { selector: "#ok-clr", label: "Tab", clip_ancestor: "#box", min_clearance_px: 2.6, x: 0.0, y: 0.0, w: 80.0, h: 32.0 },
+            A11yFocusSample { selector: "#bad-clr", label: "Tab2", clip_ancestor: "#box", min_clearance_px: 0.5, x: 0.0, y: 0.0, w: 80.0, h: 32.0 },
+        ],
+        missing_names: Vec.new(),
+        small_targets: [
+            A11yTargetSample { selector: "#ok-24", label: "Icon", tag: "button", x: 0.0, y: 0.0, w: 23.98, h: 23.98 },
+            A11yTargetSample { selector: "#tiny-18", label: "Close", tag: "button", x: 0.0, y: 0.0, w: 18.0, h: 18.0 },
+        ],
+    }
+    let bugs = classify_a11y_bugs(snap, "1440x900", "/review")
+    assert bugs.len() == 2u64
+    assert bugs[0].kind == "CLIPPED_FOCUS_OUTLINE" && bugs[0].selector == "#bad-clr"
+    assert bugs[1].kind == "SMALL_TARGET" && bugs[1].selector == "#tiny-18" && bugs[1].detail.contains("18x18px")
 }

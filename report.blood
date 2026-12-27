@@ -347,6 +347,72 @@ fn relative_asset_path(from_html_path: str, target_file: str) -> str {
     }
 }
 
+pub fn human_issue_title(kind: str) -> str {
+    let k = ascii_lower(kind)
+    if k == "clipped_focus_outline" { "Cut-off focus ring" }
+    else if k == "small_target" { "Button too small to click easily" }
+    else if k == "low_contrast" { "Text hard to read (low contrast)" }
+    else if k == "empty_placeholder" || k == "empty_image" { "Blank or missing image" }
+    else if k == "broken_image" { "Broken image" }
+    else if k == "touching_controls" { "Elements touching with no spacing" }
+    else if k == "overlap" { "Elements overlapping" }
+    else if k == "occluded" { "Element covered by another layer" }
+    else if k == "clipped" { "Cut-off text or control" }
+    else if k == "horizontal_overflow" { "Content overflows screen width" }
+    else if k == "row_misalignment" { "Cards misaligned in row" }
+    else if k == "uneven_spacing" { "Uneven spacing between items" }
+    else if k == "duplicate_item_label" || k == "duplicate_truncated_label" { "Repeated identical labels" }
+    else if k == "stuck_loading" || k == "still_fetching" { "Page still loading / slow content" }
+    else if k == "slow_request" || k == "slow_api" || k == "http_error" { "Slow or failing API request" }
+    else if k == "slow_page" { "Slow page load" }
+    else if k == "network_failed" { "Failed network request" }
+    else if k == "missing_a11y_name" { "Control missing accessible label" }
+    else if k == "zero_size_interactive" { "Zero-size invisible control" }
+    else if k == "console_error" { "Browser console error" }
+    else if k == "js_exception" { "Uncaught JavaScript error" }
+    else if k == "auth_lost" { "Session signed out (login redirect)" }
+    else { kind.clone() }
+}
+
+pub fn human_issue_description(kind: str) -> str {
+    let k = ascii_lower(kind)
+    if k == "clipped_focus_outline" { "Keyboard focus outline gets cut off at the edge of its container" }
+    else if k == "small_target" { "Click target is smaller than the recommended 24×24 px minimum" }
+    else if k == "low_contrast" { "Text color does not stand out enough against its background" }
+    else if k == "empty_placeholder" || k == "empty_image" { "Image or thumbnail slot is blank with no loaded media" }
+    else if k == "broken_image" { "Image failed to load and rendered at 0 px width" }
+    else if k == "touching_controls" { "Interactive control sits flush against a neighbor with no spacing" }
+    else if k == "overlap" { "Two interactive elements overlap on screen" }
+    else if k == "occluded" { "Another element covers the clickable center of this control" }
+    else if k == "clipped" { "Text or content overflows and gets cut off inside its box" }
+    else if k == "horizontal_overflow" { "Element extends past the right edge, causing sideways scroll" }
+    else if k == "row_misalignment" { "Sibling cards in the same row do not align evenly" }
+    else if k == "uneven_spacing" { "Gaps between sibling items in the same row are uneven" }
+    else if k == "duplicate_item_label" { "Multiple sibling cards or thumbnails share the same repeated label" }
+    else if k == "duplicate_truncated_label" { "Multiple sibling items truncate to the exact same visible text" }
+    else if k == "stuck_loading" { "A loading spinner or skeleton stayed visible past the wait limit" }
+    else if k == "still_fetching" { "Network requests or media were still loading when checked" }
+    else if k == "slow_request" || k == "slow_api" { "An API request took longer than the response time threshold" }
+    else if k == "http_error" { "A network request returned an HTTP 4xx/5xx error response" }
+    else if k == "slow_page" { "Initial page load exceeded the response time threshold" }
+    else if k == "network_failed" { "A network request failed before receiving a response" }
+    else if k == "missing_a11y_name" { "Interactive button or input has no readable name for assistive tech" }
+    else if k == "zero_size_interactive" { "Interactive control rendered with 0 px width or height" }
+    else if k == "console_error" { "The page emitted a runtime error in the browser console" }
+    else if k == "js_exception" { "An uncaught JavaScript exception occurred on this page" }
+    else if k == "auth_lost" { "The page redirected to a login screen during an authenticated check" }
+    else { "Issue detected during automated visual check" }
+}
+
+fn severity_display_text(sev: str) -> str {
+    let s = ascii_lower(sev)
+    if s == "critical" { "Critical" }
+    else if s == "high" { "High" }
+    else if s == "medium" { "Medium" }
+    else if s == "low" { "Low" }
+    else { sev.clone() }
+}
+
 fn humanize_bug_kind_plural(kind: str, count: u64) -> str {
     let k = ascii_lower(kind)
     let singular = count == 1u64
@@ -470,28 +536,49 @@ struct ReportSlide {
     vp_disp: str,
     vp_short: str,
     annot_src: str,
+    annot_full: str,
     clean_src: str,
+    clean_full: str,
     caption: str,
 }
 
-fn resolve_shot_src(
+fn resolve_shot_pair(
     file_path: str,
     out_path: str,
     portable_html: bool,
     jpeg_uris: Map<str, str>,
-) -> str needs { std.sys.Fs } {
+    fallback_thumb: str,
+) -> (str, str) needs { std.sys.Fs } {
     if file_path.is_empty() {
-        return ""
+        return ("", "")
+    }
+    let rel = relative_asset_path(out_path, file_path)
+    if jpeg_uris.lookup(file_path) is .Some(juri) {
+        if !juri.is_empty() {
+            return (juri, rel)
+        }
     }
     if portable_html {
-        if jpeg_uris.lookup(file_path) is .Some(juri) {
-            if !juri.is_empty() {
-                return juri
+        let png_uri = file_to_png_data_uri(file_path)
+        if !png_uri.is_empty() {
+            return (png_uri, rel)
+        }
+    }
+    if !fallback_thumb.is_empty() {
+        return (fallback_thumb.clone(), rel)
+    }
+    (rel.clone(), rel)
+}
+
+fn find_page_fallback_thumb(files: Vec<str>, jpeg_uris: Map<str, str>) -> str {
+    for f in files {
+        if jpeg_uris.lookup(f) is .Some(u) {
+            if !u.is_empty() {
+                return u
             }
         }
-        return file_to_png_data_uri(file_path)
     }
-    relative_asset_path(out_path, file_path)
+    ""
 }
 
 pub fn generate_offline_html_report_opts(
@@ -525,6 +612,9 @@ pub fn generate_offline_html_report_opts(
                     p_groups.push(g.clone())
                 }
             }
+            let fb_annot = find_page_fallback_thumb(sn.annotated_files, jpeg_uris)
+            let fb_clean = find_page_fallback_thumb(sn.clean_files, jpeg_uris)
+            let eff_fb_clean = if !fb_clean.is_empty() { fb_clean } else { fb_annot.clone() }
             let si: u64 = 0u64
             while si < sn.annotated_files.len() {
                 let ap = sn.annotated_files[si]
@@ -532,8 +622,8 @@ pub fn generate_offline_html_report_opts(
                 let vp = extract_vp_from_filename(ap, rep.viewports)
                 let vp_disp = format_vp_display(vp)
                 let vp_short = format_vp_short(vp)
-                let a_src = resolve_shot_src(ap, out_path, portable_html, jpeg_uris)
-                let c_src = resolve_shot_src(cp, out_path, portable_html, jpeg_uris)
+                let (a_src, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
+                let (c_src, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
                 if !a_src.is_empty() {
                     let sidx = slides.len()
                     if !page_first_slide.contains(pi) {
@@ -551,7 +641,9 @@ pub fn generate_offline_html_report_opts(
                         vp_disp,
                         vp_short,
                         annot_src: a_src,
+                        annot_full: a_full,
                         clean_src: c_src,
+                        clean_full: c_full,
                         caption: cap,
                     })
                 }
@@ -561,6 +653,9 @@ pub fn generate_offline_html_report_opts(
         }
     } else if !rep.annotated_files.is_empty() {
         // Fallback when called via legacy wrapper without per-page snapshots
+        let fb_annot = find_page_fallback_thumb(rep.annotated_files, jpeg_uris)
+        let fb_clean = find_page_fallback_thumb(rep.clean_files, jpeg_uris)
+        let eff_fb_clean = if !fb_clean.is_empty() { fb_clean } else { fb_annot.clone() }
         let si: u64 = 0u64
         while si < rep.annotated_files.len() {
             let ap = rep.annotated_files[si]
@@ -568,8 +663,8 @@ pub fn generate_offline_html_report_opts(
             let vp = extract_vp_from_filename(ap, rep.viewports)
             let vp_disp = format_vp_display(vp)
             let vp_short = format_vp_short(vp)
-            let a_src = resolve_shot_src(ap, out_path, portable_html, jpeg_uris)
-            let c_src = resolve_shot_src(cp, out_path, portable_html, jpeg_uris)
+            let (a_src, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
+            let (c_src, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
             let p_path = if !rep.pages.is_empty() { url_path_only(rep.pages[0].url) } else { "/" }
             if !a_src.is_empty() {
                 let sidx = slides.len()
@@ -586,7 +681,9 @@ pub fn generate_offline_html_report_opts(
                     vp_disp,
                     vp_short,
                     annot_src: a_src,
+                    annot_full: a_full,
                     clean_src: c_src,
+                    clean_full: c_full,
                     caption: cap,
                 })
             }
@@ -594,7 +691,7 @@ pub fn generate_offline_html_report_opts(
         }
     }
 
-    let h = std.bytes.Bytes.with_capacity(24576u64)
+    let h = std.bytes.Bytes.with_capacity(28672u64)
     h.push_str("<!doctype html>\n<html lang=\"en\" data-theme=\"light\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>bview Audit — ")
     h.push_str(html_escape(if !base_origin.is_empty() { base_origin.clone() } else { rep.status.clone() }))
     h.push_str("</title>\n<style>\n")
@@ -609,18 +706,24 @@ pub fn generate_offline_html_report_opts(
     h.push_str(".top-actions{display:flex;align-items:center;gap:8px}\n")
     h.push_str(".btn{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:border-color .12s,background .12s}\n")
     h.push_str(".btn:hover{border-color:var(--border-strong);background:var(--surface)}.btn.active{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}\n")
+    h.push_str(".btn-copy{padding:3px 8px;font-size:11px;white-space:nowrap;margin-top:6px}\n")
     h.push_str(".dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex-shrink:0}.dot-ok{background:var(--ok)}.dot-warn{background:var(--warn)}.dot-high{background:var(--high)}.dot-crit{background:var(--crit)}.dot-low{background:var(--info)}\n")
-    h.push_str(".status-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--text)}\n")
+    h.push_str(".status-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--text);white-space:nowrap}\n")
     h.push_str(".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:8px;overflow:hidden;margin:18px 0 24px}\n")
     h.push_str(".kpi{background:var(--panel);padding:14px 16px}.kpi-lbl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em}.kpi-val{font-size:20px;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums;letter-spacing:-0.02em}\n")
     h.push_str("h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);margin:28px 0 10px}\n")
     h.push_str(".panel{border:1px solid var(--border);border-radius:8px;background:var(--panel);overflow:hidden}\n")
-    h.push_str("table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--border);vertical-align:middle}\n")
+    h.push_str("table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);vertical-align:top;min-width:0;overflow-wrap:anywhere}\n")
     h.push_str("tr:last-child td{border-bottom:none}th{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.03em;color:var(--muted);background:var(--bg-subtle)}\n")
     h.push_str(".num{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}\n")
     h.push_str("code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--text);background:var(--surface);padding:1px 5px;border-radius:4px}\n")
-    h.push_str(".sel-sub{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all}\n")
-    h.push_str(".lbl-main{font-weight:500;color:var(--text)}\n")
+    h.push_str(".issue-title{font-weight:600;color:var(--text);display:inline}.issue-count{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--muted);margin-left:4px}\n")
+    h.push_str(".issue-desc{display:block;font-size:11.5px;color:var(--muted);margin-top:2px;line-height:1.4}\n")
+    h.push_str(".lbl-main{font-weight:600;color:var(--text);display:block}\n")
+    h.push_str(".tech-details{margin-top:5px}.tech-details>summary{cursor:pointer;font-size:11px;color:var(--muted);user-select:none;display:inline-flex;align-items:center;gap:4px}\n")
+    h.push_str(".tech-details>summary:hover{color:var(--text)}.tech-body{margin-top:5px;padding:6px 8px;border:1px solid var(--border);border-radius:5px;background:var(--bg-subtle);font-size:11px;color:var(--muted);display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere}\n")
+    h.push_str(".tech-sel{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--text);word-break:break-all}\n")
+    h.push_str(".vp-tags{display:flex;flex-wrap:wrap;gap:4px;min-width:0}.vp-tag{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;padding:1px 6px;border-radius:4px;background:var(--surface);border:1px solid var(--border);color:var(--muted);white-space:nowrap}\n")
     h.push_str(".toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:14px 0}\n")
     h.push_str(".filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center}\n")
     h.push_str(".page-card{border:1px solid var(--border);border-radius:8px;background:var(--panel);margin-bottom:14px;overflow:hidden}\n")
@@ -628,12 +731,13 @@ pub fn generate_offline_html_report_opts(
     h.push_str(".page-card:not([open])>summary{border-bottom:none}.page-card>summary::-webkit-details-marker{display:none}\n")
     h.push_str(".page-head-l{display:flex;align-items:center;gap:10px;min-width:0}.page-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;font-weight:600}\n")
     h.push_str(".page-meta{display:flex;align-items:center;gap:14px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;flex-wrap:wrap}\n")
-    h.push_str(".page-body{display:grid;grid-template-columns:1fr 340px;gap:0}.page-body.no-shots{grid-template-columns:1fr}\n")
-    h.push_str("@media(max-width:960px){.page-body{grid-template-columns:1fr}}\n")
-    h.push_str(".page-findings{border-right:1px solid var(--border);min-width:0}.page-body.no-shots .page-findings{border-right:none}\n")
+    h.push_str(".page-body{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:0}.page-body.no-shots{grid-template-columns:minmax(0,1fr)}\n")
+    h.push_str("@media(max-width:960px){.page-body{grid-template-columns:minmax(0,1fr)}}\n")
+    h.push_str(".page-findings{border-right:1px solid var(--border);min-width:0;overflow-x:auto}.page-body.no-shots .page-findings{border-right:none}\n")
     h.push_str(".bug-row{cursor:pointer;transition:background .1s}.bug-row:hover{background:var(--row-hover)}\n")
-    h.push_str(".empty-ok{padding:16px 14px;color:var(--muted);font-size:12.5px}\n")
-    h.push_str(".page-shots{padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px;align-content:start;background:var(--bg-subtle)}\n")
+    h.push_str(".empty-ok,.empty-filter{padding:18px 16px;color:var(--muted);font-size:12.5px}\n")
+    h.push_str(".empty-filter{margin-bottom:14px;text-align:center}\n")
+    h.push_str(".page-shots{padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px;align-content:start;background:var(--bg-subtle);min-width:0}\n")
     h.push_str(".shot-thumb{border:1px solid var(--border);border-radius:6px;background:var(--panel);overflow:hidden;cursor:pointer;transition:border-color .12s}\n")
     h.push_str(".shot-thumb:hover{border-color:var(--border-strong)}\n")
     h.push_str(".shot-thumb img{width:100%;height:96px;object-fit:cover;object-position:top;display:block;border-bottom:1px solid var(--border)}\n")
@@ -738,8 +842,9 @@ pub fn generate_offline_html_report_opts(
         h.push_str("<div class=\"filters\"><button class=\"btn active\" id=\"mode-annot\" onclick=\"setShotMode('annotated')\">Annotated</button><button class=\"btn\" id=\"mode-clean\" onclick=\"setShotMode('clean')\">Clean</button></div>")
     }
     h.push_str("</div>\n")
+    h.push_str("<div id=\"filter-empty\" class=\"panel empty-filter hidden\" data-total-pages=\"${rep.pages.len()}\"></div>\n")
 
-    // Render expandable per-page cards combining grouped findings + linked clickable thumbnails
+    // Render expandable per-page cards combining human-friendly findings + linked clickable thumbnails
     let pg_i: u64 = 0u64
     for p in rep.pages {
         let p_path = url_path_only(p.url)
@@ -769,7 +874,7 @@ pub fn generate_offline_html_report_opts(
         if p_groups.is_empty() {
             h.push_str("<div class=\"empty-ok\">No issues detected on this route.</div>")
         } else {
-            h.push_str("<table><thead><tr><th>Severity</th><th>Issue</th><th>Element</th><th>Detail</th><th>Viewports</th></tr></thead><tbody>\n")
+            h.push_str("<table><thead><tr><th>Severity</th><th>Issue</th><th>Element</th><th>Viewports &amp; Fix</th></tr></thead><tbody>\n")
             for g in p_groups {
                 let vps_csv = std.text.join(g.viewports, ",")
                 let sev_dot = if g.severity == "critical" { "dot-crit" } else if g.severity == "high" { "dot-high" } else if g.severity == "medium" { "dot-warn" } else { "dot-low" }
@@ -783,12 +888,24 @@ pub fn generate_offline_html_report_opts(
                 }
                 let click_attr = if target_slide >= 0i64 { " onclick=\"openLightbox(${target_slide},'annotated')\"" } else { "" }
                 let disp_lbl = if !g.label.is_empty() { g.label.clone() } else { g.sample_selector.clone() }
+                let h_title = human_issue_title(g.kind)
+                let h_desc = human_issue_description(g.kind)
+                let copy_payload = "Fix ${h_title} (${g.kind}) on ${p_path} [${vps_csv}]: element \"${disp_lbl}\" (${g.sample_selector}) — ${g.sample_detail}"
+
                 h.push_str("<tr class=\"bug-row\" data-sev=\"${html_escape(g.severity)}\" data-vps=\"${html_escape(vps_csv)}\"${click_attr}>")
-                h.push_str("<td><span class=\"status-pill\"><span class=\"dot ${sev_dot}\"></span>${html_escape(g.severity)}</span></td>")
-                h.push_str("<td><code>${html_escape(g.kind)}</code> <span class=\"num\" style=\"color:var(--muted)\">×${g.count}</span></td>")
-                h.push_str("<td><span class=\"lbl-main\">${html_escape(disp_lbl)}</span><span class=\"sel-sub\">${html_escape(g.sample_selector)}</span></td>")
-                h.push_str("<td>${html_escape(g.sample_detail)}</td>")
-                h.push_str("<td class=\"num\">${html_escape(vps_csv)}</td></tr>\n")
+                h.push_str("<td><span class=\"status-pill\"><span class=\"dot ${sev_dot}\"></span>${html_escape(severity_display_text(g.severity))}</span></td>")
+                h.push_str("<td><span class=\"issue-title\">${html_escape(h_title)}</span><span class=\"issue-count\">×${g.count}</span><span class=\"issue-desc\">${html_escape(h_desc)}</span></td>")
+                h.push_str("<td><span class=\"lbl-main\">${html_escape(disp_lbl)}</span>")
+                h.push_str("<details class=\"tech-details\" onclick=\"event.stopPropagation()\"><summary>Technical details</summary><div class=\"tech-body\">")
+                h.push_str("<div><strong>Code:</strong> <code>${html_escape(g.kind)}</code></div>")
+                h.push_str("<div><strong>Selector:</strong> <span class=\"tech-sel\">${html_escape(g.sample_selector)}</span></div>")
+                h.push_str("<div><strong>Detail:</strong> ${html_escape(g.sample_detail)}</div>")
+                h.push_str("</div></details></td>")
+                h.push_str("<td><div class=\"vp-tags\">")
+                for vp_tag in g.viewports {
+                    h.push_str("<span class=\"vp-tag\">${html_escape(format_vp_short(vp_tag))}</span>")
+                }
+                h.push_str("</div><button type=\"button\" class=\"btn btn-copy\" onclick=\"event.stopPropagation();copyFix(this)\" data-copy=\"${html_escape(copy_payload)}\">Copy fix for agent</button></td></tr>\n")
             }
             h.push_str("</tbody></table>")
         }
@@ -799,9 +916,9 @@ pub fn generate_offline_html_report_opts(
             for s_idx in p_slide_idxs {
                 let sl = slides[s_idx]
                 h.push_str("<div class=\"shot-thumb\" onclick=\"openLightbox(${s_idx},curShotMode)\">")
-                h.push_str("<img class=\"shot-annot\" loading=\"lazy\" src=\"${html_escape(sl.annot_src)}\" alt=\"${html_escape(sl.caption)}\">")
+                h.push_str("<img class=\"shot-annot\" loading=\"lazy\" src=\"${html_escape(sl.annot_src)}\" data-full=\"${html_escape(sl.annot_full)}\" alt=\"${html_escape(sl.caption)}\">")
                 if !sl.clean_src.is_empty() {
-                    h.push_str("<img class=\"shot-clean hidden\" loading=\"lazy\" src=\"${html_escape(sl.clean_src)}\" alt=\"Clean ${html_escape(sl.page_path)}\">")
+                    h.push_str("<img class=\"shot-clean hidden\" loading=\"lazy\" src=\"${html_escape(sl.clean_src)}\" data-full=\"${html_escape(sl.clean_full)}\" alt=\"Clean ${html_escape(sl.page_path)}\">")
                 }
                 h.push_str("<div class=\"shot-cap\"><span>${html_escape(sl.vp_disp)}</span><span>${s_idx + 1u64}/${slides.len()}</span></div></div>")
             }
@@ -817,9 +934,11 @@ pub fn generate_offline_html_report_opts(
         if rep.new_bugs.is_empty() {
             h.push_str("<div class=\"panel\"><div class=\"empty-ok\"><span class=\"status-pill\"><span class=\"dot dot-ok\"></span>0 new regressions vs baseline</span></div></div>\n")
         } else {
-            h.push_str("<div class=\"panel\"><table><thead><tr><th>Severity</th><th>Route</th><th>Viewport</th><th>Kind</th><th>Selector</th><th>Detail</th></tr></thead><tbody>\n")
+            h.push_str("<div class=\"panel\"><table><thead><tr><th>Severity</th><th>Route</th><th>Viewport</th><th>Issue</th><th>Element</th></tr></thead><tbody>\n")
             for nb in rep.new_bugs {
-                h.push_str("<tr><td>${html_escape(nb.severity)}</td><td><code>${html_escape(nb.page)}</code></td><td class=\"num\">${html_escape(nb.viewport)}</td><td><code>${html_escape(nb.kind)}</code></td><td><code>${html_escape(nb.selector)}</code></td><td>${html_escape(nb.detail)}</td></tr>\n")
+                let nb_title = human_issue_title(nb.kind)
+                let nb_lbl = if !nb.label.is_empty() { nb.label.clone() } else { nb.selector.clone() }
+                h.push_str("<tr><td>${html_escape(severity_display_text(nb.severity))}</td><td><code>${html_escape(nb.page)}</code></td><td><span class=\"vp-tag\">${html_escape(format_vp_short(nb.viewport))}</span></td><td><span class=\"issue-title\">${html_escape(nb_title)}</span></td><td><span class=\"lbl-main\">${html_escape(nb_lbl)}</span><details class=\"tech-details\"><summary>Technical details</summary><div class=\"tech-body\"><code>${html_escape(nb.kind)}</code> · <span class=\"tech-sel\">${html_escape(nb.selector)}</span> · ${html_escape(nb.detail)}</div></details></td></tr>\n")
             }
             h.push_str("</tbody></table></div>\n")
         }
@@ -844,22 +963,29 @@ pub fn generate_offline_html_report_opts(
     while si_j < slides.len() {
         let sl = slides[si_j]
         if si_j > 0u64 { h.push_byte(44u8) }
-        h.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annot\":${json_quote(sl.annot_src)},\"clean\":${json_quote(sl.clean_src)},\"caption\":${json_quote(sl.caption)}}")
+        h.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annot\":${json_quote(sl.annot_src)},\"annotFull\":${json_quote(sl.annot_full)},\"clean\":${json_quote(sl.clean_src)},\"cleanFull\":${json_quote(sl.clean_full)},\"caption\":${json_quote(sl.caption)}}")
         si_j = si_j + 1u64
     }
     h.push_str("];\n")
     h.push_str("let curSev='all',curVp='all',curShotMode='annotated',lbIdx=-1,lbMode='annotated';\n")
+    h.push_str("function canUpgradeFull(){return location.protocol==='file:'||location.protocol==='http:'||location.protocol==='https:';}\n")
+    h.push_str("function upgradeImg(el,fullUrl,guard){if(!el||!fullUrl||fullUrl.startsWith('data:')||!canUpgradeFull())return;const p=new Image();p.onload=()=>{if(p.naturalWidth>0&&(!guard||guard())){el.src=fullUrl;}};p.onerror=()=>{};p.src=fullUrl;}\n")
+    h.push_str("function upgradeAllThumbs(){if(!canUpgradeFull())return;for(const img of document.querySelectorAll('img[data-full]')){upgradeImg(img,img.dataset.full,null);}}\n")
     h.push_str("function toggleTheme(){const r=document.documentElement;const next=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=next;const b=document.getElementById('theme-btn');if(b)b.textContent=next==='dark'?'Light mode':'Dark mode';}\n")
-    h.push_str("function applyFilters(){for(const tr of document.querySelectorAll('.bug-row')){const s=tr.dataset.sev;const vps=(tr.dataset.vps||'').split(',');const okS=(curSev==='all'||s===curSev);const okV=(curVp==='all'||vps.includes(curVp));tr.classList.toggle('hidden',!(okS&&okV));}}\n")
+    h.push_str("function sevLabel(s){return s==='critical'?'Critical':s==='high'?'High':s==='medium'?'Medium':s==='low'?'Low':s;}\n")
+    h.push_str("function applyFilters(){const filtered=(curSev!=='all'||curVp!=='all');let visCards=0;const cards=document.querySelectorAll('.page-card');for(const card of cards){let visRows=0;for(const tr of card.querySelectorAll('.bug-row')){const s=tr.dataset.sev;const vps=(tr.dataset.vps||'').split(',');const okS=(curSev==='all'||s===curSev);const okV=(curVp==='all'||vps.includes(curVp));const show=(okS&&okV);tr.classList.toggle('hidden',!show);if(show)visRows++;}const showCard=(!filtered||visRows>0);card.classList.toggle('hidden',!showCard);if(showCard)visCards++;}const emp=document.getElementById('filter-empty');if(emp){if(filtered&&visCards===0){const n=emp.dataset.totalPages||cards.length;const sTxt=curSev==='all'?'matching':sevLabel(curSev);const vTxt=curVp==='all'?'':' at '+curVp;emp.textContent='No '+sTxt+' issues found'+vTxt+' across '+n+' page'+(String(n)==='1'?'':'s')+'.';emp.classList.remove('hidden');}else{emp.classList.add('hidden');}}}\n")
     h.push_str("function filterSev(s,btn){curSev=s;for(const b of document.querySelectorAll('#sev-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
     h.push_str("function filterVp(v,btn){curVp=v;for(const b of document.querySelectorAll('#vp-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
     h.push_str("function setShotMode(m){curShotMode=m;const showClean=(m==='clean');const ma=document.getElementById('mode-annot');const mc=document.getElementById('mode-clean');if(ma)ma.classList.toggle('active',!showClean);if(mc)mc.classList.toggle('active',showClean);for(const i of document.querySelectorAll('.shot-annot'))i.classList.toggle('hidden',showClean);for(const i of document.querySelectorAll('.shot-clean'))i.classList.toggle('hidden',!showClean);}\n")
-    h.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const s=SLIDES[lbIdx];document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const useClean=(lbMode==='clean'&&s.clean);document.getElementById('lb-img').src=useClean?s.clean:s.annot;const mb=document.getElementById('lb-mode-btn');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);const vbar=document.getElementById('lb-vp-bar');vbar.innerHTML='';for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx){const b=document.createElement('button');b.className='lb-btn'+(i===lbIdx?' active':'');b.textContent=SLIDES[i].vpShort;b.onclick=()=>openLightbox(i,lbMode);vbar.appendChild(b);}}}\n")
+    h.push_str("function copyFix(btn){const txt=btn.dataset.copy||'';const done=()=>{const prev=btn.textContent;btn.textContent='Copied!';setTimeout(()=>{btn.textContent=prev;},1400);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done).catch(()=>{fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n")
+    h.push_str("function fallbackCopy(txt){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);}catch(_){}}\n")
+    h.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const myIdx=lbIdx,myMode=lbMode;const s=SLIDES[lbIdx];document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const useClean=(lbMode==='clean'&&s.clean);const lbImg=document.getElementById('lb-img');lbImg.src=useClean?s.clean:s.annot;upgradeImg(lbImg,useClean?s.cleanFull:s.annotFull,()=>lbIdx===myIdx&&lbMode===myMode);const mb=document.getElementById('lb-mode-btn');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);const vbar=document.getElementById('lb-vp-bar');vbar.innerHTML='';for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx){const b=document.createElement('button');b.className='lb-btn'+(i===lbIdx?' active':'');b.textContent=SLIDES[i].vpShort;b.onclick=()=>openLightbox(i,lbMode);vbar.appendChild(b);}}}\n")
     h.push_str("function openLightbox(idx,mode){if(idx<0||idx>=SLIDES.length)return;lbIdx=idx;lbMode=mode||'annotated';renderLightbox();document.getElementById('lightbox').classList.remove('hidden');}\n")
     h.push_str("function closeLightbox(){lbIdx=-1;document.getElementById('lightbox').classList.add('hidden');}\n")
     h.push_str("function stepLightbox(d){if(lbIdx<0||SLIDES.length===0)return;lbIdx=(lbIdx+d+SLIDES.length)%SLIDES.length;renderLightbox();}\n")
     h.push_str("function toggleLightboxMode(){if(lbIdx<0)return;lbMode=(lbMode==='clean')?'annotated':'clean';renderLightbox();}\n")
     h.push_str("document.addEventListener('keydown',function(e){if(lbIdx<0)return;if(e.key==='Escape'){closeLightbox();}else if(e.key==='ArrowLeft'){e.preventDefault();stepLightbox(-1);}else if(e.key==='ArrowRight'){e.preventDefault();stepLightbox(1);}else if(e.key===' '){e.preventDefault();toggleLightboxMode();}});\n")
+    h.push_str("if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',upgradeAllThumbs);}else{upgradeAllThumbs();}\n")
     h.push_str("</script>\n</body>\n</html>\n")
 
     let content = std.text.from_utf8_lossy(h.view_of())

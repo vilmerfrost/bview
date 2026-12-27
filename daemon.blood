@@ -104,6 +104,77 @@ fn require_existing_session(
     existing
 }
 
+fn maybe_write_check_html_report(
+    mut rep: CheckReport,
+    html_report_path: str,
+    disable_html_report: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if disable_html_report {
+        return
+    }
+    let clean = html_report_path.trim()
+    let low = ascii_lower(clean)
+    if clean.is_empty() || low == "false" || low == "0" || low == "none" || low == "off" {
+        return
+    }
+    let target_path = if clean == "__auto__" || low == "true" || low == "1" || low == "auto" {
+        match try { make_audit_run_dir()? } {
+            .Ok((_, rdir)) => std.path.join(rdir, "report.html"),
+            .Err(_) => return,
+        }
+    } else {
+        clean.clone()
+    }
+    let pr = AuditPageResult {
+        url: rep.url.clone(),
+        ok: rep.ok,
+        ready: rep.ready,
+        status: rep.status.clone(),
+        network_error: rep.network_error.clone(),
+        bug_count: rep.total_bug_instances,
+        unique_bug_count: rep.unique_bug_count,
+        page_load_ms: rep.page_load_ms,
+        content_ready_ms: rep.content_ready_ms,
+        settle_ms_used: rep.settle_ms_used,
+        settle_capped: rep.settle_capped,
+        slowest_request_ms: rep.slowest_request_ms,
+        slow_requests: rep.slow_requests.clone(),
+        run_timings: rep.run_timings.clone(),
+        viewport_results: rep.viewport_results.clone(),
+        annotated_files: rep.annotated_files.clone(),
+        clean_files: rep.clean_files.clone(),
+    }
+    let aud = AuditReport {
+        ok: rep.ok,
+        ready: rep.ready,
+        status: rep.status.clone(),
+        network_error: rep.network_error.clone(),
+        run_dir: "",
+        audit_job_id: "",
+        html_report_path: target_path.clone(),
+        pages_checked: 1u64,
+        viewports: rep.viewports.clone(),
+        pages: [pr],
+        unique_bug_count: rep.unique_bug_count,
+        total_bug_instances: rep.total_bug_instances,
+        settle_capped: rep.settle_capped,
+        summary: rep.summary.clone(),
+        bugs: rep.bugs.clone(),
+        raw_bugs_path: rep.raw_bugs_path.clone(),
+        grouped_bugs: rep.grouped_bugs.clone(),
+        repeat_slow_apis: Vec.new(),
+        has_baseline: false,
+        new_bugs: Vec.new(),
+        ignored_count: 0u64,
+        annotated_files: rep.annotated_files.clone(),
+        clean_files: rep.clean_files.clone(),
+        elapsed_ms: rep.elapsed_ms,
+    }
+    if try { generate_offline_html_report(aud, target_path)? } is .Ok(written) {
+        rep.html_report_path = written
+    }
+}
+
 fn handle_daemon_request(
     req: DaemonRequest,
     st: DaemonState,
@@ -338,6 +409,7 @@ fn handle_daemon_request(
                     if load_samples.len() > 1u64 {
                         rep.run_timings = .Some(compute_run_timing_stats(load_samples, ready_samples))
                     }
+                    maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
                     compact_check_report(mut rep, req.include_raw_bugs)
                     (daemon_ok(std.json.encode(rep)), false)
                 },
@@ -409,6 +481,7 @@ fn handle_daemon_request(
                     if b_load_samples.len() > 1u64 {
                         rep.run_timings = .Some(compute_run_timing_stats(b_load_samples, b_ready_samples))
                     }
+                    maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
                     compact_check_report(mut rep, req.include_raw_bugs)
                     daemon_ok(std.json.encode(rep))
                 },
@@ -476,6 +549,7 @@ fn handle_daemon_request(
                 if load_samples.len() > 1u64 {
                     rep.run_timings = .Some(compute_run_timing_stats(load_samples, ready_samples))
                 }
+                maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
                 compact_check_report(mut rep, req.include_raw_bugs)
                 daemon_ok(std.json.encode(rep))
             },
@@ -602,6 +676,7 @@ fn handle_daemon_request(
             steps_json: req.steps_json.clone(),
             resume_dir: req.resume_dir.clone(),
             html_report_path: req.html_report_path.clone(),
+            disable_html_report: req.disable_html_report,
             portable_html: req.portable_html,
             read_only: req.read_only,
             require_auth: req.require_auth,
@@ -712,6 +787,45 @@ fn handle_daemon_request(
         }
     }
 
+    if cmd == "login" {
+        let sess_res: Result<BrowserSession, BviewError> = if !req.url.trim().is_empty() {
+            if try { parse_http_url(req.url.trim())? } is .Err(e) {
+                return (daemon_err("invalid_url", e.message), false)
+            }
+            let target_sid = if !req.session_id.trim().is_empty() {
+                req.session_id.trim()
+            } else {
+                "login-${now_ms()}-${sessions.len() + 1u64}"
+            }
+            let s_got = try { get_or_create_session(mut client, mut sessions, target_sid, req.viewport)? }
+            match move s_got {
+                .Ok(s) => {
+                    let nav_res = try { session_navigate_settled(mut client, mut s, req.url.trim(), timeout, req.settle_ms)? }
+                    match nav_res {
+                        .Ok(_) => .Ok(move s),
+                        .Err(e) => {
+                            sessions.insert(s.session_id.clone(), move s)
+                            .Err(e)
+                        },
+                    }
+                },
+                .Err(e) => .Err(e),
+            }
+        } else {
+            try { require_existing_session(mut client, mut sessions, sid, "")? }
+        }
+        let sess = match move sess_res {
+            .Ok(s) => move s,
+            .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        let out = match try { session_blind_login_opts(mut client, mut sess, req.grant, req.config_path, req.expect_selector)? } {
+            .Ok(rep) => daemon_ok(std.json.encode(rep)),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+        sessions.insert(sess.session_id.clone(), move sess)
+        return (out, false)
+    }
+
     // All remaining commands strictly require an existing live session!
     let sess_res = try { require_existing_session(mut client, mut sessions, sid, "")? }
     let sess = match move sess_res {
@@ -772,11 +886,6 @@ fn handle_daemon_request(
         } else {
             let entries = filter_network_entries(client.get_network(sess.cdp_session_id), req.all_network)
             daemon_ok(std.json.encode(entries))
-        }
-    } else if cmd == "login" {
-        match try { session_blind_login_opts(mut client, mut sess, req.grant, req.config_path, req.expect_selector)? } {
-            .Ok(rep) => daemon_ok(std.json.encode(rep)),
-            .Err(e) => daemon_err(e.code, e.message),
         }
     } else if cmd == "login-status" {
         match try { session_login_status(mut client, mut sess)? } {

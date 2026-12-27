@@ -96,6 +96,7 @@ pub struct AuditRunMeta {
     pub runs: u64 = 1u64,
     pub steps_json: str = "",
     pub html_report_path: str = "",
+    pub disable_html_report: bool = false,
     pub base_url: str = "",
     pub portable_html: bool = false,
     pub read_only: bool = false,
@@ -172,6 +173,7 @@ pub struct AuditOptions {
     pub steps_json: str = "",
     pub resume_dir: str = "",
     pub html_report_path: str = "",
+    pub disable_html_report: bool = false,
     pub portable_html: bool = false,
     pub read_only: bool = false,
     pub require_auth: bool = false,
@@ -871,6 +873,7 @@ pub fn run_site_audit(
         if eff_opts.html_report_path.is_empty() {
             eff_opts.html_report_path = meta.html_report_path.clone()
         }
+        eff_opts.disable_html_report = eff_opts.disable_html_report || meta.disable_html_report
         if eff_opts.steps_json.is_empty() {
             eff_opts.steps_json = meta.steps_json.clone()
         }
@@ -911,6 +914,7 @@ pub fn run_site_audit(
             runs: eff_opts.runs,
             steps_json: eff_opts.steps_json.clone(),
             html_report_path: eff_opts.html_report_path.clone(),
+            disable_html_report: eff_opts.disable_html_report,
             base_url: eff_opts.base_url.clone(),
             portable_html: eff_opts.portable_html,
             read_only: eff_opts.read_only,
@@ -1268,34 +1272,126 @@ pub fn run_site_audit(
         )
     }
 
-    // When --portable-html is enabled, convert captured PNGs to compact JPEG data URIs via Chrome CDP before closing sess!
+    // Sanitize html_report_path defensively so boolean strings "true"/"false" NEVER become literal filenames!
+    let clean_html_opt = eff_opts.html_report_path.trim()
+    let low_html_opt = ascii_lower(clean_html_opt)
+    if low_html_opt == "true" || low_html_opt == "1" || low_html_opt == "auto" {
+        clean_html_opt = ""
+    } else if low_html_opt == "false" || low_html_opt == "0" || low_html_opt == "none" || low_html_opt == "off" {
+        clean_html_opt = ""
+        eff_opts.disable_html_report = true
+    }
+
+    // Always generate compact dynamically-budgeted JPEG thumbnails via Chrome CDP before closing sess
+    // so report.html works inside sandboxed T3 Code previews (0 broken <img> icons) AND stays < 900 KB!
     let jpeg_uris: Map<str, str> = Map.new()
-    if eff_opts.portable_html {
+    if !eff_opts.disable_html_report {
+        let total_slides: u64 = 0u64
         for sn in snaps {
-            for ap in sn.annotated_files {
-                if !jpeg_uris.contains(ap) {
-                    let uri = png_file_to_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, 75u64)
-                    if !uri.is_empty() {
+            total_slides = total_slides + sn.annotated_files.len()
+        }
+        if total_slides > 0u64 {
+            let max_w: u64 = if eff_opts.portable_html {
+                1200u64
+            } else if total_slides > 12u64 {
+                480u64
+            } else {
+                560u64
+            }
+            let jpg_q: u64 = if eff_opts.portable_html {
+                75u64
+            } else if total_slides > 12u64 {
+                38u64
+            } else {
+                42u64
+            }
+            // Keep small 1-4 slide default reports super compact (<150 KB total) and large 16x4 reports strictly <900 KB!
+            let img_budget: u64 = if eff_opts.portable_html {
+                4000000u64
+            } else if total_slides <= 4u64 {
+                105000u64
+            } else {
+                760000u64
+            }
+            let used_bytes: u64 = 0u64
+
+            // Priority Pass 1: Embed primary viewport (1440x900 / desktop, else first) annotated + clean for EVERY page!
+            for sn in snaps {
+                if sn.annotated_files.is_empty() {
+                    continue
+                }
+                let pri_idx: u64 = 0u64
+                let fi: u64 = 0u64
+                while fi < sn.annotated_files.len() {
+                    let alow = ascii_lower(sn.annotated_files[fi])
+                    if alow.contains("-1440x900.") || alow.contains("-desktop.") {
+                        pri_idx = fi
+                        break
+                    }
+                    fi = fi + 1u64
+                }
+                let ap = sn.annotated_files[pri_idx]
+                if !jpeg_uris.contains(ap) && used_bytes < img_budget {
+                    let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, max_w, jpg_q, eff_opts.portable_html)
+                    if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                        used_bytes = used_bytes + uri.len()
                         jpeg_uris.insert(ap.clone(), uri)
                     }
                 }
-            }
-            for cp in sn.clean_files {
-                if !jpeg_uris.contains(cp) {
-                    let jpg_side = "${cp}.jpg"
-                    let uri = if fs_exists_ok(jpg_side) {
-                        match try { std.sys.Fs.read(jpg_side)? } {
-                            .Ok(jb) if !jb.is_empty() => {
-                                fs_remove_quiet(jpg_side)
-                                "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
-                            },
-                            _ => png_file_to_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, 75u64),
+                if pri_idx < sn.clean_files.len() {
+                    let cp = sn.clean_files[pri_idx]
+                    if !jpeg_uris.contains(cp) && used_bytes < img_budget {
+                        let jpg_side = "${cp}.jpg"
+                        let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
+                            match try { std.sys.Fs.read(jpg_side)? } {
+                                .Ok(jb) if !jb.is_empty() => {
+                                    fs_remove_quiet(jpg_side)
+                                    "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
+                                },
+                                _ => png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html),
+                            }
+                        } else {
+                            png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html)
                         }
-                    } else {
-                        png_file_to_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, 75u64)
+                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                            used_bytes = used_bytes + uri.len()
+                            jpeg_uris.insert(cp.clone(), uri)
+                        }
                     }
-                    if !uri.is_empty() {
-                        jpeg_uris.insert(cp.clone(), uri)
+                }
+            }
+
+            // Priority Pass 2: Embed all remaining viewports' annotated JPEGs, then clean JPEGs while under budget!
+            for sn in snaps {
+                for ap in sn.annotated_files {
+                    if !jpeg_uris.contains(ap) && used_bytes < img_budget {
+                        let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, max_w, jpg_q, eff_opts.portable_html)
+                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                            used_bytes = used_bytes + uri.len()
+                            jpeg_uris.insert(ap.clone(), uri)
+                        }
+                    }
+                }
+            }
+            for sn in snaps {
+                for cp in sn.clean_files {
+                    if !jpeg_uris.contains(cp) && used_bytes < img_budget {
+                        let jpg_side = "${cp}.jpg"
+                        let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
+                            match try { std.sys.Fs.read(jpg_side)? } {
+                                .Ok(jb) if !jb.is_empty() => {
+                                    fs_remove_quiet(jpg_side)
+                                    "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
+                                },
+                                _ => png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html),
+                            }
+                        } else {
+                            png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html)
+                        }
+                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                            used_bytes = used_bytes + uri.len()
+                            jpeg_uris.insert(cp.clone(), uri)
+                        }
                     }
                 }
             }
@@ -1313,8 +1409,10 @@ pub fn run_site_audit(
         session_close(mut client, sess)
     }
 
-    let final_html_path = if !eff_opts.html_report_path.trim().is_empty() {
-        eff_opts.html_report_path.trim()
+    let final_html_path = if eff_opts.disable_html_report {
+        ""
+    } else if !clean_html_opt.is_empty() {
+        clean_html_opt.clone()
     } else {
         std.path.join(run_dir, "report.html")
     }
@@ -1330,13 +1428,15 @@ pub fn run_site_audit(
         final_html_path,
     )
     // Auto-generate compact HTML report in run_dir (and at --html-report if specified); NEVER return a ghost path!
-    let run_html = std.path.join(run_dir, "report.html")
-    let _ = generate_offline_html_report_opts(final_rep, snaps, run_html, eff_opts.portable_html, jpeg_uris)?
-    if final_html_path != run_html {
-        let _ = generate_offline_html_report_opts(final_rep, snaps, final_html_path, eff_opts.portable_html, jpeg_uris)?
-    }
-    if !fs_exists_ok(final_html_path) {
-        fail berr("html_report_write", "HTML report file was not created at '${final_html_path}'")
+    if !eff_opts.disable_html_report {
+        let run_html = std.path.join(run_dir, "report.html")
+        let _ = generate_offline_html_report_opts(final_rep, snaps, run_html, eff_opts.portable_html, jpeg_uris)?
+        if !final_html_path.is_empty() && final_html_path != run_html {
+            let _ = generate_offline_html_report_opts(final_rep, snaps, final_html_path, eff_opts.portable_html, jpeg_uris)?
+        }
+        if !final_html_path.is_empty() && !fs_exists_ok(final_html_path) {
+            fail berr("html_report_write", "HTML report file was not created at '${final_html_path}'")
+        }
     }
     write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(final_rep))
     let job_final_status = if fs_exists_ok(cancel_flag_path) {
@@ -1394,6 +1494,7 @@ pub fn start_async_audit_job(
         runs: opts.runs,
         steps_json: opts.steps_json.clone(),
         html_report_path: opts.html_report_path.clone(),
+        disable_html_report: opts.disable_html_report,
         base_url: opts.base_url.clone(),
         portable_html: opts.portable_html,
         read_only: opts.read_only,
@@ -1496,6 +1597,7 @@ pub fn run_audit_job_worker(run_dir: str, state_dir: str) -> u8 needs { std.sys.
         steps_json: meta.steps_json.clone(),
         resume_dir: run_dir.clone(),
         html_report_path: meta.html_report_path.clone(),
+        disable_html_report: meta.disable_html_report,
         portable_html: meta.portable_html,
         read_only: meta.read_only,
         require_auth: meta.require_auth,

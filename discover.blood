@@ -115,9 +115,25 @@ fn vec_push_unique(mut v: Vec<str>, item: str) {
     v.push(item.clone())
 }
 
+fn is_http_method_token(s: str) -> bool {
+    let low = ascii_lower(s.trim())
+    let clean = if low.starts_with("/") { str_slice_copy(low, 1u64, low.len()) } else { low }
+    clean == "get"
+        || clean == "post"
+        || clean == "put"
+        || clean == "patch"
+        || clean == "delete"
+        || clean == "head"
+        || clean == "options"
+}
+
 fn normalize_route_path(raw: str) -> str {
     let s = raw.trim()
     if s.is_empty() {
+        return ""
+    }
+    // Reject HTTP method names (never emit "/GET", "/POST", etc. as bogus routes!)
+    if is_http_method_token(s) {
         return ""
     }
     // Reject obvious non-routes (URLs, static assets, relative imports, globs)
@@ -466,24 +482,263 @@ fn extract_python_methods(dec_text: str) -> Vec<str> {
     out
 }
 
-fn scan_python_content(
+fn join_route_prefix(prefix: str, route: str) -> str {
+    let p = prefix.trim()
+    if p.is_empty() || p == "/" {
+        return route.clone()
+    }
+    let clean_p = if p.starts_with("/") { p } else { "/${p}" }
+    while clean_p.len() > 1u64 && clean_p.ends_with("/") {
+        clean_p = str_slice_copy(clean_p, 0u64, clean_p.len() - 1u64)
+    }
+    let clean_r = if route.starts_with("/") { route.clone() } else { "/${route}" }
+    if clean_r == clean_p || clean_r.starts_with("${clean_p}/") {
+        return clean_r
+    }
+    if clean_r == "/" {
+        return clean_p
+    }
+    "${clean_p}${clean_r}"
+}
+
+fn extract_route_quoted_after(text: str, from: u64, max_scan: u64) -> Option<(str, u64)> {
+    let cur = from
+    let limit = if from + max_scan < text.len() { from + max_scan } else { text.len() }
+    let tries: u64 = 0u64
+    while cur < limit && tries < 6u64 {
+        let .Some((val, next_p)) = extract_quoted_after(text, cur, limit - cur) else { return .None }
+        if !is_http_method_token(val) {
+            return .Some((val, next_p))
+        }
+        cur = next_p
+        tries = tries + 1u64
+    }
+    .None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+fn extract_lhs_var_name(line: str) -> str {
+    let eq_pos: u64 = match try { line.find("=")? } {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let lhs = str_slice_copy(line, 0u64, eq_pos).trim()
+    if lhs.is_empty() {
+        return ""
+    }
+    // Strip optional type annotation `router: APIRouter = ...`
+    if try { lhs.find(":")? } is .Ok(cp) {
+        lhs = str_slice_copy(lhs, 0u64, cp).trim()
+    }
+    let i: u64 = 0u64
+    while i < lhs.len() {
+        if !is_ident_char(lhs.byte(i)) {
+            return ""
+        }
+        i = i + 1u64
+    }
+    ascii_lower(lhs)
+}
+
+fn extract_call_first_ident(text: str, open_paren: u64) -> str {
+    let i = open_paren + 1u64
+    let n = text.len()
+    while i < n && (text.byte(i) == 32u8 || text.byte(i) == 9u8 || text.byte(i) == 10u8 || text.byte(i) == 13u8) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < n && (is_ident_char(text.byte(i)) || text.byte(i) == 46u8) {
+        i = i + 1u64
+    }
+    ascii_lower(str_slice_copy(text, start, i))
+}
+
+fn extract_prefix_kwarg(call_text: str) -> str {
+    if find_substring_from(call_text, 0u64, "url_prefix=") is .Some(uidx) {
+        if extract_quoted_after(call_text, uidx + 11u64, 10u64) is .Some((pval, _)) {
+            if pval.starts_with("/") {
+                return pval
+            }
+        }
+    }
+    if find_substring_from(call_text, 0u64, "prefix=") is .Some(pidx) {
+        if extract_quoted_after(call_text, pidx + 7u64, 10u64) is .Some((pval, _)) {
+            if pval.starts_with("/") {
+                return pval
+            }
+        }
+    }
+    ""
+}
+
+fn collect_python_app_prefixes(
     text: str,
+    mut router_prefixes: Map<str, str>,
+    mut decorator_prefixes: Map<str, str>,
+) {
+    let lines = text.lines()
+    let n = lines.len()
+    let li: u64 = 0u64
+    while li < n {
+        let t = lines[li].trim()
+        // 1. Detect `app.include_router(foo_router, prefix="/api")` / `app.register_blueprint(bp, url_prefix="/api")`
+        let inc_pos = find_substring_from(t, 0u64, "include_router(")
+        let reg_pos = find_substring_from(t, 0u64, "register_blueprint(")
+        let call_open_opt: Option<u64> = match inc_pos {
+            .Some(p) => .Some(p + 14u64),
+            .None => match reg_pos {
+                .Some(p2) => .Some(p2 + 18u64),
+                .None => .None,
+            },
+        }
+        if call_open_opt is .Some(open_p) {
+            let full = t.clone()
+            let extra: u64 = 0u64
+            let scan_i = li + 1u64
+            while !full.contains(")") && scan_i < n && extra < 5u64 {
+                full = "${full} ${lines[scan_i].trim()}"
+                scan_i = scan_i + 1u64
+                extra = extra + 1u64
+            }
+            let pval = extract_prefix_kwarg(full)
+            if !pval.is_empty() {
+                let target_ref = extract_call_first_ident(full, open_p)
+                if !target_ref.is_empty() {
+                    router_prefixes.insert(target_ref.clone(), pval.clone())
+                    // Also record module stem & attribute part for `items.router` -> `items` and `router`
+                    if try { target_ref.find(".")? } is .Ok(dp) {
+                        let mod_part = str_slice_copy(target_ref, 0u64, dp)
+                        if !mod_part.is_empty() && !router_prefixes.contains(mod_part) {
+                            router_prefixes.insert(mod_part, pval.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Detect custom route decorator prefix e.g. `def ui_route(path, ...): ... "/api/ui"`
+        if t.starts_with("def ") && t.contains("_route(") {
+            if try { t.find("(")? } is .Ok(op) {
+                let fn_name = ascii_lower(str_slice_copy(t, 4u64, op).trim())
+                if fn_name.ends_with("_route") {
+                    let body_scan = li + 1u64
+                    let steps: u64 = 0u64
+                    while body_scan < n && steps < 12u64 {
+                        let bl = lines[body_scan].trim()
+                        if bl.starts_with("def ") || bl.starts_with("class ") {
+                            break
+                        }
+                        if find_substring_from(bl, 0u64, "/api") is .Some(aidx) {
+                            let end_a = aidx
+                            while end_a < bl.len() {
+                                let ch = bl.byte(end_a)
+                                if ch == 34u8 || ch == 39u8 || ch == 123u8 || ch == 32u8 || ch == 41u8 || ch == 44u8 {
+                                    break
+                                }
+                                end_a = end_a + 1u64
+                            }
+                            let pref = str_slice_copy(bl, aidx, end_a)
+                            while pref.len() > 1u64 && pref.ends_with("/") {
+                                pref = str_slice_copy(pref, 0u64, pref.len() - 1u64)
+                            }
+                            if pref.starts_with("/api") && !decorator_prefixes.contains(fn_name) {
+                                decorator_prefixes.insert(fn_name.clone(), pref)
+                                break
+                            }
+                        }
+                        body_scan = body_scan + 1u64
+                        steps = steps + 1u64
+                    }
+                }
+            }
+        }
+        li = li + 1u64
+    }
+}
+
+fn scan_python_content_with_prefixes(
+    rel_path: str,
+    text: str,
+    app_router_prefixes: Map<str, str>,
+    app_decorator_prefixes: Map<str, str>,
     mut frameworks: Vec<str>,
     mut api_get: Vec<str>,
     mut api_mut: Vec<str>,
 ) {
-    // Detect optional APIRouter(prefix="/api/...")
-    let prefix = ""
-    if find_substring_from(text, 0u64, "prefix=") is .Some(pidx) {
-        if extract_quoted_after(text, pidx + 7u64, 6u64) is .Some((pval, _)) {
-            if pval.starts_with("/") {
-                prefix = pval
+    // Detect file-local APIRouter(prefix="/api/...") and Blueprint(..., url_prefix="/api") declarations
+    let local_prefixes: Map<str, str> = Map.new()
+    let default_prefix = ""
+    let file_stem = match try { std.path.file_name(rel_path)? } {
+        .Ok(fnm) => {
+            let lfn = ascii_lower(fnm)
+            if lfn.ends_with(".py") && lfn.len() > 3u64 {
+                str_slice_copy(lfn, 0u64, lfn.len() - 3u64)
+            } else {
+                lfn
             }
-        }
+        },
+        .Err(_) => "",
     }
-
     let lines = text.lines()
     let n_lines = lines.len()
+
+    let di: u64 = 0u64
+    while di < n_lines {
+        let lt = lines[di].trim()
+        if lt.contains("APIRouter(") || lt.contains("Blueprint(") {
+            let full_decl = lt.clone()
+            let extra: u64 = 0u64
+            let si = di + 1u64
+            while !full_decl.contains(")") && si < n_lines && extra < 5u64 {
+                full_decl = "${full_decl} ${lines[si].trim()}"
+                si = si + 1u64
+                extra = extra + 1u64
+            }
+            let var_name = extract_lhs_var_name(lt)
+            let pval = extract_prefix_kwarg(full_decl)
+            // Combine with app-level include_router / register_blueprint prefix if mounted externally!
+            let outer_pref = if !var_name.is_empty() {
+                match app_router_prefixes.lookup(var_name) {
+                    .Some(p) => p,
+                    .None => if !file_stem.is_empty() {
+                        match app_router_prefixes.lookup("${file_stem}.${var_name}") {
+                            .Some(p2) => p2,
+                            .None => app_router_prefixes.lookup(file_stem) ?? "",
+                        }
+                    } else {
+                        ""
+                    },
+                }
+            } else if !file_stem.is_empty() {
+                app_router_prefixes.lookup(file_stem) ?? ""
+            } else {
+                ""
+            }
+            let eff_pref = if !outer_pref.is_empty() && !pval.is_empty() {
+                join_route_prefix(outer_pref, pval)
+            } else if !pval.is_empty() {
+                pval
+            } else {
+                outer_pref
+            }
+            if !eff_pref.is_empty() {
+                if !var_name.is_empty() {
+                    local_prefixes.insert(var_name, eff_pref.clone())
+                }
+                if default_prefix.is_empty() {
+                    default_prefix = eff_pref
+                }
+            }
+        }
+        di = di + 1u64
+    }
+
     let li: u64 = 0u64
     while li < n_lines {
         let t = lines[li].trim()
@@ -507,6 +762,25 @@ fn scan_python_content(
         if dec_name.is_empty() {
             continue
         }
+        let obj_name = match try { dec_name.find(".")? } {
+            .Ok(dp) => str_slice_copy(dec_name, 0u64, dp),
+            .Err(_) => "",
+        }
+        let obj_prefix = if !obj_name.is_empty() {
+            match local_prefixes.lookup(obj_name) {
+                .Some(p) => p,
+                .None => match app_router_prefixes.lookup(obj_name) {
+                    .Some(p2) => p2,
+                    .None => if obj_name.contains("router") || obj_name.contains("bp") || obj_name.contains("blueprint") {
+                        default_prefix.clone()
+                    } else {
+                        ""
+                    },
+                },
+            }
+        } else {
+            ""
+        }
 
         // Case 1: @<obj>.get / .post / .put / .patch / .delete(...)
         let direct_meth = if dec_name.ends_with(".get") {
@@ -524,16 +798,16 @@ fn scan_python_content(
         }
         if !direct_meth.is_empty() {
             let route_opt: Option<(str, u64)> = if find_substring_from(dec_full, open_pos, "path=") is .Some(pidx) {
-                extract_quoted_after(dec_full, pidx + 5u64, 8u64)
+                extract_route_quoted_after(dec_full, pidx + 5u64, 40u64)
             } else if find_substring_from(dec_full, open_pos, "route=") is .Some(ridx) {
-                extract_quoted_after(dec_full, ridx + 6u64, 8u64)
+                extract_route_quoted_after(dec_full, ridx + 6u64, 40u64)
             } else {
-                extract_quoted_after(dec_full, open_pos + 1u64, 16u64)
+                extract_route_quoted_after(dec_full, open_pos + 1u64, 64u64)
             }
             if route_opt is .Some((val, _)) {
                 if val.starts_with("/") {
-                    let full = if !prefix.is_empty() && !val.starts_with(prefix) && dec_name.contains("router") {
-                        "${prefix}${val}"
+                    let full = if !obj_prefix.is_empty() {
+                        join_route_prefix(obj_prefix, val)
                     } else {
                         val
                     }
@@ -553,22 +827,36 @@ fn scan_python_content(
             let has_kw_route = find_substring_from(dec_full, open_pos, "route=")
             let has_kw_path = find_substring_from(dec_full, open_pos, "path=")
             let route_opt: Option<(str, u64)> = if has_kw_route is .Some(ridx) {
-                extract_quoted_after(dec_full, ridx + 6u64, 8u64)
+                extract_route_quoted_after(dec_full, ridx + 6u64, 40u64)
             } else if has_kw_path is .Some(pidx) {
-                extract_quoted_after(dec_full, pidx + 5u64, 8u64)
+                extract_route_quoted_after(dec_full, pidx + 5u64, 40u64)
             } else {
-                extract_quoted_after(dec_full, open_pos + 1u64, 16u64)
+                extract_route_quoted_after(dec_full, open_pos + 1u64, 64u64)
             }
             if route_opt is .Some((val, _)) {
                 let is_azure_v2 = dec_name.ends_with(".route") && has_kw_route.is_some()
+                let dec_prefix = if !obj_prefix.is_empty() {
+                    obj_prefix.clone()
+                } else {
+                    match app_decorator_prefixes.lookup(dec_name) {
+                        .Some(dp) => dp,
+                        .None => if dec_name.ends_with("_route") && !default_prefix.is_empty() {
+                            default_prefix.clone()
+                        } else {
+                            ""
+                        },
+                    }
+                }
                 let route_full = if val.starts_with("/") {
-                    if !prefix.is_empty() && !val.starts_with(prefix) && dec_name.contains("router") {
-                        "${prefix}${val}"
+                    if !dec_prefix.is_empty() {
+                        join_route_prefix(dec_prefix, val)
                     } else {
                         val.clone()
                     }
                 } else if is_azure_v2 {
                     if val.starts_with("api/") { "/${val}" } else { "/api/${val}" }
+                } else if !dec_prefix.is_empty() {
+                    join_route_prefix(dec_prefix, "/${val}")
                 } else {
                     "/${val}"
                 }
@@ -761,6 +1049,9 @@ struct DiscoverWalkState {
     ui_param: Vec<str>,
     api_get: Vec<str>,
     api_mut: Vec<str>,
+    py_files: Vec<(str, str)>,
+    router_prefixes: Map<str, str>,
+    decorator_prefixes: Map<str, str>,
 }
 
 fn walk_discover_dir(
@@ -811,7 +1102,8 @@ fn walk_discover_dir(
             if low_name == "function.json" {
                 scan_azure_function_json(text, mut st.frameworks, mut st.api_get, mut st.api_mut)
             } else if low_name.ends_with(".py") {
-                scan_python_content(text, mut st.frameworks, mut st.api_get, mut st.api_mut)
+                collect_python_app_prefixes(text, mut st.router_prefixes, mut st.decorator_prefixes)
+                st.py_files.push((rel_path.clone(), text))
             } else {
                 scan_js_ts_content(rel_path, text, mut st.frameworks, mut st.ui_static, mut st.ui_param, mut st.api_get, mut st.api_mut)
             }
@@ -933,8 +1225,24 @@ pub fn discover_codebase_routes_with_crawl(
         ui_param: Vec.new(),
         api_get: Vec.new(),
         api_mut: Vec.new(),
+        py_files: Vec.new(),
+        router_prefixes: Map.new(),
+        decorator_prefixes: Map.new(),
     }
     walk_discover_dir(dir, "", 0u64, mut st)
+
+    // Pass 2 for Python files: scan decorators with all discovered app/router/blueprint/decorator prefixes!
+    for pf in st.py_files {
+        scan_python_content_with_prefixes(
+            pf.0,
+            pf.1,
+            st.router_prefixes,
+            st.decorator_prefixes,
+            mut st.frameworks,
+            mut st.api_get,
+            mut st.api_mut,
+        )
+    }
 
     // Add newly crawled static paths (that don't match an existing param template)
     for cp in crawled_paths {

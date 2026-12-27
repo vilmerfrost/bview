@@ -6,18 +6,18 @@ All numbers below were measured directly on Apple Silicon macOS with the Blood `
 
 | Metric | Measured Value | Target |
 |---|---|---|
-| Release binary size (`./bview`) | `4.3 MB` | Pure Blood, zero Node / Playwright / ImageMagick / Python |
-| Compact interactive `report.html` (2 pages × 2 viewports) | **`22,466 B`** (`22.5 KB`) | `< 150 KB` (relative sibling PNGs + full-screen lightbox) |
-| Codebase UI+API route discovery (`bview discover`) | **`0 ms`** (`< 1 ms`) | `< 5 ms` across Vue/React/Next/FastAPI/custom Python/Azure |
-| Async audit cancellation (`bview audit-cancel`) | **`62 ms`** | `< 100 ms` |
-| 50-user HTTP Keep-Alive load test RSS | `12.93 MB` | `< 20 MB` |
-| 50-user HTTP Keep-Alive load throughput | **`35,478.0 req/s`** (`p50=0.95 ms`, `p95=1.27 ms`, `p99=1.48 ms`) | High-throughput safe loopback swarm |
-| Keep-Alive multi-URL connection reuse | `4` TCP connections for `618` requests across `2` URLs | Persistent worker socket reuse |
+| Release binary size (`./bview`) | `4.4 MB` | Pure Blood, zero Node / Playwright / ImageMagick / Python |
+| Sandbox-ready human `report.html` (2 pages × 2 viewports, WITH embedded JPEG thumbnails) | **`109,851 B`–`122,599 B`** (`109.9–122.6 KB`) | `< 900 KB` (embedded JPEG thumbnails + opportunistic HD PNG upgrade + lightbox) |
+| Codebase UI+API route discovery (`bview discover`) | **`0–2 ms`** | `< 5 ms` across Vue/React/Next/FastAPI/Flask/custom Python/Azure |
+| Async audit cancellation (`bview audit-cancel`) | **`81 ms`** | `< 100 ms` |
+| 50-user HTTP Keep-Alive load test RSS | `12.7 MB` | `< 20 MB` |
+| 50-user HTTP Keep-Alive load throughput | **`35,590.0 req/s`** (`p50=1.00 ms`, `p95=1.25 ms`, `p99=1.41 ms`) | High-throughput safe loopback swarm |
+| Keep-Alive multi-URL connection reuse | `4` TCP connections for `494` requests across `2` URLs | Persistent worker socket reuse |
 | Pure-Blood PNG pixel-diff (`1440×900`) | `3 ms` | Pure Blood, zero external image tools |
 | RAM-only `bview auth-clone` (`5` worker contexts) | `2 ms` | `< 25 ms` |
-| Live `bview watch` CSS regression re-check | `340 ms` | `< 500 ms` |
-| Subcommand `--help` latency | `2–3 ms` | `< 20 ms`, `0` Chrome spawns |
-| Missing/crashing Chrome fail-fast | `1 ms` / `139 ms` | `< 1,000 ms` |
+| Live `bview watch` CSS regression re-check | `303 ms` | `< 500 ms` |
+| Subcommand `--help` latency | `1–2 ms` | `< 20 ms`, `0` Chrome spawns |
+| Missing/crashing Chrome fail-fast | `1 ms` / `220 ms` | `< 1,000 ms` |
 | Compact 2-page × 4-viewport audit JSON | `7,871 B` | `< 10 KB` (with `0600` `raw_bugs_path` sidecar) |
 | Leftover Chrome processes after exit | `0` | `0` |
 
@@ -33,7 +33,7 @@ Fixture: realistic bloated modern SPA (`> 40 KB` nested wrapper `<div>`s, utilit
 
 ## Adversarial Torture Suite (`./bview torture-check --all`)
 
-Total end-to-end suite time: **`74,619 ms`** (**`30/30 PASS`**, `0` leftover Chrome processes):
+Total end-to-end suite time: **`81,359 ms`** (**`32/32 PASS`**, `0` leftover Chrome processes):
 
 | # | Check | Time | Result | Verified Outcome |
 |---|---|---:|---|---|
@@ -66,7 +66,9 @@ Total end-to-end suite time: **`74,619 ms`** (**`30/30 PASS`**, `0` leftover Chr
 | 27 | `slice51_async_auth_cancel_and_urls` | `2,649 ms` | PASS | Async preserved `session_id` + joined `base_url` + relative paths + auto `mkdir -p` for `report.html`; unauthenticated redirect tripped `status="auth_lost"` (aborted at `1/3`); bad URLs → `status="invalid_url"`; `audit-cancel` cancelled in `62 ms`; `doctor` showed live daemon & Chrome PIDs |
 | 28 | `slice51_discover_custom_decorators_and_tab_guard` | `1,720 ms` | PASS | `bview discover` skipped `*.test.*`/`*.spec.*`/`test_*.py` and extracted `@ui_route`/`@api_route` GET+POST in `0 ms` (`< 5 ms`); read-only guard allowed `role="tab"` `"Review & Publish"` + nav link while blocking `<button>Publish Now</button>` |
 | 29 | `slice51_precision_and_a11y_focus_ring` | `519 ms` | PASS | `0` false alarms on open `role="listbox"` dropdown, uniform CSS grid (with wrapped last row), and bordered switch rows (`ov=0, un=0, tc=0`); caught live `.focus()` clipped tab focus ring (`fc=2`), button touching adjacent card (`tc=1`), and `3×` `"Untagged"` sibling cards (`dup_item=1`) |
-| 30 | `slice51_compact_report_lightbox_and_load_buckets` | `4,108 ms` | PASS | Default `report.html` = `22,466 B` (`< 150 KB`, relative PNGs, lightbox `1 / N` + `←`/`→` + Clean/Annotated + `1m 54s` + `≥`), `grouped_bugs.label` populated, `settle_capped: true` → `ready: false` / `SETTLE_CAPPED`, Load 2.0 `active_req_per_sec=20.0` vs `wall_req_per_sec=7.07` + 9 extended buckets (`<=50ms`..`>10s`) |
+| 30 | `slice51_compact_report_lightbox_and_load_buckets` | `4,171 ms` | PASS | Default `report.html` = `109,851 B` (`< 150 KB`, embedded JPEG thumbnails + relative HD PNGs, lightbox `1 / N` + `←`/`→` + Clean/Annotated + `1m 54s` + `≥`), `grouped_bugs.label` populated, `settle_capped: true` → `ready: false` / `SETTLE_CAPPED`, Load 2.0 `active_req_per_sec=20.0` vs `wall_req_per_sec=7.06` + 9 extended buckets (`<=50ms`..`>10s`) |
+| 31 | `slice52_t3_report_human_and_cleanup` | `4,090 ms` | PASS | MCP `html_report: true` → `<run_dir>/report.html` (`122,599 B` `< 900 KB`, embedded `data:image/jpeg;base64,` thumbnails + plain-English titles + `"Copy fix for agent"` + wrapped `.vp-tag` chips + empty-filter card hiding, `0` literal `"true"` file); `bview_login(url)` auto-opened session & logged in; `doctor --cleanup` skipped busy daemon (`skipped_busy=true`) then stopped idle `0`-session daemon (`daemon=false, chrome_procs=0`) |
+| 32 | `slice52_guard_precision_untagged_and_discover` | `2,190 ms` | PASS | Expanded `--read-only` blocked `9` mutating/bulk-tab controls (including `Approve all`/`Delete all` with `role="tab"`) & allowed `"Review & Publish"` tab; `0` rounding/clearance/1px-divider FPs (`st=0, fc=0, tc=0`); caught `1280×800` standalone button-touching-card + `3×` `<button>` `"Untagged"` image tiles (`tc=1, dup=1, st=1, fc=1`); `bview discover` emitted `0` `"/GET"` and preserved all `/api` router/blueprint/decorator prefixes |
 
 ## Reproduce Locally
 

@@ -740,6 +740,51 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return false;
   }
   const bodyBgColor = document.body ? getComputedStyle(document.body).backgroundColor : 'rgba(0, 0, 0, 0)';
+  function isVerticalDividerListRow(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const p = el.parentElement;
+    if (!p || p.nodeType !== 1 || p === document.body || p === document.documentElement) return false;
+    const pTag = p.tagName.toLowerCase();
+    const pRole = (p.getAttribute('role') || '').toLowerCase();
+    const pCls = typeof p.className === 'string' ? p.className.toLowerCase() : '';
+    const pcs = getComputedStyle(p);
+    const isVertStack = (pcs.display === 'flex' || pcs.display === 'inline-flex') && (pcs.flexDirection === 'column' || pcs.flexDirection === 'column-reverse')
+      || pcs.display === 'block' || pcs.display === 'grid' || pcs.display === 'table-row-group' || pTag === 'ul' || pTag === 'ol' || pTag === 'tbody';
+    if (!isVertStack) return false;
+    const isListLikeParent = pCls.includes('divide-y') || pTag === 'ul' || pTag === 'ol' || pTag === 'tbody'
+      || pRole === 'list' || pRole === 'listbox' || pRole === 'menu' || pRole === 'rowgroup' || pRole === 'table';
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    const bb = parseFloat(cs.borderBottomWidth) || 0;
+    const hasDividerBorder = (bt > 0 && bt <= 2) || (bb > 0 && bb <= 2);
+    // Count visible stacked siblings of matching width & tag with 0-2px vertical gap (uniform vertical list/queue rows)
+    let sameWidthStacked = 0;
+    let touchingDividerNeighbor = false;
+    const elTag = el.tagName.toLowerCase();
+    for (const sib of p.children) {
+      if (sib === el || isHidden(sib)) continue;
+      const sr = sib.getBoundingClientRect();
+      if (sr.width <= 0 || sr.height <= 0) continue;
+      if (Math.abs(sr.width - r.width) <= Math.max(8, r.width * 0.05) && Math.abs(sr.left - r.left) <= 8) {
+        if (sib.tagName.toLowerCase() === elTag || isListLikeParent) {
+          sameWidthStacked++;
+          const g1 = Math.abs(sr.top - r.bottom);
+          const g2 = Math.abs(r.top - sr.bottom);
+          if (g1 <= 2.0 || g2 <= 2.0) {
+            const scs = getComputedStyle(sib);
+            const sbt = parseFloat(scs.borderTopWidth) || 0;
+            const sbb = parseFloat(scs.borderBottomWidth) || 0;
+            if (isListLikeParent || hasDividerBorder || (sbt > 0 && sbt <= 2) || (sbb > 0 && sbb <= 2)) {
+              touchingDividerNeighbor = true;
+            }
+          }
+        }
+      }
+    }
+    return (sameWidthStacked >= 1 && touchingDividerNeighbor) || (isListLikeParent && sameWidthStacked >= 2 && hasDividerBorder);
+  }
   function isCardPanelContainer(el, cs, r) {
     const tag = el.tagName.toLowerCase();
     if (tag !== 'div' && tag !== 'section' && tag !== 'article' && tag !== 'aside' && tag !== 'main' && tag !== 'form') return false;
@@ -748,6 +793,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const role = (el.getAttribute('role') || '').toLowerCase();
     if (role === 'row' || role === 'table' || role === 'grid' || role === 'list' || role === 'listbox' || role === 'menu' || role === 'tablist' || role === 'tabpanel' || role === 'group' || role === 'radiogroup' || role === 'toolbar' || role === 'dialog') return false;
     if (el.closest('table, tr, [role="row"], [role="tablist"], [role="group"]')) return false;
+    if (isVerticalDividerListRow(el)) return false;
     const bw = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
     const hasDistinctBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent' && cs.backgroundColor !== bodyBgColor;
     const hasShadow = cs.boxShadow && cs.boxShadow !== 'none';
@@ -887,20 +933,21 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
 
     // Collect candidate card/panel containers & standalone action buttons for button-touching-card detection
     if (!srOnly && !clippedOut && r.width > 0 && r.height > 0 && floatingLayerOf(el) < 0) {
-      if (isCardPanelContainer(el, cs, r) && candidateCards.length < 120) {
+      if (isCardPanelContainer(el, cs, r) && candidateCards.length < 300) {
         candidateCards.push({ el: el, r: r, sel: cssPath(el) });
       }
       const isActionBtn = (tag === 'button' || (tag === 'a' && el.hasAttribute('href') && hasBoxChrome(el, cs)))
         && role !== 'tab' && role !== 'menuitem' && role !== 'switch'
         && !isMediaOverlayControl(el, cs, r, isInter)
+        && !isVerticalDividerListRow(el)
         && !el.closest('table, tr, [role="row"], [role="tablist"], [role="group"], [role="toolbar"], [role="listbox"], [role="menu"]');
-      if (isActionBtn && r.width >= 24 && r.height >= 20 && candidateActionBtns.length < 120) {
+      if (isActionBtn && r.width >= 24 && r.height >= 20 && candidateActionBtns.length < 300) {
         candidateActionBtns.push({ el: el, r: r, sel: cssPath(el), label: safeLabel(el) });
       }
     }
 
-    // Collect sibling card/thumbnail item labels for DUPLICATE_ITEM_LABEL (>=3 identical untagged/placeholder labels)
-    if (!srOnly && !clippedOut && el.children.length >= 3 && itemLabelGroups.length < 60 && tag !== 'tr' && tag !== 'table' && tag !== 'thead' && tag !== 'select') {
+    // Collect sibling card/thumbnail item labels for DUPLICATE_ITEM_LABEL (>=3 identical untagged/placeholder or image-tile labels)
+    if (!srOnly && !clippedOut && el.children.length >= 3 && itemLabelGroups.length < 120 && tag !== 'tr' && tag !== 'table' && tag !== 'thead' && tag !== 'select') {
       const lblItems = [];
       for (const ch of el.children) {
         if (isHidden(ch)) continue;
@@ -909,10 +956,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         const cr = ch.getBoundingClientRect();
         const ccs = getComputedStyle(ch);
         if (cr.width < 32 || cr.height < 24 || isSrOnly(ch, ccs, cr) || isScrolledOutOfAncestorClip(ch, cr)) continue;
-        // Extract non-action-button label text from card/thumbnail sibling
+        // Extract caption/badge/aria/alt label text from card or <button> image tile
         let txt = '';
+        const childImg = ch.querySelector('img');
+        const imgAlt = childImg ? (childImg.getAttribute('alt') || '').replace(/\s+/g, ' ').trim() : '';
         if (ctag === 'button') {
-          txt = (ch.innerText || ch.textContent || ch.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          txt = (ch.innerText || ch.textContent || ch.getAttribute('aria-label') || ch.getAttribute('title') || imgAlt || '').replace(/\s+/g, ' ').trim();
         } else {
           const tParts = [];
           function collectNonBtnText(node) {
@@ -929,6 +978,14 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
           }
           collectNonBtnText(ch);
           txt = tParts.join(' ').replace(/\s+/g, ' ').trim();
+          if (!txt) {
+            const innerBtn = ch.querySelector('button');
+            if (innerBtn && innerBtn.querySelector('img, svg, picture, video, canvas, [class*="thumb"], [class*="media"], [class*="preview"]')) {
+              txt = (innerBtn.innerText || innerBtn.textContent || innerBtn.getAttribute('aria-label') || innerBtn.getAttribute('title') || imgAlt || '').replace(/\s+/g, ' ').trim();
+            } else {
+              txt = (ch.getAttribute('aria-label') || ch.getAttribute('title') || imgAlt || '').replace(/\s+/g, ' ').trim();
+            }
+          }
         }
         if (txt.length >= 2 && txt.length <= 48) {
           const ccls = typeof ch.className === 'string' ? ch.className.toLowerCase() : '';
@@ -1898,6 +1955,10 @@ fn is_placeholder_item_label(low: str) -> bool {
         || low == "unnamed"
         || low == "no label"
         || low == "no title"
+        || low == "no image"
+        || low == "no photo"
+        || low == "no preview"
+        || low == "no thumbnail"
         || low == "placeholder"
         || low == "n/a"
         || low == "none"
@@ -1908,6 +1969,22 @@ fn is_placeholder_item_label(low: str) -> bool {
         || low == "null"
         || low == "undefined"
         || low == "tbd"
+}
+
+fn is_generic_action_word(low: str) -> bool {
+    low == "view"
+        || low == "edit"
+        || low == "open"
+        || low == "select"
+        || low == "details"
+        || low == "delete"
+        || low == "remove"
+        || low == "approve"
+        || low == "reject"
+        || low == "more"
+        || low == "download"
+        || low == "copy"
+        || low == "share"
 }
 
 fn classify_duplicate_item_labels(
@@ -1931,20 +2008,27 @@ fn classify_duplicate_item_labels(
         }
         for lk in by_label.keys_view() {
             if by_label.get_view(lk) is .Some(dups) {
-                if dups.len() >= 3u64 && is_placeholder_item_label(lk) {
-                    let first = dups[0]
-                    bugs.push(Bug {
-                        kind: "DUPLICATE_ITEM_LABEL",
-                        severity: "medium",
-                        viewport: viewport_name.clone(),
-                        selector: first.selector.clone(),
-                        label: redact_text(first.label),
-                        detail: "${dups.len()} sibling cards/thumbnails share identical label '${redact_text(first.label)}' in ${grp.container_selector}",
-                        x: first.x,
-                        y: first.y,
-                        w: first.w,
-                        h: first.h,
-                    })
+                if dups.len() >= 3u64 {
+                    let all_media_tiles = for d in dups {
+                        if !d.is_card_or_thumb { break false }
+                    } else { true }
+                    let should_flag = is_placeholder_item_label(lk)
+                        || (all_media_tiles && lk.len() <= 40u64 && !is_generic_action_word(lk))
+                    if should_flag {
+                        let first = dups[0]
+                        bugs.push(Bug {
+                            kind: "DUPLICATE_ITEM_LABEL",
+                            severity: "medium",
+                            viewport: viewport_name.clone(),
+                            selector: first.selector.clone(),
+                            label: redact_text(first.label),
+                            detail: "${dups.len()} sibling cards/thumbnails share identical label '${redact_text(first.label)}' in ${grp.container_selector}",
+                            x: first.x,
+                            y: first.y,
+                            w: first.w,
+                            h: first.h,
+                        })
+                    }
                 }
             }
         }

@@ -716,6 +716,23 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
     } else if target == "/s51-settle-cap" {
         let html = "<!doctype html><html><head><meta charset='utf-8'><title>Settle Cap</title></head><body><h1>Dashboard</h1><div class='spinner'>Loading...</div><script>setTimeout(()=>{const s=document.querySelector('.spinner');if(s)s.remove();},2500);</script></body></html>"
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s52-guard" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.2 Guard</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}button,a{margin:6px;padding:8px 14px;display:inline-block}</style></head><body><div role='tablist'><button id='s52-tab-review' role='tab' aria-selected='false' type='button' onclick='window.__okTab=(window.__okTab||0)+1'>Review &amp; Publish</button><button id='s52-tab-approve-all' role='tab' aria-selected='false' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Approve all</button><button id='s52-tab-delete-all' role='tab' aria-selected='false' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Delete all</button></div><main><button id='s52-btn-gen' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Generate</button><button id='s52-btn-sync' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Sync now</button><button id='s52-btn-invite' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Invite user</button><button id='s52-btn-start' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Start run</button><button id='s52-btn-retry' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Retry</button><button id='s52-btn-rerun' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Re-run</button><button id='s52-btn-reqchg' type='button' onclick='window.__badHits=(window.__badHits||0)+1'>Request changes</button></main></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s52-precision-clean" {
+        let rows_b = std.bytes.Bytes.with_capacity(2048u64)
+        let ri: u64 = 1u64
+        while ri <= 12u64 {
+            rows_b.push_str("<div class='q-row'><span class='q-name'>SKU-${ri} Product Item</span><a class='q-open' href='#item-${ri}'>Inspect</a></div>")
+            ri = ri + 1u64
+        }
+        let rows_html = std.text.from_utf8_lossy(rows_b.view_of())
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.2 Clean</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#icon-2398{width:23.98px;height:23.98px;padding:0;border:1px solid #334155;background:#fff;color:#111;margin-bottom:18px;display:inline-flex;align-items:center;justify-content:center}.pad-clip{overflow:hidden;padding:3px;width:200px;margin-bottom:18px}#btn-clearance-3{height:32px;padding:0 12px;border:1px solid #334155;background:#fff;color:#111}#btn-clearance-3:focus{outline:none;box-shadow:0 0 0 4px #2563eb}.queue-list{display:flex;flex-direction:column;width:560px;border:1px solid #e4e4e7;border-radius:6px}.q-row{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid #e4e4e7;width:100%}.q-row:last-child{border-bottom:none}.q-open{padding:4px 10px;border:1px solid #d4d4d8;background:#fafafa;color:#111;text-decoration:none;border-radius:4px}</style></head><body><button id='icon-2398' type='button' aria-label='Info'>i</button><div class='pad-clip'><button id='btn-clearance-3' type='button'>Clearance 3px</button></div><div class='queue-list divide-y'>${rows_html}</div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s52-precision-bugs" {
+        let svg_img = "data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2280%22 height=%2260%22><rect width=%2280%22 height=%2260%22 fill=%22%23cbd5e1%22/></svg>"
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.2 Bugs</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.card-touch{margin-bottom:24px}#btn-view-approved{display:block;height:34px;padding:0 14px;margin:0;border:1px solid #334155;background:#fff;color:#111}#approved-card{width:340px;height:76px;padding:12px;margin:0;background:#f4f4f5;border:1px solid #d4d4d8}.tile-bar{display:flex;gap:14px;margin-bottom:24px}.img-tile{width:110px;height:96px;padding:6px;border:1px solid #d4d4d8;background:#fff;color:#111;display:flex;flex-direction:column;align-items:center;gap:4px}.img-tile img{width:80px;height:60px;display:block}#tiny-18{width:18px;height:18px;padding:0;border:1px solid #334155;background:#fff;color:#111;font-size:10px}.zero-clip{overflow:hidden;padding:0;height:32px;display:inline-flex}#zero-clip-btn{height:32px;padding:0 12px;border:1px solid #334155;background:#fff;color:#111}#zero-clip-btn:focus{outline:3px solid #2563eb;outline-offset:2px}</style></head><body><div class='card-touch'><button id='btn-view-approved' type='button'>View approved images</button><div id='approved-card'>Approved Images Summary</div></div><div class='tile-bar'><button id='tile-1' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 1'><span>Untagged</span></button><button id='tile-2' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 2'><span>Untagged</span></button><button id='tile-3' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 3'><span>Untagged</span></button></div><button id='tiny-18' type='button' aria-label='Tiny'>x</button><div class='zero-clip'><button id='zero-clip-btn' type='button'>Zero Clearance</button></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -4893,6 +4910,324 @@ fn check_30_slice51_compact_report_lightbox_and_load_buckets(
     TortureCaseResult { name: "slice51_compact_report_lightbox_and_load_buckets", passed, elapsed_ms: elapsed, detail }
 }
 
+// Check 31: Slice 5.2 — MCP html_report:true writes <run_dir>/report.html (never literal "true"!), report.html < 900KB WITH embedded JPEG thumbnails + plain-English titles + Copy fix for agent + wrapped viewport tags + empty-filter card hiding; doctor --cleanup stops idle 0-session daemon (chrome_procs=0) while skipping busy daemon; bview_login works with url directly (no session_id)!
+fn check_31_slice52_t3_report_human_and_cleanup(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s52-c31")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice52_t3_report_human_and_cleanup", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice52_t3_report_human_and_cleanup", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    // Prepare stub 1Password op + 0600 vault allowlist for bview_login(url=..., no session_id!)
+    let stub_op = std.path.join(tmp_dir, "op-stub.sh")
+    let stub_script = "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then\n  case \"$2\" in\n    */username) printf 'alice@example.com' ;;\n    */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n    *) exit 1 ;;\n  esac\nelse\n  exit 1\nfi\n"
+    let toml_path = std.path.join(tmp_dir, "vault-allowlist.toml")
+    let toml_body = "[grants.staging]\nop_item = \"op://Dev/Staging User\"\nallowed_origins = [\"${base_url}\"]\nuser_selector = \"#username\"\npass_selector = \"#password\"\nsubmit_selector = \"#login-submit\"\n"
+    let setup_ok = match try {
+        try {
+            std.sys.write_text(stub_op, stub_script)?
+            std.sys.write_text(toml_path, toml_body)?
+        } catch {
+            e => fail berr("setup", e.path)
+        }
+        set_path_mode(stub_op, 0o700u32)?
+        set_path_mode(toml_path, 0o600u32)?
+        "ok"
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" && pair.0 != "BVIEW_OP_BIN" && pair.0 != "BVIEW_VAULT_ALLOWLIST" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+    env_list.push("BVIEW_OP_BIN=${stub_op}")
+    env_list.push("BVIEW_VAULT_ALLOWLIST=${toml_path}")
+
+    // Start dedicated daemon inheriting stub op + runs_dir
+    let (up_rc, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+
+    // 1. Call MCP bview_audit with JSON boolean `html_report: true` -> MUST write <run_dir>/report.html (NEVER a file named "true" in cwd!)
+    let cwd_had_true = fs_exists_ok("true")
+    let mcp_audit_req = "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_audit\",\"arguments\":{\"urls\":${json_quote("${base_url}/s5-power-qa,${base_url}/s52-precision-bugs")},\"viewports\":\"1280x800,1440x900\",\"annotate\":\"auto\",\"html_report\":true,\"settle_ms\":200}}}"
+    let html_bool_ok = false
+    let report_human_ok = false
+    let report_bytes: u64 = 0u64
+    let rpt_dbg = ""
+    if handle_mcp_line(mcp_audit_req, state_dir) is .Some(mcp_resp) {
+        let cwd_created_true = !cwd_had_true && fs_exists_ok("true")
+        if cwd_created_true {
+            fs_remove_quiet("true")
+        }
+        // Extract inner JSON text payload from MCP result.content[0].text
+        let resp_b = std.bytes.Bytes.with_capacity(mcp_resp.len())
+        resp_b.push_str(mcp_resp)
+        let cur = std.json.Cursor.new(resp_b.view_of())
+        let inner_txt = ""
+        if cur_opt_field(cur, "result") is .Some(rc) {
+            if cur_opt_field(rc, "content") is .Some(cc) {
+                let it = cc
+                let el_opt: Option<std.json.Cursor> = match try { it.next_elem()? } { .Ok(v) => v, .Err(_) => .None }
+                if el_opt is .Some(el) {
+                    inner_txt = cur_str_or(el, "text", "")
+                }
+            }
+        }
+        if try { std.json.decode<AuditReport>(inner_txt)? } is .Ok(ar) {
+            let expected_html = std.path.join(ar.run_dir, "report.html")
+            html_bool_ok = !cwd_created_true
+                && !ar.html_report_path.is_empty()
+                && ar.html_report_path == expected_html
+                && ar.html_report_path != "true"
+                && fs_exists_ok(ar.html_report_path)
+            let htxt_opt: Option<str> = try { std.sys.Fs.read_text(ar.html_report_path)? }
+            if htxt_opt is .Some(htxt) {
+                report_bytes = htxt.len()
+                report_human_ok = report_bytes > 5000u64
+                    && report_bytes < 921600u64
+                    && htxt.contains("data:image/jpeg;base64,")
+                    && htxt.contains("data-full=\"./")
+                    && htxt.contains("Cut-off focus ring")
+                    && htxt.contains("Button too small to click easily")
+                    && htxt.contains("Text hard to read (low contrast)")
+                    && htxt.contains("Elements touching with no spacing")
+                    && htxt.contains("Technical details")
+                    && htxt.contains("Copy fix for agent")
+                    && htxt.contains("vp-tags")
+                    && htxt.contains("vp-tag")
+                    && htxt.contains("filter-empty")
+                    && htxt.contains("visRows")
+                rpt_dbg = "bytes=${report_bytes},jpg=${htxt.contains("data:image/jpeg;base64,")},copy=${htxt.contains("Copy fix for agent")}"
+            }
+        }
+    }
+
+    // 2. Call MCP bview_login with `url` directly and NO `session_id`!
+    let login_url_ok = false
+    let auto_sid = ""
+    let mcp_login_req = "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_login\",\"arguments\":{\"grant\":\"staging\",\"url\":${json_quote("${base_url}/auth-login")},\"config\":${json_quote(toml_path)}}}}"
+    if setup_ok && up_rc == 0u8 {
+        if handle_mcp_line(mcp_login_req, state_dir) is .Some(lresp) {
+            let rb = std.bytes.Bytes.with_capacity(lresp.len())
+            rb.push_str(lresp)
+            let cur = std.json.Cursor.new(rb.view_of())
+            let ltxt = ""
+            if cur_opt_field(cur, "result") is .Some(rc) {
+                if cur_opt_field(rc, "content") is .Some(cc) {
+                    let it = cc
+                    let el_opt: Option<std.json.Cursor> = match try { it.next_elem()? } { .Ok(v) => v, .Err(_) => .None }
+                    if el_opt is .Some(el) {
+                        ltxt = cur_str_or(el, "text", "")
+                    }
+                }
+            }
+            if try { std.json.decode<BlindLoginReport>(ltxt)? } is .Ok(lr) {
+                auto_sid = lr.session_id.clone()
+                login_url_ok = lr.ok && lr.logged_in && lr.blind_locked && !lr.session_id.is_empty()
+            }
+        }
+    }
+
+    // 3. `bview doctor --cleanup`: skips when active session exists (skipped_busy=true), then cleans idle 0-session daemon (daemon=false, chrome_procs=0)!
+    let cleanup_busy_ok = false
+    let cleanup_idle_ok = false
+    if !auto_sid.is_empty() {
+        let (_, doc_busy_out, _) = run_bview_cli(self_bin, ["doctor", "--cleanup", "--state-dir", state_dir.clone(), "--json"], env_list)
+        if try { std.json.decode<DoctorReport>(doc_busy_out.trim())? } is .Ok(db) {
+            cleanup_busy_ok = db.daemon_running && db.skipped_busy
+        }
+        // Close the active session so daemon has 0 active sessions
+        let (_, _, _) = run_bview_cli(self_bin, ["close", auto_sid.clone(), "--state-dir", state_dir.clone(), "--json"], env_list)
+    }
+    let (_, doc_idle_out, _) = run_bview_cli(self_bin, ["doctor", "--cleanup", "--state-dir", state_dir.clone(), "--json"], env_list)
+    if try { std.json.decode<DoctorReport>(doc_idle_out.trim())? } is .Ok(di) {
+        cleanup_idle_ok = !di.daemon_running && di.chrome_process_count == 0u64 && di.cleaned_daemons >= 1u64
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = html_bool_ok && report_human_ok && login_url_ok && cleanup_busy_ok && cleanup_idle_ok
+    let detail = if passed {
+        "html_report:true -> <run_dir>/report.html (${report_bytes}B < 900KB, embedded JPEG + plain-English titles + Copy fix + vp-tags + empty-filter hide, 0 'true' file), bview_login(url) auto-opened session '${auto_sid}', doctor --cleanup skipped busy then stopped idle 0-session daemon (chrome_procs=0)"
+    } else {
+        "html_bool=${html_bool_ok} human_rpt=${report_human_ok}(${rpt_dbg}) login_url=${login_url_ok} busy_skip=${cleanup_busy_ok} idle_clean=${cleanup_idle_ok}"
+    }
+    TortureCaseResult { name: "slice52_t3_report_human_and_cleanup", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 32: Slice 5.2 — Expanded read-only guard (blocks Generate/Sync now/Invite user/Start run/Approve all even on role="tab" while allowing Review & Publish tab), zero rounding/clearance contradictions, 1px vertical list rows 0 TOUCHING_CONTROLS while standalone button touching card at 1280x800 IS caught, 3x <button> "Untagged" image tiles ARE caught, and discover rejects /GET + preserves /api router/blueprint prefixes!
+fn check_32_slice52_guard_precision_untagged_and_discover(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s52-c32")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice52_guard_precision_untagged_and_discover", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let repo_dir = std.path.join(tmp_dir, "py-app")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice52_guard_precision_untagged_and_discover", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+
+    // 1. Expanded read-only guard: blocks Generate/Sync now/Invite user/Start run/Approve all (role="tab")/Delete all (role="tab") while allowing "Review & Publish" tab!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s52-guard", "--session", "ro52", "--read-only", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (rc_ok, ok_out, _) = run_bview_cli(self_bin, ["click", "#s52-tab-review", "--session", "ro52", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let blocked_sels: Vec<str> = [
+        "#s52-tab-approve-all",
+        "#s52-tab-delete-all",
+        "#s52-btn-gen",
+        "#s52-btn-sync",
+        "#s52-btn-invite",
+        "#s52-btn-start",
+        "#s52-btn-retry",
+        "#s52-btn-rerun",
+        "#s52-btn-reqchg",
+    ]
+    let all_blocked = true
+    for sel in blocked_sels {
+        let (rc, out, _) = run_bview_cli(self_bin, ["click", sel.clone(), "--session", "ro52", "--state-dir", state_dir.clone(), "--json"], env_list)
+        if rc == 0u8 || !out.contains("read_only_blocked") {
+            all_blocked = false
+        }
+    }
+    let (_, ev_out, _) = run_bview_cli(self_bin, ["eval", "String(window.__okTab||0)+','+String(window.__badHits||0)", "--session", "ro52", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let guard_ok = rc_ok == 0u8 && ok_out.contains("\"clicked\":true") && all_blocked && ev_out.contains("1,0")
+
+    // 2. Clean precision fixture: 23.98px button -> 0 SMALL_TARGET, clearance=3px -> 0 CLIPPED_FOCUS_OUTLINE, 12x 1px-divider vertical list rows -> 0 TOUCHING_CONTROLS!
+    let vp_1280 = ViewportSpec { name: "1280x800", width: 1280u64, height: 800u64, dpr: 1.0, mobile: false }
+    let clean_dbg = ""
+    let clean_ok = match try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s52-precision-clean",
+            [vp_1280.clone()],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    } {
+        .Ok(r) => {
+            clean_dbg = "st=${r.summary.small_target},fc=${r.summary.clipped_focus_outline},tc=${r.summary.touching_controls}"
+            r.summary.small_target == 0u64 && r.summary.clipped_focus_outline == 0u64 && r.summary.touching_controls == 0u64
+        },
+        .Err(e) => {
+            clean_dbg = e.message
+            false
+        },
+    }
+
+    // 3. Real bugs fixture at 1280x800: standalone button touching card IS caught, 3x <button> "Untagged" image tiles ARE caught, 18px button & 0px clearance ARE caught with zero contradictory math!
+    let bugs_dbg = ""
+    let bugs_ok = match try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s52-precision-bugs",
+            [vp_1280],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    } {
+        .Ok(r) => {
+            let no_contra = true
+            for b in r.bugs {
+                if b.detail.contains("24x24px is smaller than 24x24px") {
+                    no_contra = false
+                }
+                if b.kind == "CLIPPED_FOCUS_OUTLINE" && (b.detail.contains("clearance=2.") || b.detail.contains("clearance=3.")) {
+                    no_contra = false
+                }
+            }
+            bugs_dbg = "tc=${r.summary.touching_controls},dup=${r.summary.duplicate_item_label},st=${r.summary.small_target},fc=${r.summary.clipped_focus_outline},no_contra=${no_contra}"
+            r.summary.touching_controls >= 1u64
+                && r.summary.duplicate_item_label >= 1u64
+                && r.summary.small_target >= 1u64
+                && r.summary.clipped_focus_outline >= 1u64
+                && no_contra
+        },
+        .Err(e) => {
+            bugs_dbg = e.message
+            false
+        },
+    }
+
+    // 4. Discover polish: NEVER emit "/GET", and preserve /api router/blueprint/include_router/decorator prefixes!
+    let disc_ok = false
+    let disc_dbg = ""
+    let d_setup = match try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "backend"))?
+        std.sys.write_text(
+            std.path.join(repo_dir, "backend/app.py"),
+            "from fastapi import FastAPI\nfrom routes_mounted import items_router\napp = FastAPI()\napp.include_router(items_router, prefix='/api')\ndef ui_route(path, methods=None):\n    full = '/api/ui' + path\n    return lambda f: f\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "backend/routes_fastapi.py"),
+            "from fastapi import APIRouter\nui_router = APIRouter(prefix='/api/ui')\n@ui_router.get('/catalog')\ndef catalog(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "backend/routes_mounted.py"),
+            "from fastapi import APIRouter\nitems_router = APIRouter()\n@items_router.get('/mounted-items')\ndef items(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "backend/routes_flask.py"),
+            "from flask import Blueprint\nbp = Blueprint('orders', __name__, url_prefix='/api')\n@bp.route('/orders')\ndef orders(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "backend/routes_custom.py"),
+            "@ui_route('GET', '/queue')\ndef queue(): pass\n@ui_route('/summary')\ndef summary(): pass\n",
+        )?
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if d_setup {
+        if try { discover_codebase_routes(DiscoverOptions { dir: repo_dir.clone(), include_mutating: true, crawl: false, base_url: "", params: Map.new() })? } is .Ok(dr) {
+            let has_bogus_get = dr.api_get_safe.contains("/GET") || dr.api_get_safe.contains("/get")
+            disc_ok = dr.ok
+                && !has_bogus_get
+                && dr.api_get_safe.contains("/api/ui/catalog")
+                && dr.api_get_safe.contains("/api/mounted-items")
+                && dr.api_get_safe.contains("/api/orders")
+                && dr.api_get_safe.contains("/api/ui/queue")
+                && dr.api_get_safe.contains("/api/ui/summary")
+            disc_dbg = std.text.join(dr.api_get_safe, ",")
+        }
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = guard_ok && clean_ok && bugs_ok && disc_ok
+    let detail = if passed {
+        "read-only blocked 9 mutating/bulk-tab controls & allowed Review & Publish; 0 rounding/clearance/1px-divider FPs (${clean_dbg}); caught 1280px button-touching-card + 3x <button> Untagged tiles (${bugs_dbg}); discover 0 '/GET' & preserved all /api prefixes"
+    } else {
+        "guard=${guard_ok} clean=${clean_ok}(${clean_dbg}) bugs=${bugs_ok}(${bugs_dbg}) disc=${disc_ok}(${disc_dbg})"
+    }
+    TortureCaseResult { name: "slice52_guard_precision_untagged_and_discover", passed, elapsed_ms: elapsed, detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -4962,6 +5297,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_28_slice51_discover_custom_decorators_and_tab_guard(base_url))
         cases.push(check_29_slice51_precision_and_a11y_focus_ring(ws_url, base_url))
         cases.push(check_30_slice51_compact_report_lightbox_and_load_buckets(base_url))
+        cases.push(check_31_slice52_t3_report_human_and_cleanup(base_url))
+        cases.push(check_32_slice52_guard_precision_untagged_and_discover(ws_url, base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -4978,7 +5315,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 30u64,
+        ok: passed == total && total == 32u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

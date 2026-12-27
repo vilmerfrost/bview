@@ -1789,6 +1789,7 @@ struct ClickInspectInfo {
     in_nav: bool = false,
     input_type: str = "",
     label: str = "",
+    visible_label: str = "",
 }
 
 priv fn is_readonly_nav_control(tag: str, role: str, href: str, has_aria_selected: bool, in_nav: bool) -> bool {
@@ -1806,6 +1807,65 @@ priv fn is_readonly_nav_control(tag: str, role: str, href: str, has_aria_selecte
     false
 }
 
+fn starts_with_word_ci(hay_lower: str, word: str) -> bool {
+    let t = hay_lower.trim()
+    if !t.starts_with(word) {
+        return false
+    }
+    let wn = word.len()
+    wn >= t.len() || !is_ascii_alpha_byte(t.byte(wn))
+}
+
+pub fn is_bulk_mutating_label(label: str) -> bool {
+    let low = ascii_lower(label)
+    contains_word_ci(low, "approve all")
+        || contains_word_ci(low, "delete all")
+        || contains_word_ci(low, "publish all")
+        || contains_word_ci(low, "remove all")
+        || contains_word_ci(low, "reset all")
+        || contains_word_ci(low, "archive all")
+        || contains_word_ci(low, "revoke all")
+        || contains_word_ci(low, "cancel all")
+        || contains_word_ci(low, "sync all")
+        || contains_word_ci(low, "send all")
+        || contains_word_ci(low, "retry all")
+        || contains_word_ci(low, "destroy all")
+        || contains_word_ci(low, "reject all")
+        || contains_word_ci(low, "clear all")
+}
+
+pub fn starts_with_mutating_action_verb(label: str) -> bool {
+    let low = ascii_lower(label).trim()
+    starts_with_word_ci(low, "delete")
+        || starts_with_word_ci(low, "remove")
+        || starts_with_word_ci(low, "destroy")
+        || starts_with_word_ci(low, "approve")
+        || starts_with_word_ci(low, "publish")
+        || starts_with_word_ci(low, "save")
+        || starts_with_word_ci(low, "submit")
+        || starts_with_word_ci(low, "pay")
+        || starts_with_word_ci(low, "purchase")
+        || starts_with_word_ci(low, "charge")
+        || starts_with_word_ci(low, "deploy")
+        || starts_with_word_ci(low, "reset")
+        || starts_with_word_ci(low, "generate")
+        || starts_with_word_ci(low, "re-run")
+        || starts_with_word_ci(low, "rerun")
+        || starts_with_word_ci(low, "sync")
+        || starts_with_word_ci(low, "invite")
+        || starts_with_word_ci(low, "request changes")
+        || starts_with_word_ci(low, "start run")
+        || starts_with_word_ci(low, "cancel")
+        || starts_with_word_ci(low, "send")
+        || starts_with_word_ci(low, "trigger")
+        || starts_with_word_ci(low, "archive")
+        || starts_with_word_ci(low, "revoke")
+        || starts_with_word_ci(low, "promote")
+        || starts_with_word_ci(low, "create")
+        || starts_with_word_ci(low, "run now")
+        || starts_with_word_ci(low, "retry")
+}
+
 pub fn is_destructive_action_label(label: str) -> bool {
     let low = ascii_lower(label)
     contains_word_ci(low, "delete")
@@ -1820,6 +1880,46 @@ pub fn is_destructive_action_label(label: str) -> bool {
         || contains_word_ci(low, "charge")
         || contains_word_ci(low, "deploy")
         || contains_word_ci(low, "reset")
+        || contains_word_ci(low, "generate")
+        || contains_word_ci(low, "re-run")
+        || contains_word_ci(low, "rerun")
+        || contains_word_ci(low, "sync")
+        || contains_word_ci(low, "invite")
+        || contains_word_ci(low, "request changes")
+        || contains_word_ci(low, "start run")
+        || contains_word_ci(low, "cancel")
+        || contains_word_ci(low, "send")
+        || contains_word_ci(low, "trigger")
+        || contains_word_ci(low, "archive")
+        || contains_word_ci(low, "revoke")
+        || contains_word_ci(low, "promote")
+        || contains_word_ci(low, "create")
+        || contains_word_ci(low, "run now")
+        || contains_word_ci(low, "retry")
+}
+
+pub fn is_readonly_click_blocked(info: ClickInspectInfo) -> bool {
+    let vis = if !info.visible_label.trim().is_empty() {
+        info.visible_label.trim()
+    } else {
+        info.label.trim()
+    }
+    // Critical rule: NEVER allow bulk mutating actions ("Approve all", "Delete all", "Publish all", etc.), even on role="tab" or <a>!
+    if is_bulk_mutating_label(vis) || is_bulk_mutating_label(info.label) {
+        return true
+    }
+    let t = ascii_lower(info.tag.trim())
+    let r = ascii_lower(info.role.trim())
+    let is_link = t == "a" && !info.href.trim().is_empty() && r != "button"
+    let is_tab = r == "tab" || info.has_aria_selected
+    // Even if role="tab", block when visible label starts with a mutating action verb!
+    // Pure navigation tabs like "Review & Publish" start with "Review" (not a mutating verb) -> allowed!
+    if is_tab && !is_link && starts_with_mutating_action_verb(vis) {
+        return true
+    }
+    let is_nav = is_readonly_nav_control(info.tag, info.role, info.href, info.has_aria_selected, info.in_nav)
+    let is_submit = t == "input" && info.input_type == "submit"
+    !is_nav && (is_submit || is_destructive_action_label(info.label))
 }
 
 pub fn session_click_opts(
@@ -1841,7 +1941,7 @@ pub fn session_click_opts(
     }
 
     if sess.read_only || read_only_override {
-        let inspect_js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl}); })()"
+        let inspect_js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const visLbl = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim(); const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl,visible_label:visLbl}); })()"
         let raw_info = session_eval_raw(mut client, sess.cdp_session_id, inspect_js, 5000u64)?
         let info: ClickInspectInfo = match try { std.json.decode<ClickInspectInfo>(raw_info)? } {
             .Ok(i) => move i,
@@ -1850,12 +1950,11 @@ pub fn session_click_opts(
         if !info.found {
             fail berr("not_found", "element not found for click: $target_sel")
         }
-        let is_nav = is_readonly_nav_control(info.tag, info.role, info.href, info.has_aria_selected, info.in_nav)
-        let is_submit = info.tag == "input" && info.input_type == "submit"
-        if !is_nav && (is_submit || is_destructive_action_label(info.label)) {
+        if is_readonly_click_blocked(info) {
+            let show_lbl = if !info.visible_label.is_empty() { info.visible_label } else { info.label }
             fail berr(
                 "read_only_blocked",
-                "read-only QA guard refused clicking destructive/write control '${redact_text(info.label)}' (${target_sel})",
+                "read-only QA guard refused clicking destructive/write control '${redact_text(show_lbl)}' (${target_sel})",
             )
         }
     }
@@ -2184,12 +2283,15 @@ pub fn session_capture_jpeg_bytes_opts(
     jpg_bytes
 }
 
-// Convert a PNG file to a compact quality-75 JPEG data URI using Chrome's native encoder via CDP
-pub fn png_file_to_jpeg_data_uri_cdp(
+// Convert a PNG file to a scaled compact JPEG data URI using Chrome's native encoder via CDP.
+// When `max_w > 0`, downscales proportionally so thumbnails stay tiny (~8-18 KB) for sandboxed HTML reports.
+pub fn png_file_to_thumb_jpeg_data_uri_cdp(
     mut client: CdpClient,
     cdp_sid: str,
     png_path: str,
+    max_w: u64,
     quality: u64,
+    fallback_png: bool,
 ) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if png_path.is_empty() || !fs_exists_ok(png_path) {
         return ""
@@ -2202,12 +2304,22 @@ pub fn png_file_to_jpeg_data_uri_cdp(
         return ""
     }
     let png_b64 = std.enc.base64_str(bytes.view_of(), .Standard)
-    let q_f = (if quality == 0u64 || quality > 100u64 { 75u64 } else { quality }).to_f64() / 100.0
-    let js = "new Promise((resolve) => { const img = new Image(); img.onload = () => { try { const c = document.createElement('canvas'); c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height; const ctx = c.getContext('2d'); ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0); resolve(c.toDataURL('image/jpeg', ${q_f})); } catch(_) { resolve(''); } }; img.onerror = () => resolve(''); img.src = 'data:image/png;base64,${png_b64}'; })"
+    let q_f = (if quality == 0u64 || quality > 100u64 { 45u64 } else { quality }).to_f64() / 100.0
+    let js = "new Promise((resolve) => { const img = new Image(); img.onload = () => { try { let w = img.naturalWidth || img.width; let h = img.naturalHeight || img.height; const mw = ${max_w}; if (mw > 0 && w > mw) { h = Math.max(1, Math.round(h * mw / w)); w = mw; } const c = document.createElement('canvas'); c.width = w; c.height = h; const ctx = c.getContext('2d'); ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h); resolve(c.toDataURL('image/jpeg', ${q_f})); } catch(_) { resolve(''); } }; img.onerror = () => resolve(''); img.src = 'data:image/png;base64,${png_b64}'; })"
     match try { session_eval_raw(mut client, cdp_sid, js, 10000u64)? } {
         .Ok(uri) if uri.starts_with("data:image/jpeg;base64,") => uri,
-        _ => "data:image/png;base64,${png_b64}",
+        _ => if fallback_png { "data:image/png;base64,${png_b64}" } else { "" },
     }
+}
+
+// Convert a PNG file to a compact quality-75 JPEG data URI using Chrome's native encoder via CDP
+pub fn png_file_to_jpeg_data_uri_cdp(
+    mut client: CdpClient,
+    cdp_sid: str,
+    png_path: str,
+    quality: u64,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    png_file_to_thumb_jpeg_data_uri_cdp(mut client, cdp_sid, png_path, 0u64, quality, true)
 }
 
 pub fn session_screenshot_opts(
@@ -2250,10 +2362,26 @@ test "multi-viewport annotate filename formatting and read-only guard" {
     assert is_destructive_action_label("Pay $49.00")
     assert is_destructive_action_label("Deploy Production")
     assert is_destructive_action_label("Reset Database")
+    assert is_destructive_action_label("Generate Report")
+    assert is_destructive_action_label("Re-run Pipeline")
+    assert is_destructive_action_label("Rerun Job")
+    assert is_destructive_action_label("Sync Now")
+    assert is_destructive_action_label("Invite User")
+    assert is_destructive_action_label("Request Changes")
+    assert is_destructive_action_label("Start Run")
+    assert is_destructive_action_label("Run Now")
+    assert is_destructive_action_label("Retry")
+    assert is_destructive_action_label("Revoke Token")
+    assert is_destructive_action_label("Archive Item")
+    assert is_destructive_action_label("Promote Release")
     assert !is_destructive_action_label("Display Settings")
     assert !is_destructive_action_label("View Details")
     assert is_readonly_nav_control("button", "tab", "", false, false)
     assert is_readonly_nav_control("button", "", "", true, false)
     assert is_readonly_nav_control("a", "", "/review-publish", false, false)
     assert !is_readonly_nav_control("button", "", "", false, false)
+    assert !is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Review & Publish", label: "Review & Publish" })
+    assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Approve all", label: "Approve all" })
+    assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Delete all", label: "Delete all" })
+    assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Publish all", label: "Publish all" })
 }

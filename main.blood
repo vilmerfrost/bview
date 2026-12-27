@@ -30,7 +30,7 @@ Usage:
   bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--settle-ms N] [--json]
   bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--settle-ms N] [--json]
   bview load (<url> | --urls CSV) [--session ID] [--users N] [--duration-ms N] [--ramp-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]
-  bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]
+  bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]
   bview login-status --session <id> [--json]
   bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]
   bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]
@@ -96,7 +96,7 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "diff" {
         "Usage: bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15|WxH] [--threshold N] [--settle-ms N] [--timeout-ms N] [--json]\n\nPure-Blood pixel-diff two PNG files or live URLs with crimson diff regions."
     } else if cmd == "login" {
-        "Usage: bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]\n\nZero-knowledge 1Password blind login against an origin-locked 0600 local allowlist (60s Touch ID IPC timeout)."
+        "Usage: bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]\n\nZero-knowledge 1Password blind login against an origin-locked 0600 local allowlist (60s Touch ID IPC timeout). Pass --url to auto-open a session and log in in one step."
     } else if cmd == "login-status" {
         "Usage: bview login-status --session <id> [--json]\n\nCheck whether a session is currently authenticated (logged_in, blind_locked, origin, url; 0 secrets exposed)."
     } else if cmd == "auth-clone" {
@@ -163,6 +163,7 @@ struct ParsedArgs {
     async_mode: bool,
     resume_dir: str,
     grant: str,
+    login_url: str,
     config_path: str,
     expect_selector: str,
     from_session: str,
@@ -233,6 +234,7 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         async_mode: false,
         resume_dir: "",
         grant: "",
+        login_url: "",
         config_path: "",
         expect_selector: "",
         from_session: "",
@@ -467,6 +469,9 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         } else if a == "--grant" && i + 1u64 < n {
             i = i + 1u64
             pa.grant = raw[i].clone()
+        } else if a == "--url" && i + 1u64 < n {
+            i = i + 1u64
+            pa.login_url = raw[i].clone()
         } else if a == "--config" && i + 1u64 < n {
             i = i + 1u64
             pa.config_path = raw[i].clone()
@@ -691,7 +696,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             out_println(std.json.encode(rep))
         } else {
             let st_txt = if rep.ok { "OK" } else { "WARN" }
-            out_println("bview doctor: ${st_txt} | os=${rep.os} | chrome=${rep.chrome_bin} | pool_state=${rep.pool_state} | daemon=${rep.daemon_running} (pid=${rep.daemon_pid} port=${rep.daemon_port} uptime=${format_duration_human(rep.daemon_uptime_ms, false)}) | chrome_pid=${rep.chrome_pid} chrome_procs=${rep.chrome_process_count} | kill_switch=${rep.kill_switch_active} | cleaned_daemons=${rep.cleaned_daemons} | cleaned_chrome=${rep.cleaned_chrome}")
+            out_println("bview doctor: ${st_txt} | os=${rep.os} | chrome=${rep.chrome_bin} | pool_state=${rep.pool_state} | daemon=${rep.daemon_running} (pid=${rep.daemon_pid} port=${rep.daemon_port} uptime=${format_duration_human(rep.daemon_uptime_ms, false)}) | chrome_pid=${rep.chrome_pid} chrome_procs=${rep.chrome_process_count} | kill_switch=${rep.kill_switch_active} | cleaned_daemons=${rep.cleaned_daemons} | cleaned_chrome=${rep.cleaned_chrome} | skipped_busy=${rep.skipped_busy}")
         }
         return if rep.ok { 0u8 } else { 1u8 }
     }
@@ -1271,8 +1276,13 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         }
         req.out_path = pa.pos[0].clone()
     } else if cmd == "login" {
+        if !pa.login_url.is_empty() {
+            req.url = pa.login_url.clone()
+        } else if !pa.pos.is_empty() && looks_like_url(pa.pos[0]) {
+            req.url = pa.pos[0].clone()
+        }
         if req.grant.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview login --grant <alias> --session <id> [--config PATH] [--expect-selector CSS] [--json]")
+            std.sys.Stdio.eprintln("usage: bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]")
             return 2u8
         }
     } else if cmd == "login-status" {
