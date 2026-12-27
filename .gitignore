@@ -1,4 +1,5 @@
 /bview
+/.blood
 /.blood-cache
 /.bview-test-*
 *.o

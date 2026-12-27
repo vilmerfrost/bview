@@ -111,22 +111,76 @@ pub fn session_eval_raw(
     }
 }
 
-pub fn session_navigate(
+pub const DEFAULT_SETTLE_MS: u64 = 2500u64
+pub const QUIET_SETTLE_MS: u64 = 150u64
+
+// Smart settle barrier: waits for document.readyState === "complete",
+// document.fonts.ready (if supported), all visible <img> elements complete === true,
+// plus a short quiet settle (~150ms) capped overall at settle_ms (default 2500ms).
+pub fn wait_for_page_settle(
+    mut client: CdpClient,
+    cdp_sid: str,
+    settle_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if settle_ms == 0u64 {
+        client.drain_events(10u64)?
+        return
+    }
+    let start_ns = std.sys.Clock.now()
+    let cap_ns = settle_ms * 1000000u64
+    let deadline_ns = start_ns + cap_ns
+
+    // Reserve up to QUIET_SETTLE_MS for post-media quiet drain when budget allows
+    let media_cap_ms = if settle_ms > QUIET_SETTLE_MS {
+        settle_ms - QUIET_SETTLE_MS
+    } else {
+        settle_ms
+    }
+
+    let js = "(async () => { const capMs = ${media_cap_ms}; const t0 = Date.now(); const rem = () => Math.max(0, capMs - (Date.now() - t0)); const raceTo = (p, ms) => ms <= 0 ? Promise.resolve() : Promise.race([p, new Promise(r => setTimeout(r, ms))]); if (document.readyState !== 'complete') { await raceTo(new Promise(resolve => { const done = () => { if (document.readyState === 'complete') resolve(); }; document.addEventListener('readystatechange', done); window.addEventListener('load', resolve, { once: true }); done(); }), rem()); } if (document.fonts && document.fonts.ready && rem() > 0) { try { await raceTo(document.fonts.ready, rem()); } catch (_) {} } while (rem() > 0) { const imgs = Array.from(document.querySelectorAll('img')); let pending = false; for (const img of imgs) { if (img.complete) continue; const cs = getComputedStyle(img); if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue; const r = img.getBoundingClientRect(); if (r.width === 0 && r.height === 0 && !img.getAttribute('src') && !img.getAttribute('srcset')) continue; pending = true; break; } if (!pending) break; await new Promise(r => setTimeout(r, Math.min(25, rem()))); } return 'SETTLED'; })()"
+
+    let eval_timeout = media_cap_ms + 2000u64
+    match try { session_eval_raw(mut client, cdp_sid, js, eval_timeout)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    // Short quiet settle after media/fonts finish, capped by remaining budget
+    let now_ns = std.sys.Clock.now()
+    if now_ns < deadline_ns {
+        let rem_ms = (deadline_ns - now_ns) / 1000000u64
+        let quiet = if rem_ms < QUIET_SETTLE_MS { rem_ms } else { QUIET_SETTLE_MS }
+        if quiet > 0u64 {
+            client.drain_events(quiet)?
+        }
+    }
+}
+
+pub fn session_navigate_settled(
     mut client: CdpClient,
     mut sess: BrowserSession,
     url: str,
     timeout_ms: u64,
+    settle_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     client.clear_events(sess.cdp_session_id)
     let prev_loads = client.load_count(sess.cdp_session_id)
     let params = "{\"url\":${json_quote(url)}}"
     let _ = client.call(sess.cdp_session_id, "Page.navigate", params, timeout_ms)?
     let _ = client.wait_for_load(sess.cdp_session_id, prev_loads, timeout_ms)?
-    // Brief settle window so images, async fetches, and immediate timers finish
-    client.drain_events(120u64)?
+    wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
     sess.url = url.clone()
     sess.refs.clear()
     sess.last_used_ms = now_ms()
+}
+
+pub fn session_navigate(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    url: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    session_navigate_settled(mut client, mut sess, url, timeout_ms, DEFAULT_SETTLE_MS)?
 }
 
 pub fn session_map(
@@ -174,6 +228,7 @@ pub fn session_check(
         bytes_saved_pct: 0.0,
         elapsed_ms: elapsed,
         annotated_path: "",
+        annotated_files: Vec.new(),
     }
     let encoded_len = std.json.encode(report).len()
     let saved_pct: f64 = if raw_dom_bytes > 0u64 && encoded_len < raw_dom_bytes {
@@ -187,6 +242,19 @@ pub fn session_check(
     report.bytes_saved_pct = saved_pct
     sess.last_used_ms = now_ms()
     report
+}
+
+pub fn viewport_annotate_path(base_path: str, vp_name: str, multi: bool) -> str {
+    if !multi {
+        return base_path.clone()
+    }
+    let low = ascii_lower(base_path)
+    if low.ends_with(".png") && base_path.len() >= 4u64 {
+        let stem = str_slice_copy(base_path, 0u64, base_path.len() - 4u64)
+        let ext = str_slice_copy(base_path, base_path.len() - 4u64, base_path.len())
+        return "${stem}-${vp_name}${ext}"
+    }
+    "${base_path}-${vp_name}.png"
 }
 
 pub fn session_check_annotated(
@@ -204,6 +272,7 @@ pub fn session_check_annotated(
             e => fail berr("annotate_write", "failed to write annotated PNG: ${e.path}")
         }
         report.annotated_path = annotate_path.clone()
+        report.annotated_files = [annotate_path.clone()]
     }
     report
 }
@@ -213,7 +282,9 @@ fn check_single_viewport_isolated(
     url: str,
     vp: ViewportSpec,
     timeout_ms: u64,
-) -> CheckReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    settle_ms: u64,
+    annotate_out: str,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let client = CdpClient.connect(ws_url, 5000u64)?
     let sess_res = try { session_create(mut client, "check-${vp.name}", vp)? }
     let sess = match move sess_res {
@@ -223,13 +294,19 @@ fn check_single_viewport_isolated(
             fail e
         },
     }
-    let nav_res = try { session_navigate(mut client, mut sess, url, timeout_ms)? }
+    let nav_res = try { session_navigate_settled(mut client, mut sess, url, timeout_ms, settle_ms)? }
     if nav_res is .Err(e) {
         session_close(mut client, sess)
         CdpClient.close(move client)
         fail e
     }
-    let chk_res = try { session_check(mut client, mut sess)? }
+    let chk_res = try {
+        if annotate_out.is_empty() {
+            session_check(mut client, mut sess)?
+        } else {
+            session_check_annotated(mut client, mut sess, annotate_out)?
+        }
+    }
     session_close(mut client, sess)
     CdpClient.close(move client)
     match move chk_res {
@@ -238,66 +315,36 @@ fn check_single_viewport_isolated(
     }
 }
 
-pub fn run_check_multi_viewport_annotated(
+pub fn run_check_multi_viewport_settled(
     ws_url: str,
     url: str,
     viewports: Vec<ViewportSpec>,
     timeout_ms: u64,
+    settle_ms: u64,
     annotate_path: str,
 ) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
-    let report = run_check_multi_viewport(ws_url, url, viewports, timeout_ms)?
-    if !annotate_path.is_empty() && !viewports.is_empty() {
-        // Pick first viewport that has bugs (or first viewport overall) for annotated bug screenshot
-        let chosen_vp = viewports[0].clone()
-        for vp in viewports {
-            let has_vp_bug = for b in report.bugs {
-                if b.viewport == vp.name {
-                    break true
-                }
-            } else {
-                false
-            }
-            if has_vp_bug {
-                chosen_vp = vp.clone()
-                break
-            }
-        }
-        let vp_bugs: Vec<Bug> = Vec.new()
-        for b in report.bugs {
-            if b.viewport == chosen_vp.name {
-                vp_bugs.push(b.clone())
-            }
-        }
-        let raw_png = capture_url_png_bytes(ws_url, url, chosen_vp, timeout_ms)?
-        let annotated = annotate_bugs_png(raw_png.view_of(), vp_bugs, chosen_vp)?
-        try {
-            std.sys.Fs.write(annotate_path, annotated)?
-        } catch {
-            e => fail berr("annotate_write", "failed to write annotated PNG: ${e.path}")
-        }
-        report.annotated_path = annotate_path.clone()
-    }
-    report
-}
-
-pub fn run_check_multi_viewport(
-    ws_url: str,
-    url: str,
-    viewports: Vec<ViewportSpec>,
-    timeout_ms: u64,
-) -> CheckReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
     let t = std.time.Timer.start()
     if viewports.len() == 1u64 {
-        let r = check_single_viewport_isolated(ws_url, url, viewports[0].clone(), timeout_ms)?
-        return r
+        let out_p = if annotate_path.is_empty() {
+            ""
+        } else {
+            viewport_annotate_path(annotate_path, viewports[0].name, false)
+        }
+        return check_single_viewport_isolated(ws_url, url, viewports[0].clone(), timeout_ms, settle_ms, out_p)?
     }
 
     let results: Vec<Result<CheckReport, BviewError>> = std.tasks.par_map(viewports, { vp =>
-        try { check_single_viewport_isolated(ws_url, url, vp, timeout_ms)? }
+        let out_p = if annotate_path.is_empty() {
+            ""
+        } else {
+            viewport_annotate_path(annotate_path, vp.name, true)
+        }
+        try { check_single_viewport_isolated(ws_url, url, vp, timeout_ms, settle_ms, out_p)? }
     })
 
     let all_bugs: Vec<Bug> = Vec.new()
     let vp_names: Vec<str> = Vec.new()
+    let annot_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
     let final_url = redact_text(url)
 
@@ -305,6 +352,9 @@ pub fn run_check_multi_viewport(
         let rep = res?
         for vn in rep.viewports {
             vp_names.push(vn.clone())
+        }
+        if !rep.annotated_path.is_empty() {
+            annot_files.push(rep.annotated_path.clone())
         }
         if rep.raw_dom_bytes > max_raw_bytes {
             max_raw_bytes = rep.raw_dom_bytes
@@ -317,6 +367,7 @@ pub fn run_check_multi_viewport(
         }
     }
 
+    let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let summary = summarize_bugs(all_bugs)
     let elapsed = t.elapsed_ms()
     let merged = CheckReport {
@@ -329,7 +380,8 @@ pub fn run_check_multi_viewport(
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
         elapsed_ms: elapsed,
-        annotated_path: "",
+        annotated_path: first_annot,
+        annotated_files: move annot_files,
     }
     let encoded_len = std.json.encode(merged).len()
     let saved_pct: f64 = if max_raw_bytes > 0u64 && encoded_len < max_raw_bytes {
@@ -342,6 +394,25 @@ pub fn run_check_multi_viewport(
     merged.compact_bytes = encoded_len
     merged.bytes_saved_pct = saved_pct
     merged
+}
+
+pub fn run_check_multi_viewport_annotated(
+    ws_url: str,
+    url: str,
+    viewports: Vec<ViewportSpec>,
+    timeout_ms: u64,
+    annotate_path: str,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    run_check_multi_viewport_settled(ws_url, url, viewports, timeout_ms, DEFAULT_SETTLE_MS, annotate_path)?
+}
+
+pub fn run_check_multi_viewport(
+    ws_url: str,
+    url: str,
+    viewports: Vec<ViewportSpec>,
+    timeout_ms: u64,
+) -> CheckReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    run_check_multi_viewport_settled(ws_url, url, viewports, timeout_ms, DEFAULT_SETTLE_MS, "")?
 }
 
 fn resolve_ref(sess: BrowserSession, ref_id: u64) -> Option<MapElement> {
@@ -532,4 +603,11 @@ pub fn session_screenshot(
         e => fail berr("screenshot_write", "failed to write screenshot: ${e.path}")
     }
     n
+}
+
+test "multi-viewport annotate filename formatting" {
+    assert viewport_annotate_path("/tmp/qa.png", "desktop", false) == "/tmp/qa.png"
+    assert viewport_annotate_path("/tmp/qa.png", "desktop", true) == "/tmp/qa-desktop.png"
+    assert viewport_annotate_path("/tmp/qa.png", "iphone15", true) == "/tmp/qa-iphone15.png"
+    assert viewport_annotate_path("/tmp/qa", "iphone15", true) == "/tmp/qa-iphone15.png"
 }

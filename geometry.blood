@@ -190,7 +190,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return false;
   }
 
-  function isModalNode(el) {
+  function isExplicitModalNode(el) {
     if (!el || el.nodeType !== 1) return false;
     const role = (el.getAttribute('role') || '').toLowerCase();
     const ariaModal = (el.getAttribute('aria-modal') || '').toLowerCase();
@@ -206,13 +206,38 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return false;
   }
 
+  function isFullViewportFixedOverlay(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = getComputedStyle(el);
+    if (cs.position !== 'fixed' || cs.pointerEvents === 'none') return false;
+    if (vw <= 0 || vh <= 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= vw * 0.9 && r.height >= vh * 0.9;
+  }
+
   const allNodes = Array.from(document.querySelectorAll('body *'));
   let hasOpenModal = false;
   const modalSet = new Set();
+  const fullVpOverlays = [];
   for (const el of allNodes) {
-    if (!isHidden(el) && isModalNode(el)) {
+    if (isHidden(el)) continue;
+    if (isExplicitModalNode(el)) {
       hasOpenModal = true;
       modalSet.add(el);
+    } else if (isFullViewportFixedOverlay(el)) {
+      fullVpOverlays.push(el);
+    }
+  }
+  for (const ov of fullVpOverlays) {
+    let hasOutside = false;
+    for (const other of allNodes) {
+      if (other === ov || ov.contains(other) || other.contains(ov) || isHidden(other)) continue;
+      const r = other.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) { hasOutside = true; break; }
+    }
+    if (hasOutside) {
+      hasOpenModal = true;
+      modalSet.add(ov);
     }
   }
 
@@ -220,6 +245,16 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     let cur = el;
     while (cur && cur.nodeType === 1) {
       if (modalSet.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isModalOccluderFor(el, hit) {
+    if (isExplicitModalNode(hit)) return true;
+    let cur = hit;
+    while (cur && cur.nodeType === 1) {
+      if (modalSet.has(cur) && !cur.contains(el)) return true;
       cur = cur.parentElement;
     }
     return false;
@@ -319,7 +354,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         if (hit) {
           hitTopIsRelated = (hit === el || el.contains(hit) || hit.contains(el));
           hitTopSelector = cssPath(hit);
-          hitTopIsModal = ancestorInModal(hit) || isModalNode(hit);
+          hitTopIsModal = isModalOccluderFor(el, hit);
           if (idxMap.has(hit)) hitTopIdx = idxMap.get(hit);
         }
       }
@@ -479,6 +514,56 @@ fn is_clip_overflow(val: str) -> bool {
     val == "hidden" || val == "clip"
 }
 
+fn is_button_elem(e: GeomElem) -> bool {
+    e.tag == "button" || e.role == "button"
+}
+
+fn is_input_elem(e: GeomElem) -> bool {
+    e.tag == "input" || e.tag == "textarea"
+}
+
+fn check_button_adorns_input(btn: GeomElem, inp: GeomElem) -> bool {
+    if inp.w <= 0.0 || inp.h <= 0.0 || btn.w <= 0.0 || btn.h <= 0.0 {
+        return false
+    }
+    // Button must be smaller than the input and NOT occluded (on top by design)
+    if btn.w > inp.w * 0.5 || btn.h > inp.h + 4.0 {
+        return false
+    }
+    if !btn.hit_top_is_related {
+        return false
+    }
+    // Positioned inside/aligned with the input bounds (within 4px tolerance)
+    let inside_y = btn.y >= inp.y - 4.0 && (btn.y + btn.h) <= (inp.y + inp.h + 4.0)
+    let inside_x = btn.x >= inp.x - 4.0 && (btn.x + btn.w) <= (inp.x + inp.w + 4.0)
+    if !inside_x || !inside_y {
+        return false
+    }
+    // Positioned at the leading or trailing edge of the input
+    let at_leading = btn.x <= inp.x + inp.w * 0.35
+    let at_trailing = (btn.x + btn.w) >= inp.x + inp.w * 0.65
+    at_leading || at_trailing
+}
+
+pub fn is_input_adornment_pair(a: GeomElem, b: GeomElem) -> bool {
+    if is_button_elem(a) && is_input_elem(b) {
+        return check_button_adorns_input(a, b)
+    }
+    if is_button_elem(b) && is_input_elem(a) {
+        return check_button_adorns_input(b, a)
+    }
+    false
+}
+
+fn is_full_viewport_fixed_overlay(el: GeomElem, vw: f64, vh: f64) -> bool {
+    !el.hidden
+        && el.position == "fixed"
+        && vw > 0.0
+        && vh > 0.0
+        && el.w >= vw * 0.9
+        && el.h >= vh * 0.9
+}
+
 fn aabb_overlap_dims(a: GeomElem, b: GeomElem) -> (f64, f64) {
     let ax2 = a.x + a.w
     let ay2 = a.y + a.h
@@ -537,13 +622,60 @@ pub fn classify_geometry_bugs(
     let elems = snap.elements
     let n = elems.len()
 
+    // Identify full-viewport position:fixed overlays (>=90% vw & >=90% vh) as modal backdrops
+    let fixed_overlay_idxs: Vec<i64> = Vec.new()
+    let oi: u64 = 0u64
+    while oi < n {
+        let cand = elems[oi]
+        if is_full_viewport_fixed_overlay(cand, snap.vw, snap.vh) {
+            // Check whether there is any element outside this fixed overlay
+            let has_outside = false
+            let oj: u64 = 0u64
+            while oj < n {
+                if oj != oi && !elems[oj].hidden {
+                    let other = elems[oj]
+                    let related = is_ancestor_of(elems, cand.idx, other.idx)
+                        || is_ancestor_of(elems, other.idx, cand.idx)
+                    if !related {
+                        has_outside = true
+                        break
+                    }
+                }
+                oj = oj + 1u64
+            }
+            if has_outside || cand.is_modal_or_backdrop {
+                fixed_overlay_idxs.push(cand.idx)
+            }
+        }
+        oi = oi + 1u64
+    }
+
+    let eff_has_open_modal = snap.has_open_modal || !fixed_overlay_idxs.is_empty()
+    let eff_in_modal: Vec<bool> = Vec.filled(n, false)
+    let mi: u64 = 0u64
+    while mi < n {
+        let el = elems[mi]
+        let inside_ov = el.in_modal || el.is_modal_or_backdrop
+        if !inside_ov {
+            for ov_idx in fixed_overlay_idxs {
+                if el.idx == ov_idx || is_ancestor_of(elems, ov_idx, el.idx) {
+                    inside_ov = true
+                    break
+                }
+            }
+        }
+        eff_in_modal[mi] = inside_ov
+        mi = mi + 1u64
+    }
+
     // Track which elements have overflowing descendants so we report leaf/offending elements cleanly
     let has_overflow_child: Vec<bool> = Vec.filled(n, false)
     let i: u64 = 0u64
     while i < n {
         let el = elems[i]
         let is_scroller = is_scroll_overflow(el.overflow_x)
-        if !el.hidden && !el.in_scroll_container && !is_scroller && !el.is_modal_or_backdrop && el.w > 0.0 && el.h > 0.0 {
+        let is_backdrop = el.is_modal_or_backdrop || is_full_viewport_fixed_overlay(el, snap.vw, snap.vh)
+        if !el.hidden && !el.in_scroll_container && !is_scroller && !is_backdrop && el.w > 0.0 && el.h > 0.0 {
             let right = el.x + el.w
             if right > snap.vw + 1.0 || el.x < -1.0 {
                 let p = el.parent_idx
@@ -640,7 +772,8 @@ pub fn classify_geometry_bugs(
 
         // 4. HORIZONTAL_OVERFLOW (element extends beyond viewport width, excluding intentional overflow-x: auto|scroll containers)
         let is_scroller = is_scroll_overflow(el.overflow_x)
-        if !el.in_scroll_container && !is_scroller && !el.is_modal_or_backdrop && el.w > 0.0 && el.h > 0.0 && !has_overflow_child[idx] {
+        let is_backdrop = el.is_modal_or_backdrop || is_full_viewport_fixed_overlay(el, snap.vw, snap.vh)
+        if !el.in_scroll_container && !is_scroller && !is_backdrop && el.w > 0.0 && el.h > 0.0 && !has_overflow_child[idx] {
             let right = el.x + el.w
             if right > snap.vw + 1.0 || el.x < -1.0 {
                 reported_horizontal = true
@@ -663,7 +796,18 @@ pub fn classify_geometry_bugs(
 
         // 5. OCCLUDED (interactive element center point covered by unrelated non-modal element)
         if el.is_interactive && el.w > 0.0 && el.h > 0.0 && !el.hit_top_is_related && !el.hit_top_selector.is_empty() {
-            let exempt_modal = el.hit_top_is_modal || (snap.has_open_modal && !el.in_modal)
+            let hit_is_fixed_backdrop = false
+            if el.hit_top_idx >= 0i64 {
+                for ov_idx in fixed_overlay_idxs {
+                    let el_inside = el.idx == ov_idx || is_ancestor_of(elems, ov_idx, el.idx)
+                    let hit_inside = el.hit_top_idx == ov_idx || is_ancestor_of(elems, ov_idx, el.hit_top_idx)
+                    if !el_inside && hit_inside {
+                        hit_is_fixed_backdrop = true
+                        break
+                    }
+                }
+            }
+            let exempt_modal = el.hit_top_is_modal || hit_is_fixed_backdrop || (eff_has_open_modal && !eff_in_modal[idx])
             if !exempt_modal {
                 // Only flag occlusion if the occluding element is not just another interactive sibling (those are caught by OVERLAP)
                 let occluder_is_interactive = if el.hit_top_idx >= 0i64 && el.hit_top_idx.to_u64() < n {
@@ -724,13 +868,18 @@ pub fn classify_geometry_bugs(
                 b_idx = b_idx + 1u64
                 continue
             }
-            // Skip modal vs background (intentional modal dialog)
-            if snap.has_open_modal && a.in_modal != b.in_modal {
+            // Skip modal vs background (intentional modal dialog or full-viewport fixed overlay)
+            if eff_has_open_modal && eff_in_modal[a_idx] != eff_in_modal[b_idx] {
                 b_idx = b_idx + 1u64
                 continue
             }
             // Skip ancestor-descendant pairs
             if is_ancestor_of(elems, a.idx, b.idx) || is_ancestor_of(elems, b.idx, a.idx) {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            // Skip legitimate input-adornment buttons (e.g. password "Show" toggle, clear "x", search icon)
+            if is_input_adornment_pair(a, b) {
                 b_idx = b_idx + 1u64
                 continue
             }
@@ -962,4 +1111,78 @@ test "geometry modal exemption, occlusion, broken image, zero size, and runtime 
     assert sum.js_exception == 1u64
     assert sum.http_error == 1u64
     assert sum.network_failed == 1u64
+}
+
+test "input-adornment exemption and full-viewport fixed auth-gate overlay exemption" {
+    // 1. Password input with trailing "Show" button (on top, not occluded) -> 0 OVERLAP false positives!
+    let pw_input = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "input", role: "", selector: "#pw", label: "Password",
+        x: 20.0, y: 100.0, w: 260.0, h: 40.0, scroll_w: 260.0, scroll_h: 40.0, client_w: 260.0, client_h: 40.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: false, hit_top_idx: 0i64, hit_top_selector: "#pw",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let show_btn = GeomElem {
+        idx: 1i64, parent_idx: -1i64, tag: "button", role: "", selector: "#show-pw", label: "Show",
+        x: 226.0, y: 106.0, w: 48.0, h: 28.0, scroll_w: 48.0, scroll_h: 28.0, client_w: 48.0, client_h: 28.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "absolute", z_index: 2i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 1i64, hit_top_selector: "#show-pw",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    // Real sibling button-vs-button overlap MUST still be caught
+    let btn_a = GeomElem {
+        idx: 2i64, parent_idx: -1i64, tag: "button", role: "", selector: "#real-a", label: "Save",
+        x: 20.0, y: 180.0, w: 90.0, h: 36.0, scroll_w: 90.0, scroll_h: 36.0, client_w: 90.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 2i64, hit_top_selector: "#real-a",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let btn_b = GeomElem {
+        idx: 3i64, parent_idx: -1i64, tag: "button", role: "", selector: "#real-b", label: "Cancel",
+        x: 80.0, y: 180.0, w: 90.0, h: 36.0, scroll_w: 90.0, scroll_h: 36.0, client_w: 90.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 3i64, hit_top_selector: "#real-b",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let adorn_snap = GeomSnapshot {
+        url: "http://127.0.0.1/login", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
+        raw_dom_bytes: 800u64, has_open_modal: false, elements: [pw_input, show_btn, btn_a, btn_b],
+    }
+    let adorn_bugs = classify_geometry_bugs(adorn_snap, "iphone15", Vec.new(), Vec.new())
+    assert adorn_bugs.len() == 1u64
+    assert adorn_bugs[0].kind == "OVERLAP" && adorn_bugs[0].selector.contains("#real-a")
+
+    // 2. Full-viewport position:fixed overlay without role=dialog exempts dimmed background buttons
+    let bg_btn = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#dimmed-bg", label: "Menu",
+        x: 20.0, y: 20.0, w: 80.0, h: 36.0, scroll_w: 80.0, scroll_h: 36.0, client_w: 80.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 1i64, hit_top_selector: "#auth-screen",
+        hit_top_is_modal: false, hit_top_is_related: false,
+    }
+    let fixed_gate = GeomElem {
+        idx: 1i64, parent_idx: -1i64, tag: "div", role: "", selector: "#auth-screen", label: "Sign In",
+        x: 0.0, y: 0.0, w: 390.0, h: 844.0, scroll_w: 390.0, scroll_h: 844.0, client_w: 390.0, client_h: 844.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 50i64,
+        is_interactive: false, is_text_control: false, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let gate_snap = GeomSnapshot {
+        url: "http://127.0.0.1/gate", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
+        raw_dom_bytes: 900u64, has_open_modal: false, elements: [bg_btn, fixed_gate],
+    }
+    let gate_bugs = classify_geometry_bugs(gate_snap, "iphone15", Vec.new(), Vec.new())
+    assert gate_bugs.is_empty()
 }

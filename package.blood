@@ -2,4 +2,10 @@ Package {
     name: "bview"
     version: "0.1.0"
     entry: "bview.main"
+    deps: [
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    grants: [
+        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
+    ]
 }

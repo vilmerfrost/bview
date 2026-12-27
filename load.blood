@@ -172,6 +172,7 @@ pub struct LoadOptions {
     pub max_error_pct: u64,
     pub confirm_remote: bool,
     pub timeout_ms: u64,
+    pub ignore_status: str = "401",
 }
 
 pub fn default_load_options(url: str) -> LoadOptions {
@@ -183,7 +184,49 @@ pub fn default_load_options(url: str) -> LoadOptions {
         max_error_pct: 15u64,
         confirm_remote: false,
         timeout_ms: 3000u64,
+        ignore_status: "401",
     }
+}
+
+pub fn parse_ignore_statuses(csv: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let trimmed = ascii_lower(csv.trim())
+    if trimmed.is_empty() || trimmed == "none" {
+        return out
+    }
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            let code_opt: Option<u64> = try { std.num.parse_u64(p)? }
+            if code_opt is .Some(code) {
+                if code >= 100u64 && code <= 599u64 {
+                    out.push(code)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn is_ignored_status(code: u64, ignored: Vec<u64>) -> bool {
+    for c in ignored {
+        if c == code {
+            return true
+        }
+    }
+    false
+}
+
+fn is_ignored_console_status_err(text: str, ignored: Vec<u64>) -> bool {
+    if !text.contains("Failed to load resource: the server responded with a status of") {
+        return false
+    }
+    for code in ignored {
+        if text.contains("status of ${code}") {
+            return true
+        }
+    }
+    false
 }
 
 @derive(std.Json)
@@ -220,6 +263,7 @@ struct WorkerOutcome {
     c3xx: u64,
     c4xx: u64,
     c5xx: u64,
+    bad_5xx: u64,
     timeouts: u64,
     net_errs: u64,
     console_errs: u64,
@@ -361,6 +405,251 @@ fn single_http_get(
     (status, false, false, dt)
 }
 
+priv fn poll_borrowed_fd(
+    bfd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Poll } {
+    let poller_res = try { std.sys.Poll.open()? }
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => return false,
+    }
+    defer {
+        match try { std.sys.Poll.close(mut poller)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, bfd, std.sys.Token { raw: 1u64 }, interest)?
+    }
+    if reg.is_err() {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let timeout_ns: u64 = timeout_ms * 1000000u64
+    let ready: u64 = match try { std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? } {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    ready > 0u64
+}
+
+fn random_seed_32() -> [u8; 32] needs { std.sys.Random } {
+    let seed: [u8; 32] = [0u8; 32]
+    let bytes: Vec<u8> = match try { std.sys.Random.bytes(32u64)? } {
+        .Ok(v) => v,
+        .Err(_) => return seed,
+    }
+    let i: u64 = 0u64
+    while i < 32u64 && i < bytes.len() {
+        seed[i] = bytes[i]
+        i = i + 1u64
+    }
+    seed
+}
+
+fn drive_tls_handshake(
+    move hs: tls.io.Handshake,
+    deadline_ns: u64,
+) -> Result<tls.io.Stream, bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            tls.io.Handshake.close(move hs)
+            return .Err(true)
+        }
+        match try { tls.io.Handshake.drive(move hs, now_ns / 1000000u64)? } {
+            .Ok(tls.io.Drive.Open { stream }) => {
+                return .Ok(move stream)
+            },
+            .Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                hs = move next_hs
+                let cur_ns = std.sys.Clock.now()
+                if cur_ns >= deadline_ns {
+                    tls.io.Handshake.close(move hs)
+                    return .Err(true)
+                }
+                let rem_ms = (deadline_ns - cur_ns) / 1000000u64 + 1u64
+                let interest = if hs.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ready = poll_borrowed_fd(hs.borrow_fd(), interest, rem_ms)
+                if !ready {
+                    tls.io.Handshake.close(move hs)
+                    return .Err(true)
+                }
+            },
+            .Err(e) => {
+                return .Err(e == tls.io.HandshakeError.Timeout)
+            },
+        }
+    }
+    tls.io.Handshake.close(move hs)
+    .Err(true)
+}
+
+// Execute a single pure-Blood HTTPS/1.1 GET request over TLS 1.3; returns (status_code, timed_out, io_error, latency_us)
+fn single_https_get(
+    addr: std.sys.SocketAddr,
+    tls_client: tls.Client,
+    req_bytes: [u8],
+    timeout_ms: u64,
+) -> (u64, bool, bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t0 = std.sys.Clock.now()
+    let deadline_ns = t0 + timeout_ms * 1000000u64
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64() + 1i64,
+        nsec: 0i64,
+    }
+    let fd_res = try { std.sys.Net.connect(addr, .Some(ts))? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            let timed = std.sys.Clock.now() >= deadline_ns
+            return (0u64, timed, !timed, dt)
+        },
+    }
+    let nb_res = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if nb_res.is_err() {
+        std.sys.Net.close_quiet(move fd)
+        let dt = (std.sys.Clock.now() - t0) / 1000u64
+        return (0u64, false, true, dt)
+    }
+
+    let seed = random_seed_32()
+    let now_wall = std.sys.Clock.wall()
+    let hs = tls.io.Handshake.from_client(tls_client, move fd, seed, now_wall, t0 / 1000000u64, timeout_ms)
+    let stream = match drive_tls_handshake(move hs, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(hs_timed_out) => {
+            let dt = (std.sys.Clock.now() - t0) / 1000u64
+            return (0u64, hs_timed_out, !hs_timed_out, dt)
+        },
+    }
+
+    let timed_out = false
+    // Write HTTP request plaintext over TLS stream
+    let sent: u64 = 0u64
+    let req_len = req_bytes.len()
+    let write_failed = false
+    while sent < req_len {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(req_len - sent)
+        let k: u64 = sent
+        while k < req_len {
+            chunk.push_byte(req_bytes[k])
+            k = k + 1u64
+        }
+        let (s2, flow) = tls.io.Stream.write(move stream, chunk.view_of())
+        stream = move s2
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                sent = sent + n
+            },
+            tls.io.Flow.Blocked => {
+                let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1000000u64 + 1u64
+                if !poll_borrowed_fd(stream.borrow_fd(), std.sys.Interest.of(.Writable), rem_ms) {
+                    timed_out = true
+                    break
+                }
+            },
+            tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => {
+                write_failed = true
+                break
+            },
+        }
+    }
+
+    // Flush any queued TLS ciphertext
+    while !timed_out && !write_failed && stream.wants_write() {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        match stream.flush() {
+            tls.io.Flush.Done => break,
+            tls.io.Flush.Pending => {
+                let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1000000u64 + 1u64
+                if !poll_borrowed_fd(stream.borrow_fd(), std.sys.Interest.of(.Writable), rem_ms) {
+                    timed_out = true
+                    break
+                }
+            },
+            tls.io.Flush.Failed { .. } => {
+                write_failed = true
+                break
+            },
+        }
+    }
+
+    if timed_out || write_failed {
+        tls.io.Stream.close(move stream)
+        let dt = (std.sys.Clock.now() - t0) / 1000u64
+        return (0u64, timed_out, !timed_out, dt)
+    }
+
+    // Read HTTP response over TLS stream
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let status: u64 = 0u64
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let (s2, flow) = tls.io.Stream.read(move stream, mut rx)
+        stream = move s2
+        if status == 0u64 && rx.len() >= 12u64 {
+            status = parse_http_status_code(rx.view_of())
+        }
+        match flow {
+            tls.io.Flow.Moved { .. } => {
+                if rx.len() > 65536u64 && status > 0u64 {
+                    rx.clear()
+                }
+            },
+            tls.io.Flow.Blocked => {
+                let cur_ns = std.sys.Clock.now()
+                if cur_ns >= deadline_ns {
+                    timed_out = true
+                    break
+                }
+                let rem_ms = (deadline_ns - cur_ns) / 1000000u64 + 1u64
+                let interest = if stream.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if !poll_borrowed_fd(stream.borrow_fd(), interest, rem_ms) {
+                    timed_out = true
+                    break
+                }
+            },
+            tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break,
+        }
+    }
+
+    tls.io.Stream.close(move stream)
+    let dt = (std.sys.Clock.now() - t0) / 1000u64
+    if timed_out && status == 0u64 {
+        return (0u64, true, false, dt)
+    }
+    if status == 0u64 {
+        return (0u64, false, true, dt)
+    }
+    (status, false, false, dt)
+}
+
 fn round2(v: f64) -> f64 {
     ((v * 100.0).to_i64().to_f64()) / 100.0
 }
@@ -405,6 +694,7 @@ fn finalize_load_report(
     let c3xx: u64 = 0u64
     let c4xx: u64 = 0u64
     let c5xx: u64 = 0u64
+    let bad_5xx: u64 = 0u64
     let timeouts: u64 = 0u64
     let net_errs: u64 = 0u64
     let console_errs: u64 = 0u64
@@ -415,6 +705,7 @@ fn finalize_load_report(
         c3xx = c3xx + o.c3xx
         c4xx = c4xx + o.c4xx
         c5xx = c5xx + o.c5xx
+        bad_5xx = bad_5xx + o.bad_5xx
         timeouts = timeouts + o.timeouts
         net_errs = net_errs + o.net_errs
         console_errs = console_errs + o.console_errs
@@ -437,7 +728,7 @@ fn finalize_load_report(
 
     let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
     let rps = round2((total_requests.to_f64() * 1000.0) / eff_ms.to_f64())
-    let bad_total = c5xx + timeouts + net_errs
+    let bad_total = bad_5xx + timeouts + net_errs
     let err_pct = if total_requests > 0u64 {
         round2((bad_total.to_f64() * 100.0) / total_requests.to_f64())
     } else {
@@ -472,84 +763,197 @@ fn finalize_load_report(
     }
 }
 
+pub fn build_http_request_bytes(parsed: ParsedHttpUrl) -> Vec<u8> {
+    let default_port = (parsed.scheme == "http" && parsed.port == 80u16)
+        || (parsed.scheme == "https" && parsed.port == 443u16)
+    let host_hdr = if default_port {
+        parsed.host.clone()
+    } else {
+        "${parsed.host}:${parsed.port}"
+    }
+    let req_str = "GET ${parsed.path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: bview-load/0.1\r\nConnection: close\r\n\r\n"
+    std.bytes.of_str(req_str)
+}
+
+pub fn build_tls_client_for_host(host: str) -> tls.Client needs { std.sys.TlsRoots } fails { BviewError } {
+    let clean_host = if host.starts_with("[") && host.ends_with("]") {
+        str_slice_copy(host, 1u64, host.len() - 1u64)
+    } else {
+        host.clone()
+    }
+    let server_name = try {
+        tls.ServerName.parse(clean_host)?
+    } catch {
+        _ => fail berr("tls_server_name", "invalid TLS server name: ${clean_host}")
+    }
+    let roots = try {
+        tls.TrustStore.system()?
+    } catch {
+        _ => fail berr("tls_roots", "failed to load system TLS root certificates")
+    }
+    let cfg = tls.ClientConfig {
+        server_name,
+        roots,
+        alpn: ["http/1.1"],
+    }
+    tls.Client.from_config(move cfg)
+}
+
 pub fn run_load_http(
     opts: LoadOptions,
-) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { BviewError } {
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let parsed = enforce_load_safety(opts.url, opts.confirm_remote)?
-    if parsed.scheme == "https" {
-        fail berr("https_http_mode", "pure-Blood --mode http currently supports http:// targets; use --mode browser for https://")
-    }
+    let use_tls = parsed.scheme == "https"
     let addr = resolve_target_addr(parsed)?
     let users = if opts.users == 0u64 { 1u64 } else { opts.users }
-    let req_str = "GET ${parsed.path} HTTP/1.1\r\nHost: ${parsed.host}:${parsed.port}\r\nUser-Agent: bview-load/0.1\r\nConnection: close\r\n\r\n"
-    let req_vec = std.bytes.of_str(req_str)
+    let req_vec = build_http_request_bytes(parsed)
+    let ignored = parse_ignore_statuses(opts.ignore_status)
 
     let total_atom = std.sync.Atomic.new(0u64)
     let bad_atom = std.sync.Atomic.new(0u64)
     let tripped_atom = std.sync.Atomic.new(false)
 
-    let timer = std.time.Timer.start()
-    let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
     let timeout_ms = if opts.timeout_ms == 0u64 { 3000u64 } else { opts.timeout_ms }
     let max_err = opts.max_error_pct
 
-    let outcomes: Vec<WorkerOutcome> = std.tasks.for_n_bounded(users, users, { _uid =>
-        let lats: Vec<u64> = Vec.new()
-        let c2: u64 = 0u64
-        let c3: u64 = 0u64
-        let c4: u64 = 0u64
-        let c5: u64 = 0u64
-        let to: u64 = 0u64
-        let ne: u64 = 0u64
+    let outcomes: Vec<WorkerOutcome> = Vec.new()
+    let elapsed: u64 = 0u64
 
-        while !tripped_atom.load(std.sync.Ordering.Acquire) {
-            if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
-                break
-            }
-            let (status, timed, io_err, dt_us) = single_http_get(addr, req_vec.view_of(), timeout_ms)
-            lats.push(dt_us)
-            let is_bad = false
-            if timed {
-                to = to + 1u64
-                is_bad = true
-            } else if io_err {
-                ne = ne + 1u64
-                is_bad = true
-            } else if status >= 200u64 && status < 300u64 {
-                c2 = c2 + 1u64
-            } else if status >= 300u64 && status < 400u64 {
-                c3 = c3 + 1u64
-            } else if status >= 400u64 && status < 500u64 {
-                c4 = c4 + 1u64
-            } else if status >= 500u64 {
-                c5 = c5 + 1u64
-                is_bad = true
-            } else {
-                ne = ne + 1u64
-                is_bad = true
-            }
-            if check_and_trip_breaker(total_atom, bad_atom, tripped_atom, is_bad, max_err) {
-                break
-            }
-            if std.sys.Clock.now() >= deadline_ns {
-                break
-            }
-        }
+    if use_tls {
+        let tls_client = build_tls_client_for_host(parsed.host)?
+        defer tls.Client.close(move tls_client)
 
-        WorkerOutcome {
-            latencies_us: move lats,
-            c2xx: c2,
-            c3xx: c3,
-            c4xx: c4,
-            c5xx: c5,
-            timeouts: to,
-            net_errs: ne,
-            console_errs: 0u64,
-            js_excs: 0u64,
-        }
-    })
+        let timer = std.time.Timer.start()
+        let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
 
-    let elapsed = timer.elapsed_ms()
+        outcomes = std.tasks.for_n_bounded(users, users, { _uid =>
+            let lats: Vec<u64> = Vec.new()
+            let c2: u64 = 0u64
+            let c3: u64 = 0u64
+            let c4: u64 = 0u64
+            let c5: u64 = 0u64
+            let b5: u64 = 0u64
+            let to: u64 = 0u64
+            let ne: u64 = 0u64
+
+            while !tripped_atom.load(std.sync.Ordering.Acquire) {
+                if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
+                    break
+                }
+                let (status, timed, io_err, dt_us) = single_https_get(addr, tls_client, req_vec.view_of(), timeout_ms)
+                lats.push(dt_us)
+                let is_bad = false
+                if timed {
+                    to = to + 1u64
+                    is_bad = true
+                } else if io_err {
+                    ne = ne + 1u64
+                    is_bad = true
+                } else if status >= 200u64 && status < 300u64 {
+                    c2 = c2 + 1u64
+                } else if status >= 300u64 && status < 400u64 {
+                    c3 = c3 + 1u64
+                } else if status >= 400u64 && status < 500u64 {
+                    c4 = c4 + 1u64
+                } else if status >= 500u64 {
+                    c5 = c5 + 1u64
+                    if !is_ignored_status(status, ignored) {
+                        b5 = b5 + 1u64
+                        is_bad = true
+                    }
+                } else {
+                    ne = ne + 1u64
+                    is_bad = true
+                }
+                if check_and_trip_breaker(total_atom, bad_atom, tripped_atom, is_bad, max_err) {
+                    break
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    break
+                }
+            }
+
+            WorkerOutcome {
+                latencies_us: move lats,
+                c2xx: c2,
+                c3xx: c3,
+                c4xx: c4,
+                c5xx: c5,
+                bad_5xx: b5,
+                timeouts: to,
+                net_errs: ne,
+                console_errs: 0u64,
+                js_excs: 0u64,
+            }
+        })
+        elapsed = timer.elapsed_ms()
+    } else {
+        let timer = std.time.Timer.start()
+        let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
+
+        outcomes = std.tasks.for_n_bounded(users, users, { _uid =>
+            let lats: Vec<u64> = Vec.new()
+            let c2: u64 = 0u64
+            let c3: u64 = 0u64
+            let c4: u64 = 0u64
+            let c5: u64 = 0u64
+            let b5: u64 = 0u64
+            let to: u64 = 0u64
+            let ne: u64 = 0u64
+
+            while !tripped_atom.load(std.sync.Ordering.Acquire) {
+                if std.sys.Clock.now() >= deadline_ns && (c2 + c3 + c4 + c5 + to + ne) > 0u64 {
+                    break
+                }
+                let (status, timed, io_err, dt_us) = single_http_get(addr, req_vec.view_of(), timeout_ms)
+                lats.push(dt_us)
+                let is_bad = false
+                if timed {
+                    to = to + 1u64
+                    is_bad = true
+                } else if io_err {
+                    ne = ne + 1u64
+                    is_bad = true
+                } else if status >= 200u64 && status < 300u64 {
+                    c2 = c2 + 1u64
+                } else if status >= 300u64 && status < 400u64 {
+                    c3 = c3 + 1u64
+                } else if status >= 400u64 && status < 500u64 {
+                    c4 = c4 + 1u64
+                } else if status >= 500u64 {
+                    c5 = c5 + 1u64
+                    if !is_ignored_status(status, ignored) {
+                        b5 = b5 + 1u64
+                        is_bad = true
+                    }
+                } else {
+                    ne = ne + 1u64
+                    is_bad = true
+                }
+                if check_and_trip_breaker(total_atom, bad_atom, tripped_atom, is_bad, max_err) {
+                    break
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    break
+                }
+            }
+
+            WorkerOutcome {
+                latencies_us: move lats,
+                c2xx: c2,
+                c3xx: c3,
+                c4xx: c4,
+                c5xx: c5,
+                bad_5xx: b5,
+                timeouts: to,
+                net_errs: ne,
+                console_errs: 0u64,
+                js_excs: 0u64,
+            }
+        })
+        elapsed = timer.elapsed_ms()
+    }
+
     let tripped = tripped_atom.load(std.sync.Ordering.Acquire)
     finalize_load_report(opts, move outcomes, elapsed, tripped)
 }
@@ -563,6 +967,7 @@ pub fn run_load_browser(
     let timeout_ms = if opts.timeout_ms == 0u64 { 8000u64 } else { opts.timeout_ms }
     let max_err = opts.max_error_pct
     let target_url = opts.url.clone()
+    let ignored = parse_ignore_statuses(opts.ignore_status)
 
     let total_atom = std.sync.Atomic.new(0u64)
     let bad_atom = std.sync.Atomic.new(0u64)
@@ -577,6 +982,7 @@ pub fn run_load_browser(
         let c3: u64 = 0u64
         let c4: u64 = 0u64
         let c5: u64 = 0u64
+        let b5: u64 = 0u64
         let to: u64 = 0u64
         let ne: u64 = 0u64
         let con_err: u64 = 0u64
@@ -609,9 +1015,22 @@ pub fn run_load_browser(
                                         if ne_item.resource_type == "Document" && !saw_doc {
                                             doc_status = ne_item.status
                                             saw_doc = true
+                                            continue
                                         }
                                         if !ne_item.ok {
-                                            ne = ne + 1u64
+                                            if ne_item.status >= 400i64 && ne_item.status < 500i64 {
+                                                // Separate 4xx (such as expected 401 auth probes) from fatal transport/5xx errors
+                                                c4 = c4 + 1u64
+                                            } else if ne_item.status >= 500i64 {
+                                                c5 = c5 + 1u64
+                                                if !is_ignored_status(ne_item.status.to_u64(), ignored) {
+                                                    b5 = b5 + 1u64
+                                                    is_bad = true
+                                                }
+                                            } else {
+                                                ne = ne + 1u64
+                                                is_bad = true
+                                            }
                                         }
                                     }
                                     let con_list = client.get_console(sess.cdp_session_id)
@@ -619,11 +1038,19 @@ pub fn run_load_browser(
                                         if ce.is_exception {
                                             js_exc = js_exc + 1u64
                                         } else if ce.level == "error" {
-                                            con_err = con_err + 1u64
+                                            if !is_ignored_console_status_err(ce.text, ignored) {
+                                                con_err = con_err + 1u64
+                                            }
                                         }
                                     }
-                                    if doc_status >= 500i64 || doc_status == 0i64 {
+                                    if doc_status >= 500i64 {
                                         c5 = c5 + 1u64
+                                        if !is_ignored_status(doc_status.to_u64(), ignored) {
+                                            b5 = b5 + 1u64
+                                            is_bad = true
+                                        }
+                                    } else if doc_status == 0i64 {
+                                        ne = ne + 1u64
                                         is_bad = true
                                     } else if doc_status >= 400i64 {
                                         c4 = c4 + 1u64
@@ -666,6 +1093,7 @@ pub fn run_load_browser(
             c3xx: c3,
             c4xx: c4,
             c5xx: c5,
+            bad_5xx: b5,
             timeouts: to,
             net_errs: ne,
             console_errs: con_err,
@@ -678,7 +1106,7 @@ pub fn run_load_browser(
     finalize_load_report(opts, move outcomes, elapsed, tripped)
 }
 
-test "load safety guardrails and URL parser" {
+test "load safety guardrails, ignore-status, and HTTPS TLS builder" {
     provide { std.sys.Host } {
         let p1 = parse_http_url("http://127.0.0.1:8080/health?ok=1")?
         assert p1.host == "127.0.0.1" && p1.port == 8080u16 && p1.path == "/health?ok=1"
@@ -693,10 +1121,24 @@ test "load safety guardrails and URL parser" {
 
         // Allowed with --confirm-remote
         let allowed = enforce_load_safety("https://example.com/api", true)?
-        assert allowed.host == "example.com" && allowed.port == 443u16
+        assert allowed.scheme == "https" && allowed.host == "example.com" && allowed.port == 443u16
+        let req_https = std.text.from_utf8_lossy(build_http_request_bytes(allowed).view_of())
+        assert req_https.contains("Host: example.com\r\n") && !req_https.contains(":443")
 
         // Loopback allowed by default
         let local_ok = enforce_load_safety("http://localhost:3000/", false)?
         assert local_ok.host == "localhost" && local_ok.port == 3000u16
+
+        // Ignore-status CSV parser
+        let ign = parse_ignore_statuses("401, 403")
+        assert ign.len() == 2u64
+        assert is_ignored_status(401u64, ign) && is_ignored_status(403u64, ign) && !is_ignored_status(500u64, ign)
+        assert parse_ignore_statuses("none").is_empty()
+        assert is_ignored_console_status_err("Failed to load resource: the server responded with a status of 401 ()", ign)
+        assert !is_ignored_console_status_err("Failed to load resource: the server responded with a status of 500 ()", ign)
+
+        // Pure-Blood TLS client builder initializes system trust roots cleanly
+        let tls_c = build_tls_client_for_host("example.com")?
+        tls.Client.close(move tls_c)
     }
 }

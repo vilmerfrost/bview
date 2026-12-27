@@ -280,7 +280,7 @@ fn run_op_read(op_bin: str, secret_ref: str) -> std.bytes.Bytes needs { std.sys.
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 15000u64 * 1000000u64,
+        timeout_ns: 30000u64 * 1000000u64,
     }
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => fail berr("op_exec", "failed executing 1Password CLI (op)")
@@ -314,14 +314,14 @@ fn fetch_op_credentials(op_bin: str, op_item: str) -> (std.bytes.Bytes, std.byte
         return (move user_buf, move pass_buf)
     }
 
-    // Item name/ID fallback: `op item get <item> --format json`
+    // Item name/ID fallback: `op item get <item> --format json --reveal`
     let cmd = std.sys.Command {
         program: op_bin.clone(),
-        args: ["item", "get", op_item.clone(), "--format", "json"],
+        args: ["item", "get", op_item.clone(), "--format", "json", "--reveal"],
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 15000u64 * 1000000u64,
+        timeout_ns: 30000u64 * 1000000u64,
     }
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => fail berr("op_exec", "failed executing 1Password CLI (op item get)")
@@ -352,7 +352,7 @@ fn fetch_op_credentials(op_bin: str, op_item: str) -> (std.bytes.Bytes, std.byte
             let fid = ascii_lower(cur_str_or(el, "id", ""))
             let label = ascii_lower(cur_str_or(el, "label", ""))
             let fval = cur_str_or(el, "value", "")
-            if (purpose == "username" || fid == "username" || label == "username") && user_buf.is_empty() {
+            if (purpose == "username" || fid == "username" || label == "username" || label == "email") && user_buf.is_empty() {
                 user_buf.push_str(fval)
             } else if (purpose == "password" || fid == "password" || label == "password") && pass_buf.is_empty() {
                 pass_buf.push_str(fval)

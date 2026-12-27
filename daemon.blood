@@ -143,7 +143,7 @@ fn handle_daemon_request(
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
-        let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+        let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
         let out = match nav_res {
             .Ok(_) => {
                 let info = SessionInfo {
@@ -172,7 +172,7 @@ fn handle_daemon_request(
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
         if !req.url.is_empty() {
-            let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+            let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
             if nav_res is .Err(e) {
                 sessions.insert(sess.session_id.clone(), move sess)
                 return (daemon_err(e.code, e.message), false)
@@ -196,7 +196,7 @@ fn handle_daemon_request(
                 .Err(e) => return (daemon_err(e.code, e.message), false),
             }
             let chk_res = try {
-                run_check_multi_viewport_annotated(st.ws_url, req.url, vps, timeout, req.annotate_path)?
+                run_check_multi_viewport_settled(st.ws_url, req.url, vps, timeout, req.settle_ms, req.annotate_path)?
             }
             return match move chk_res {
                 .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
@@ -210,7 +210,7 @@ fn handle_daemon_request(
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
         if !req.url.is_empty() {
-            let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+            let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
             if nav_res is .Err(e) {
                 sessions.insert(sess.session_id.clone(), move sess)
                 return (daemon_err(e.code, e.message), false)
@@ -313,9 +313,15 @@ fn handle_daemon_request(
         }
         match vp_err {
             .Some(e) => daemon_err(e.code, e.message),
-            .None => match try { session_screenshot(mut client, mut sess, req.out_path)? } {
-                .Ok(nbytes) => daemon_ok("{\"saved\":true,\"path\":${json_quote(req.out_path)},\"bytes\":${nbytes}}"),
-                .Err(e) => daemon_err(e.code, e.message),
+            .None => {
+                match try { wait_for_page_settle(mut client, sess.cdp_session_id, req.settle_ms)? } {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                match try { session_screenshot(mut client, mut sess, req.out_path)? } {
+                    .Ok(nbytes) => daemon_ok("{\"saved\":true,\"path\":${json_quote(req.out_path)},\"bytes\":${nbytes}}"),
+                    .Err(e) => daemon_err(e.code, e.message),
+                }
             },
         }
     } else {
@@ -366,17 +372,22 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     if is_kill_switch_on() {
         return 78u8
     }
+    fs_remove_quiet(startup_error_file_path(state_dir))
 
     let chrome_res = try { ChromeInstance.launch()? }
     let chrome = match move chrome_res {
         .Ok(c) => move c,
-        .Err(_) => return 1u8,
+        .Err(e) => {
+            write_startup_error(state_dir, e.code, e.message)
+            return 1u8
+        },
     }
 
     let cdp_res = try { CdpClient.connect(chrome.ws_url, 5000u64)? }
     let client = match move cdp_res {
         .Ok(c) => move c,
-        .Err(_) => {
+        .Err(e) => {
+            write_startup_error(state_dir, e.code, e.message)
             ChromeInstance.shutdown(move chrome)
             return 1u8
         },
@@ -387,7 +398,8 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
     let listener = match move listener_res {
         .Ok(fd) => move fd,
-        .Err(_) => {
+        .Err(e) => {
+            write_startup_error(state_dir, "daemon_listen", "failed to bind daemon IPC socket: ${e.path}")
             CdpClient.close(move client)
             ChromeInstance.shutdown(move chrome)
             return 1u8
@@ -416,7 +428,8 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
 
     let save_res = try { save_daemon_state(state_dir, st)? }
-    if save_res.is_err() {
+    if save_res is .Err(e) {
+        write_startup_error(state_dir, e.code, e.message)
         std.sys.Net.close_quiet(move listener)
         CdpClient.close(move client)
         ChromeInstance.shutdown(move chrome)

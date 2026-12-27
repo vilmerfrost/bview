@@ -320,6 +320,104 @@ const AUTH_LOGIN_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
+const INPUT_ADORNMENT_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Input Adornment Test</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; font-family: sans-serif; }
+  .pw-wrap { position: relative; width: 280px; height: 40px; margin-bottom: 16px; }
+  #adorn-pw { width: 280px; height: 40px; padding: 8px 64px 8px 10px; }
+  #adorn-show { position: absolute; right: 6px; top: 6px; width: 52px; height: 28px; z-index: 2; }
+  .search-wrap { position: relative; width: 280px; height: 38px; margin-bottom: 24px; }
+  #adorn-search { width: 280px; height: 38px; padding: 8px 36px 8px 10px; }
+  #adorn-clear { position: absolute; right: 6px; top: 5px; width: 28px; height: 28px; z-index: 2; }
+  .ov-row { display: flex; align-items: center; }
+  #real-ov-1 { width: 100px; height: 34px; }
+  #real-ov-2 { width: 100px; height: 34px; margin-left: -32px; }
+</style>
+</head>
+<body>
+  <div class="pw-wrap">
+    <input id="adorn-pw" type="password" placeholder="Password">
+    <button id="adorn-show" type="button">Show</button>
+  </div>
+  <div class="search-wrap">
+    <input id="adorn-search" type="text" placeholder="Search">
+    <button id="adorn-clear" type="button">x</button>
+  </div>
+  <div class="ov-row">
+    <button id="real-ov-1" type="button">Alpha</button>
+    <button id="real-ov-2" type="button">Beta</button>
+  </div>
+</body>
+</html>"##
+
+const FIXED_AUTH_GATE_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Full-Viewport Fixed Auth Gate</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: sans-serif; }
+  #dimmed-app { padding: 24px; }
+  #dimmed-btn-1 { width: 120px; height: 36px; margin-right: 12px; }
+  #dimmed-btn-2 { width: 120px; height: 36px; }
+  #auth-overlay {
+    position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(15, 23, 42, 0.85);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 90;
+  }
+  .gate-card { background: #fff; padding: 20px; border-radius: 8px; width: 300px; }
+  .pw-box { position: relative; width: 260px; height: 38px; margin-bottom: 12px; }
+  #gate-pw { width: 260px; height: 38px; padding: 6px 56px 6px 10px; }
+  #gate-show { position: absolute; right: 6px; top: 5px; width: 46px; height: 28px; z-index: 2; }
+  #gate-submit { width: 260px; height: 36px; }
+</style>
+</head>
+<body>
+  <div id="dimmed-app">
+    <button id="dimmed-btn-1">Workspace</button>
+    <button id="dimmed-btn-2">Settings</button>
+  </div>
+  <div id="auth-overlay">
+    <div class="gate-card">
+      <h3>Sign In</h3>
+      <div class="pw-box">
+        <input id="gate-pw" type="password" placeholder="Passphrase">
+        <button id="gate-show" type="button">Show</button>
+      </div>
+      <button id="gate-submit" type="button">Unlock</button>
+    </div>
+  </div>
+</body>
+</html>"##
+
+const SLOW_IMG_SETTLE_HTML: str = r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Slow Image Settle</title></head>
+<body style="margin:0;padding:16px">
+  <img id="slow-logo" src="/slow-logo.png" alt="Logo" width="32" height="32">
+</body>
+</html>"##
+
+const LOAD_401_PROBE_HTML: str = r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Auth Probe Page</title></head>
+<body>
+  <div id="state">login</div>
+  <script>
+    fetch("/api/ui/auth/me").catch(function() {});
+  </script>
+</body>
+</html>"##
+
 struct FixtureResp {
     status: str,
     content_type: str,
@@ -352,7 +450,30 @@ fn parse_content_length(hdr_str: str) -> u64 {
     0u64
 }
 
-fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, std.sys.Poll } {
+fn send_http_bytes_response(fd: std.os.Fd, status: str, content_type: str, body: [u8]) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+    buf.push_str(hdr)
+    buf.push_bytes(body)
+    match try { std.sys.Net.send(fd, buf.view_of())? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn tiny_valid_png_bytes() -> Vec<u8> {
+    let img = RgbaImage {
+        width: 2u32,
+        height: 2u32,
+        pixels: Vec.filled<u8>(16u64, 200u8),
+    }
+    match try { png_encode(img)? } {
+        .Ok(v) => move v,
+        .Err(_) => Vec.new(),
+    }
+}
+
+fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let readable = match try { poll_readable(conn, 1000u64)? } {
         .Ok(v) => v,
@@ -479,6 +600,20 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         let who = if is_auth { "AUTH_OK:alice" } else { "ANON" }
         let body = "<!doctype html><html><body><div id='whoami'>${who}</div><div id='role'></div><script>document.getElementById('role').textContent=localStorage.getItem('bview_role')||'none';</script></body></html>"
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+    } else if target == "/input-adornment" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: INPUT_ADORNMENT_HTML })
+    } else if target == "/fixed-auth-gate" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: FIXED_AUTH_GATE_HTML })
+    } else if target == "/slow-img-settle" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: SLOW_IMG_SETTLE_HTML })
+    } else if target == "/slow-logo.png" {
+        std.time.sleep(std.time.millis(180i64))
+        let png = tiny_valid_png_bytes()
+        send_http_bytes_response(conn, "200 OK", "image/png", png.view_of())
+    } else if target == "/load-401-probe" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: LOAD_401_PROBE_HTML })
+    } else if target == "/api/ui/auth/me" {
+        send_http_response(conn, FixtureResp { status: "401 Unauthorized", content_type: "application/json", extra_headers: "", body: "{\"authenticated\":false}" })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -488,7 +623,7 @@ fn run_fixture_server(
     listener: std.os.Fd,
     stop: std.sync.Atomic<bool>,
     bloated_html: str,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while !stop.load(std.sync.Ordering.Acquire) {
         let ready = match try { poll_readable(listener, 50u64)? } {
             .Ok(v) => v,
@@ -602,7 +737,7 @@ fn check_1_concurrent_10_agent_isolation(
 fn check_2_planted_15_bugs_5_traps_zero_fp(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let r1_res = try {
         run_check_multi_viewport(ws_url, "${base_url}/bugs-and-traps", [viewport_iphone15()], 10000u64)?
@@ -1009,7 +1144,7 @@ fn check_5_killswitch_and_secret_redaction(
 fn check_6_dogfood_mobile_toolbar_clip(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let rep_res = try {
         run_check_multi_viewport(ws_url, "${base_url}/mobile-toolbar", [viewport_iphone15()], 5000u64)?
@@ -1069,7 +1204,7 @@ fn read_pid_rss_kb(pid: u32) -> u64 needs { std.sys.Process } {
 fn check_7_load_stress_50_users_and_circuit_breaker(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let t = std.time.Timer.start()
 
     // Part A: Refuses remote URL without --confirm-remote
@@ -1368,9 +1503,9 @@ fn check_9_zero_knowledge_blind_login_and_auth_clone(
         },
     }
 
-    // Create stub `op` binary returning unique canary secret
+    // Create stub `op` binary returning unique canary secret (supports both `op read` and `op item get --format json --reveal`)
     let stub_op = std.path.join(tmp_dir, "op-stub.sh")
-    let stub_script = "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then\n  case \"$2\" in\n    */username) printf 'alice@example.com' ;;\n    */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n    *) exit 1 ;;\n  esac\nelse\n  exit 1\nfi\n"
+    let stub_script = "#!/bin/sh\nif [ \"$1\" = \"read\" ]; then\n  case \"$2\" in\n    */username) printf 'alice@example.com' ;;\n    */password) printf 'CANARY_SECRET_NEVER_LEAK_9911' ;;\n    *) exit 1 ;;\n  esac\nelif [ \"$1\" = \"item\" ] && [ \"$2\" = \"get\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$$arg\" = \"--reveal\" ]; then\n      printf '{\"fields\":[{\"label\":\"email\",\"value\":\"alice@example.com\"},{\"purpose\":\"PASSWORD\",\"value\":\"CANARY_SECRET_NEVER_LEAK_9911\"}]}'\n      exit 0\n    fi\n  done\n  exit 1\nelse\n  exit 1\nfi\n"
     let toml_path = std.path.join(tmp_dir, "vault-allowlist.toml")
     let toml_body = "[grants.staging]\nop_item = \"op://Dev/Staging User\"\nallowed_origins = [\"${base_url}\"]\nuser_selector = \"#username\"\npass_selector = \"#password\"\nsubmit_selector = \"#login-submit\"\n"
 
@@ -1816,7 +1951,230 @@ fn check_10_live_watch_visual_regression() -> TortureCaseResult needs { std.sys.
     }
 }
 
-pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+// Check 11: All 8 real-world field regressions (settle, 401 load, HTTPS TLS + MCP bview_load,
+// fail-fast Chrome launch, input-adornment, multi-viewport --annotate, subcommand --help, fixed auth-gate)
+fn check_11_field_regressions_8_fixes(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-field-test")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult {
+            name: "field_regressions_8_fixes",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        },
+    }
+    defer fs_remove_tree_quiet(tmp_dir)
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult {
+            name: "field_regressions_8_fixes",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "self_path failed",
+        },
+    }
+
+    // 1. Bug #1: Smart settle barrier waits for 180ms delayed image (0 BROKEN_IMAGE)
+    let settle_ok = match try {
+        run_check_multi_viewport_settled(ws_url, "${base_url}/slow-img-settle", [viewport_desktop()], 8000u64, 2500u64, "")?
+    } {
+        .Ok(rep) => rep.ok && rep.summary.broken_image == 0u64,
+        .Err(_) => false,
+    }
+
+    // 2. Bug #5: Input adornment ("Show" button inside password input + clear "x") = 0 FP, real overlap still caught
+    let adorn_ok = match try {
+        run_check_multi_viewport(ws_url, "${base_url}/input-adornment", [viewport_iphone15()], 8000u64)?
+    } {
+        .Ok(rep) => {
+            let has_adorn_fp = false
+            let caught_real = false
+            for b in rep.bugs {
+                if b.selector.contains("adorn-") {
+                    has_adorn_fp = true
+                }
+                if b.kind == "OVERLAP" && b.selector.contains("real-ov-1") && b.selector.contains("real-ov-2") {
+                    caught_real = true
+                }
+            }
+            !has_adorn_fp && caught_real && rep.summary.overlap == 1u64
+        },
+        .Err(_) => false,
+    }
+
+    // 3. Bug #8: Full-viewport position:fixed auth-gate overlay (no role=dialog) = 0 OCCLUDED spam
+    let gate_ok = match try {
+        run_check_multi_viewport(ws_url, "${base_url}/fixed-auth-gate", [viewport_iphone15()], 8000u64)?
+    } {
+        .Ok(rep) => rep.ok && rep.summary.total_bugs == 0u64,
+        .Err(_) => false,
+    }
+
+    // 4. Bug #6: Multi-viewport --annotate /tmp/.../qa.png produces BOTH -desktop.png and -iphone15.png
+    let qa_base = std.path.join(tmp_dir, "qa.png")
+    let qa_desk = std.path.join(tmp_dir, "qa-desktop.png")
+    let qa_mob = std.path.join(tmp_dir, "qa-iphone15.png")
+    let multi_annot_ok = match try {
+        run_check_multi_viewport_annotated(
+            ws_url,
+            "${base_url}/mobile-toolbar",
+            [viewport_desktop(), viewport_iphone15()],
+            8000u64,
+            qa_base,
+        )?
+    } {
+        .Ok(rep) => {
+            let has_both_list = rep.annotated_files.len() == 2u64
+                && rep.annotated_path == qa_desk
+                && rep.annotated_files[0] == qa_desk
+                && rep.annotated_files[1] == qa_mob
+            let desk_valid = match try { std.sys.Fs.read(qa_desk)? } {
+                .Ok(b) => try { png_decode(b.view_of())? }.is_ok(),
+                .Err(_) => false,
+            }
+            let mob_crimson: u64 = match try { std.sys.Fs.read(qa_mob)? } {
+                .Ok(b) => match try { png_decode(b.view_of())? } {
+                    .Ok(img) => count_crimson_pixels(img),
+                    .Err(_) => 0u64,
+                },
+                .Err(_) => 0u64,
+            }
+            has_both_list && desk_valid && mob_crimson > 50u64
+        },
+        .Err(_) => false,
+    }
+
+    // 5. Bug #7: `bview check --help` and `bview load --help` exit 0 fast (<20ms) with 0 Chrome spawns
+    let env_bad_chrome: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_CHROME_BIN" && pair.0 != "BVIEW_OFF" {
+            env_bad_chrome.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_bad_chrome.push("BVIEW_CHROME_BIN=/nonexistent/chrome")
+
+    let th1 = std.time.Timer.start()
+    let (h1_code, h1_out, _) = run_bview_cli(self_bin, ["check", "--help"], env_bad_chrome)
+    let h1_ms = th1.elapsed_ms()
+
+    let th2 = std.time.Timer.start()
+    let (h2_code, h2_out, _) = run_bview_cli(self_bin, ["load", "--help"], env_bad_chrome)
+    let h2_ms = th2.elapsed_ms()
+    let help_ok = h1_code == 0u8 && h1_out.contains("--settle-ms") && h1_ms < 20u64
+        && h2_code == 0u8 && h2_out.contains("--ignore-status") && h2_ms < 20u64
+
+    // 6. Bug #2: Browser load with 401 auth-probe subrequest returns ok:true, errors:0, status_4xx>=1
+    let load_401_opts = LoadOptions {
+        url: "${base_url}/load-401-probe",
+        users: 2u64,
+        duration_ms: 250u64,
+        mode: "browser",
+        max_error_pct: 15u64,
+        confirm_remote: false,
+        timeout_ms: 8000u64,
+        ignore_status: "401",
+    }
+    let load_401_ok = match try { run_load_browser(load_401_opts, ws_url)? } {
+        .Ok(r) => r.ok && r.errors == 0u64 && r.network_errors == 0u64 && r.status_4xx >= 2u64 && r.console_errors == 0u64 && !r.circuit_tripped,
+        .Err(_) => false,
+    }
+
+    // 7. Bug #3: HTTPS TLS client builder + real stdio MCP `bview_load` tool round-trip
+    let tls_init_ok = match try { build_tls_client_for_host("example.com")? } {
+        .Ok(c) => {
+            tls.Client.close(move c)
+            true
+        },
+        .Err(_) => false,
+    }
+    let mcp_load_ok = false
+    let mcp_cmd = std.sys.Command {
+        program: self_bin.clone(),
+        args: ["mcp"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15000u64 * 1000000u64,
+    }
+    let mcp_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    if try { std.sys.spawn_io(mcp_cmd, mcp_opts)? } is .Ok(mch) {
+        let mreq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_load\",\"arguments\":{\"url\":\"${base_url}/load-ok\",\"users\":5,\"duration_ms\":200,\"mode\":\"http\"}}}\n"
+        mreq.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_load\",\"arguments\":{\"url\":\"https://example.com\",\"users\":2,\"duration_ms\":200}}}\n")
+        let mb = std.bytes.Bytes.with_capacity(mreq.len())
+        mb.push_str(mreq)
+        match try { mch.write_all(mb.view_of())? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        mch.close_stdin()
+        if try { std.sys.IoChild.close(move mch)? } is .Ok(mo) {
+            mcp_load_ok = mo.stdout.contains("\\\"ok\\\":true")
+                && mo.stdout.contains("\\\"status_2xx\\\":")
+                && mo.stdout.contains("remote_refused")
+        }
+    }
+
+    // 8. Bug #4: Invalid BVIEW_CHROME_BIN=/nonexistent/chrome & crashing Chrome stub fail fast (<1s) with chrome_launch_failed
+    let fail_state_1 = std.path.join(tmp_dir, "fail-state-1")
+    let tf1 = std.time.Timer.start()
+    let (f1_code, f1_out, _) = run_bview_cli(self_bin, ["up", "--state-dir", fail_state_1, "--json"], env_bad_chrome)
+    let f1_ms = tf1.elapsed_ms()
+    let fail_missing_ok = f1_code != 0u8 && f1_ms < 1000u64 && f1_out.contains("chrome_launch_failed") && !f1_out.contains("daemon_start_timeout")
+
+    let crash_bin = std.path.join(tmp_dir, "fake-crash-chrome.sh")
+    let crash_script = "#!/bin/sh\necho 'seatbelt sandbox denied launch' >&2\nexit 1\n"
+    let crash_setup_ok = match try {
+        std.sys.write_text(crash_bin, crash_script)?
+        true
+    } {
+        .Ok(_) => try { set_path_mode(crash_bin, 0o700u32)? }.is_ok(),
+        .Err(_) => false,
+    }
+    let env_crash_chrome: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_CHROME_BIN" && pair.0 != "BVIEW_OFF" {
+            env_crash_chrome.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_crash_chrome.push("BVIEW_CHROME_BIN=${crash_bin}")
+    let fail_state_2 = std.path.join(tmp_dir, "fail-state-2")
+    let tf2 = std.time.Timer.start()
+    let (f2_code, f2_out, _) = run_bview_cli(self_bin, ["up", "--state-dir", fail_state_2, "--json"], env_crash_chrome)
+    let f2_ms = tf2.elapsed_ms()
+    let fail_crash_ok = crash_setup_ok && f2_code != 0u8 && f2_ms < 1000u64
+        && f2_out.contains("chrome_launch_failed")
+        && f2_out.contains("seatbelt sandbox denied launch")
+        && !f2_out.contains("daemon_start_timeout")
+
+    let elapsed = t.elapsed_ms()
+    let passed = settle_ok && adorn_ok && gate_ok && multi_annot_ok && help_ok && load_401_ok && tls_init_ok && mcp_load_ok && fail_missing_ok && fail_crash_ok
+    let detail = if passed {
+        "settle(180ms img) OK | adorn 0-FP + real overlap caught | fixed auth-gate 0-OCCLUDED | multi-annotate 2 PNGs | --help ${h1_ms}ms/${h2_ms}ms | 401 load ok=true errors=0 | TLS+MCP bview_load OK | fail-fast ${f1_ms}ms/${f2_ms}ms"
+    } else {
+        "settle=${settle_ok} adorn=${adorn_ok} gate=${gate_ok} annot=${multi_annot_ok} help=${help_ok}(${h1_ms}ms/${h2_ms}ms) load401=${load_401_ok} tls=${tls_init_ok} mcp_load=${mcp_load_ok} fail_missing=${fail_missing_ok}(${f1_ms}ms) fail_crash=${fail_crash_ok}(${f2_ms}ms)"
+    }
+    TortureCaseResult {
+        name: "field_regressions_8_fixes",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
     // Start pure-Blood loopback HTTP fixture server
@@ -1865,6 +2223,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_8_pure_blood_png_diff_and_crimson_annotate(ws_url, base_url))
         cases.push(check_9_zero_knowledge_blind_login_and_auth_clone(base_url))
         cases.push(check_10_live_watch_visual_regression())
+        cases.push(check_11_field_regressions_8_fixes(ws_url, base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -1881,7 +2240,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 10u64,
+        ok: passed == total && total == 11u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

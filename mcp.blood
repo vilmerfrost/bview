@@ -3,9 +3,9 @@ namespace bview
 // Dedicated Stdio JSON-RPC 2.0 MCP Server (`bview mcp`)
 // Exposes: bview_check, bview_map, bview_open, bview_click, bview_fill,
 //          bview_wait, bview_console, bview_network, bview_sessions,
-//          bview_close, bview_doctor, bview_login, bview_auth_clone.
+//          bview_close, bview_doctor, bview_login, bview_auth_clone, bview_load.
 
-const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_check","description":"Run deterministic geometry, layout, console, and network visual-QA bug check on a URL or session across one or more viewports.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string","description":"Comma-separated viewports, e.g. desktop,iphone15"},"viewport":{"type":"string"},"annotate":{"type":"string","description":"Optional PNG output path for crimson-boxed bug screenshot"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Extract ultra-compact interactive element map (-95% tokens) with integer refs for click/fill.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_open","description":"Open a URL in an isolated browser session (own cookies, localStorage, viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"}}}},{"name":"bview_click","description":"Click an element by ref integer from bview_map or CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"session_id":{"type":"string"}}}},{"name":"bview_fill","description":"Fill an input or textarea by ref integer or CSS selector.","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait for a CSS selector to become visible or wait N milliseconds.","inputSchema":{"type":"object","required":["target"],"properties":{"target":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Read redacted console messages and uncaught JS exceptions for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Read redacted network responses and load failures for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_sessions","description":"List active isolated browser sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close an isolated browser session and dispose its browser context.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Check headless Chrome detection, kill switch status, and pool state.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_login","description":"Zero-knowledge 1Password blind login against an origin-locked 0600 local grant allowlist. Zero secret bytes ever reach the agent.","inputSchema":{"type":"object","required":["grant","session_id"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"config":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone authenticated cookies and localStorage purely in RAM via CDP from a source session to target worker sessions (<5ms, zero secrets exposed).","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string","description":"Comma-separated destination session IDs"}}}}]}"#
+const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_check","description":"Run deterministic geometry, layout, console, and network visual-QA bug check on a URL or session across one or more viewports.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string","description":"Comma-separated viewports, e.g. desktop,iphone15"},"viewport":{"type":"string"},"annotate":{"type":"string","description":"Optional PNG output path for crimson-boxed bug screenshot(s)"},"settle_ms":{"type":"integer","description":"Max ms to wait for fonts, visible images, and quiet settle (default 2500)"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Extract ultra-compact interactive element map (-95% tokens) with integer refs for click/fill.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"settle_ms":{"type":"integer"}}}},{"name":"bview_open","description":"Open a URL in an isolated browser session (own cookies, localStorage, viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"settle_ms":{"type":"integer","description":"Max ms to wait for fonts, visible images, and quiet settle (default 2500)"}}}},{"name":"bview_click","description":"Click an element by ref integer from bview_map or CSS selector.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"session_id":{"type":"string"}}}},{"name":"bview_fill","description":"Fill an input or textarea by ref integer or CSS selector.","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"type":"integer"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait for a CSS selector to become visible or wait N milliseconds.","inputSchema":{"type":"object","required":["target"],"properties":{"target":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Read redacted console messages and uncaught JS exceptions for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Read redacted network responses and load failures for a session.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_sessions","description":"List active isolated browser sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close an isolated browser session and dispose its browser context.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Check headless Chrome detection, kill switch status, and pool state.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_login","description":"Zero-knowledge 1Password blind login against an origin-locked 0600 local grant allowlist. Zero secret bytes ever reach the agent.","inputSchema":{"type":"object","required":["grant","session_id"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"config":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone authenticated cookies and localStorage purely in RAM via CDP from a source session to target worker sessions (<5ms, zero secrets exposed).","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string","description":"Comma-separated destination session IDs"}}}},{"name":"bview_load","description":"Run safe pure-Blood HTTP/HTTPS or headless-Chrome virtual-user load test with loopback-only default safety lock and auto circuit breaker.","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"users":{"type":"integer","description":"Concurrent virtual users (default 10)"},"duration_ms":{"type":"integer","description":"Test duration in ms (default 2000)"},"mode":{"type":"string","description":"http (pure-Blood HTTP/HTTPS TLS) or browser (Chrome contexts), default http"},"max_error_pct":{"type":"integer","description":"Circuit breaker threshold percent on 5xx/timeouts/errors (default 15)"},"ignore_status":{"type":"string","description":"Comma-separated expected status codes not counted as errors (default 401)"},"confirm_remote":{"type":"boolean","description":"Must be true to target non-loopback hosts"},"timeout_ms":{"type":"integer"}}}}]}"#
 
 fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
@@ -59,6 +59,16 @@ fn mcp_arg_u64(args_opt: Option<std.json.Cursor>, key: str, fb: u64) -> u64 {
     }
 }
 
+fn mcp_arg_bool(args_opt: Option<std.json.Cursor>, key: str, fb: bool) -> bool {
+    match args_opt {
+        .Some(c) => match try { c.bool_or(key, fb)? } {
+            .Ok(v) => v,
+            .Err(_) => fb,
+        },
+        .None => fb,
+    }
+}
+
 fn mcp_has_arg(args_opt: Option<std.json.Cursor>, key: str) -> bool {
     match args_opt {
         .Some(c) => match try { c.opt_field(key)? } {
@@ -73,7 +83,7 @@ fn dispatch_mcp_tool(
     tool_name: str,
     args_opt: Option<std.json.Cursor>,
     state_dir: str,
-) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     if is_kill_switch_on() {
         return ("{\"bypassed\":true}", false)
     }
@@ -83,15 +93,62 @@ fn dispatch_mcp_tool(
         return (std.json.encode(rep), false)
     }
 
+    if tool_name == "bview_load" {
+        let url = mcp_arg_str(args_opt, "url")
+        if url.is_empty() {
+            return ("{\"ok\":false,\"code\":\"invalid_args\",\"error\":\"bview_load requires url\"}", true)
+        }
+        let raw_mode = ascii_lower(mcp_arg_str(args_opt, "mode").trim())
+        let mode = if raw_mode.is_empty() { "http" } else { raw_mode }
+        let ignore_status = if mcp_has_arg(args_opt, "ignore_status") {
+            mcp_arg_str(args_opt, "ignore_status")
+        } else {
+            "401"
+        }
+        let default_to: u64 = if mode == "browser" { 8000u64 } else { 3000u64 }
+        let opts = LoadOptions {
+            url,
+            users: mcp_arg_u64(args_opt, "users", 10u64),
+            duration_ms: mcp_arg_u64(args_opt, "duration_ms", 2000u64),
+            mode: mode.clone(),
+            max_error_pct: mcp_arg_u64(args_opt, "max_error_pct", 15u64),
+            confirm_remote: mcp_arg_bool(args_opt, "confirm_remote", false),
+            timeout_ms: mcp_arg_u64(args_opt, "timeout_ms", default_to),
+            ignore_status,
+        }
+        let rep_res: Result<LoadReport, BviewError> = if mode == "http" {
+            try { run_load_http(opts)? }
+        } else if mode == "browser" {
+            let safe_res = try { enforce_load_safety(opts.url, opts.confirm_remote)? }
+            match move safe_res {
+                .Err(e) => .Err(e),
+                .Ok(_) => {
+                    let st_res = try { ensure_daemon_running(state_dir)? }
+                    match move st_res {
+                        .Ok(st) => try { run_load_browser(opts, st.ws_url)? },
+                        .Err(e) => .Err(e),
+                    }
+                },
+            }
+        } else {
+            .Err(berr("invalid_mode", "unknown mode '${mode}' (expected http or browser)"))
+        }
+        return match move rep_res {
+            .Ok(rep) => (std.json.encode(rep), false),
+            .Err(e) => ("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}", true),
+        }
+    }
+
     let st_res = try { ensure_daemon_running(state_dir)? }
     let st = match move st_res {
         .Ok(s) => move s,
-        .Err(e) => return ("{\"ok\":false,\"error\":${json_quote(e.message)}}", true),
+        .Err(e) => return ("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}", true),
     }
 
     let req = empty_daemon_request(st.token, "")
     req.session_id = mcp_arg_str(args_opt, "session_id")
     req.timeout_ms = mcp_arg_u64(args_opt, "timeout_ms", 10000u64)
+    req.settle_ms = mcp_arg_u64(args_opt, "settle_ms", DEFAULT_SETTLE_MS)
 
     if tool_name == "bview_check" {
         req.cmd = "check"
@@ -164,7 +221,7 @@ fn dispatch_mcp_tool(
 pub fn handle_mcp_line(
     line: str,
     state_dir: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
@@ -230,7 +287,7 @@ pub fn handle_mcp_line(
     .Some(mcp_error_envelope(id_raw, -32601i64, "method not found: $method"))
 }
 
-pub fn run_mcp_server(state_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn run_mcp_server(state_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let pos: u64 = 0u64
@@ -306,7 +363,7 @@ pub fn run_mcp_server(state_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, 
 }
 
 test "mcp protocol framing and kill switch bypass" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let init_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "/tmp/bview-unit")
         assert init_opt is .Some(init_resp) && init_resp.contains("\"protocolVersion\":\"2024-11-05\"") && init_resp.contains("\"name\":\"bview\"")
 
@@ -317,13 +374,17 @@ test "mcp protocol framing and kill switch bypass" {
         assert ping_opt is .Some(p) && p.contains("\"result\":{}")
 
         let list_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}", "/tmp/bview-unit")
-        assert list_opt is .Some(l) && l.contains("bview_check") && l.contains("bview_map") && l.contains("bview_close") && l.contains("bview_login") && l.contains("bview_auth_clone") && !l.contains("\n")
+        assert list_opt is .Some(l) && l.contains("bview_check") && l.contains("bview_map") && l.contains("bview_close") && l.contains("bview_login") && l.contains("bview_auth_clone") && l.contains("bview_load") && !l.contains("\n")
 
         let bad_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nonexistent\"}", "/tmp/bview-unit")
         assert bad_opt is .Some(err) && err.contains("-32601")
+
+        // Verify bview_load safety refusal through MCP
+        let remote_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_load\",\"arguments\":{\"url\":\"https://example.com\"}}}", "/tmp/bview-unit")
+        assert remote_opt is .Some(rem_resp) && rem_resp.contains("remote_refused") && rem_resp.contains("\"isError\":true")
     }
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("BVIEW_OFF", "1")
             let bypass_opt = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_check\",\"arguments\":{\"url\":\"http://127.0.0.1/\"}}}", "/tmp/bview-unit")

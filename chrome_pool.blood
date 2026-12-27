@@ -41,11 +41,117 @@ fn kill_quiet(pid: u32, sig: i32) needs { std.sys.Process } {
     }
 }
 
+@derive(std.Json)
+pub struct StartupError {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn startup_error_file_path(state_dir: str) -> str {
+    std.path.join(state_dir, "startup-error.json")
+}
+
+pub fn daemon_log_file_path(state_dir: str) -> str {
+    std.path.join(state_dir, "daemon-startup.log")
+}
+
+fn ensure_dir_0700(dir: str) needs { std.sys.Fs } {
+    if !fs_exists_ok(dir) {
+        let mk_res = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }
+        if mk_res.is_err() {
+            match try { std.sys.Fs.make_dir_all(dir)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+fn set_file_0600_quiet(path: str) needs { std.sys.Fs } {
+    if try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } is .Ok(fd) {
+        match try { std.sys.set_file_mode(fd, 0o600u32)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn prepare_0600_log_file(path: str) needs { std.sys.Fs } {
+    match try { std.sys.write_text(path, "")? } {
+        .Ok(_) => set_file_0600_quiet(path),
+        .Err(_) => (),
+    }
+}
+
+pub fn write_startup_error(state_dir: str, code: str, msg: str) needs { std.sys.Fs } {
+    ensure_dir_0700(state_dir)
+    let path = startup_error_file_path(state_dir)
+    let se = StartupError {
+        code: code.clone(),
+        message: redact_text(msg),
+    }
+    let encoded = std.json.encode(se)
+    match try { std.sys.write_text(path, encoded)? } {
+        .Ok(_) => set_file_0600_quiet(path),
+        .Err(_) => (),
+    }
+}
+
+pub fn read_startup_error(state_dir: str) -> Option<StartupError> needs { std.sys.Fs } {
+    let path = startup_error_file_path(state_dir)
+    if !fs_exists_ok(path) {
+        return .None
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text_opt else { return .None }
+    let dec_opt: Option<StartupError> = try { std.json.decode<StartupError>(text.trim())? }
+    dec_opt
+}
+
+fn read_log_snippet(path: str, max_len: u64) -> str needs { std.sys.Fs } {
+    if !fs_exists_ok(path) {
+        return ""
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(raw) = text_opt else { return "" }
+    let out = std.bytes.Bytes.with_capacity(max_len + 16u64)
+    let prev_space = true
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < max_len {
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 || b == 32u8 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i = i + 1u64
+    }
+    redact_text(std.text.from_utf8_lossy(out.view_of()).trim())
+}
+
+fn format_exit_desc(ex: std.sys.Exit) -> str {
+    match ex {
+        std.sys.Exit.Code { code } => "exit code ${code}",
+        std.sys.Exit.Signal { number } => "signal ${number}",
+        std.sys.Exit.Unknown => "terminated",
+    }
+}
+
 pub fn find_chrome_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("BVIEW_CHROME_BIN") is .Some(env_bin) {
         let trimmed = env_bin.trim()
-        if !trimmed.is_empty() && fs_exists_ok(trimmed) {
-            return .Some(trimmed)
+        if !trimmed.is_empty() {
+            if fs_exists_ok(trimmed) {
+                return .Some(trimmed)
+            }
+            // Explicit BVIEW_CHROME_BIN override pointing to missing binary must not silently fall back
+            return .None
         }
     }
 
@@ -150,11 +256,19 @@ pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs
     if is_kill_switch_on() {
         fail berr("bypassed", "BVIEW_OFF is active; refusing to launch Chrome")
     }
+    if std.sys.Env.var("BVIEW_CHROME_BIN") is .Some(env_bin) {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() && !fs_exists_ok(trimmed) {
+            fail berr("chrome_launch_failed", "chrome_launch_failed: BVIEW_CHROME_BIN does not exist: ${trimmed}")
+        }
+    }
     let bin = match find_chrome_binary() {
         .Some(p) => p,
-        .None => fail berr("chrome_not_found", "no Chrome/Chromium binary found (set BVIEW_CHROME_BIN)"),
+        .None => fail berr("chrome_launch_failed", "chrome_launch_failed: no Chrome/Chromium binary found (set BVIEW_CHROME_BIN)"),
     }
     let profile_dir = make_isolated_profile_dir("bview-chrome")?
+    let stderr_log = std.path.join(profile_dir, "chrome-startup.log")
+    prepare_0600_log_file(stderr_log)
     let args = build_chrome_args(profile_dir)
 
     let cmd = std.sys.Command {
@@ -162,13 +276,13 @@ pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs
         args: move args,
         cwd: "",
         stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: stderr_log.clone(), append: false },
         timeout_ns: 0u64,
     }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: stderr_log.clone(), append: false },
         own_group: true,
         reset_sigpipe: true,
         detached: false,
@@ -178,12 +292,12 @@ pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs
     } catch {
         e => {
             fs_remove_tree_quiet(profile_dir)
-            fail berr("chrome_spawn", "failed to spawn headless Chrome: ${e.path}")
+            fail berr("chrome_launch_failed", "chrome_launch_failed: failed to spawn '${bin}': ${e.path}")
         }
     }
     let pid = child.pid()
 
-    // Wait up to 10s for <user_data_dir>/DevToolsActivePort to appear
+    // Wait up to 10s for <user_data_dir>/DevToolsActivePort to appear (fail fast if Chrome exits!)
     let port_file = std.path.join(profile_dir, "DevToolsActivePort")
     let start_ns = std.sys.Clock.now()
     let deadline_ns = start_ns + 10000u64 * 1000000u64
@@ -195,10 +309,17 @@ pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs
             .Ok(v) => v,
             .Err(_) => .None,
         }
-        if exited.is_some() {
+        if exited is .Some(ex) {
             std.sys.IoChild.abort(move child)
+            let desc = format_exit_desc(ex)
+            let snippet = read_log_snippet(stderr_log, 360u64)
             fs_remove_tree_quiet(profile_dir)
-            fail berr("chrome_exited", "headless Chrome exited prematurely during startup")
+            let msg = if snippet.is_empty() {
+                "chrome_launch_failed: Chrome exited early (${desc})"
+            } else {
+                "chrome_launch_failed: Chrome exited early (${desc}): ${snippet}"
+            }
+            fail berr("chrome_launch_failed", msg)
         }
         if fs_exists_ok(port_file) {
             let content_opt: Option<str> = try { std.sys.Fs.read_text(port_file)? }
@@ -220,9 +341,15 @@ pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs
     }
 
     if port == 0u16 {
+        let snippet = read_log_snippet(stderr_log, 360u64)
         std.sys.IoChild.abort(move child)
         fs_remove_tree_quiet(profile_dir)
-        fail berr("chrome_timeout", "timed out waiting for headless Chrome DevToolsActivePort")
+        let msg = if snippet.is_empty() {
+            "chrome_launch_failed: timed out waiting for headless Chrome DevToolsActivePort"
+        } else {
+            "chrome_launch_failed: timed out waiting for DevToolsActivePort: ${snippet}"
+        }
+        fail berr("chrome_launch_failed", msg)
     }
 
     // Verify /json/version responds over 127.0.0.1 and resolve canonical ws_url
@@ -408,6 +535,20 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         }
     }
 
+    // Fail fast (<1ms) if explicit BVIEW_CHROME_BIN does not exist
+    if std.sys.Env.var("BVIEW_CHROME_BIN") is .Some(env_bin) {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() && !fs_exists_ok(trimmed) {
+            fail berr("chrome_launch_failed", "chrome_launch_failed: BVIEW_CHROME_BIN does not exist: ${trimmed}")
+        }
+    }
+
+    ensure_dir_0700(state_dir)
+    let err_path = startup_error_file_path(state_dir)
+    let log_path = daemon_log_file_path(state_dir)
+    fs_remove_quiet(err_path)
+    prepare_0600_log_file(log_path)
+
     // Spawn detached `bview __daemon --state-dir <state_dir>`
     let self_bin: str = try {
         std.sys.Process.self_path()?
@@ -419,13 +560,13 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         args: ["__daemon", "--state-dir", state_dir.clone()],
         cwd: "",
         stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: log_path.clone(), append: false },
         timeout_ns: 0u64,
     }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: log_path.clone(), append: false },
         own_group: true,
         reset_sigpipe: true,
         detached: true,
@@ -435,6 +576,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
     } catch {
         e => fail berr("daemon_spawn", "failed to start bview daemon: ${e.path}")
     }
+    let daemon_pid = child.pid()
     let det_res = std.sys.IoChild.detach(move child)
     match move det_res {
         .Ok(_) => (),
@@ -445,19 +587,50 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         },
     }
 
-    // Wait up to 12s for daemon state.json + responsive status RPC
+    // Wait up to 12s for daemon state.json + responsive status RPC,
+    // failing fast (<1s) if the daemon or Chrome exits early with a startup error!
     let deadline_ns = std.sys.Clock.now() + 12000u64 * 1000000u64
     while std.sys.Clock.now() < deadline_ns {
+        if read_startup_error(state_dir) is .Some(se) {
+            fs_remove_quiet(err_path)
+            fs_remove_quiet(log_path)
+            fail berr(se.code, se.message)
+        }
         if load_daemon_state(state_dir) is .Some(st) {
             let ping = empty_daemon_request(st.token, "status")
             let res = try { daemon_rpc(st, ping, 1000u64)? }
             if res.is_ok() {
+                fs_remove_quiet(log_path)
                 return st
             }
         }
-        std.time.sleep(std.time.millis(30i64))
+        if !pid_is_alive(daemon_pid) {
+            // Brief grace wait so startup-error.json is flushed if daemon just exited
+            std.time.sleep(std.time.millis(20i64))
+            if read_startup_error(state_dir) is .Some(se) {
+                fs_remove_quiet(err_path)
+                fs_remove_quiet(log_path)
+                fail berr(se.code, se.message)
+            }
+            let snippet = read_log_snippet(log_path, 360u64)
+            fs_remove_quiet(log_path)
+            let msg = if snippet.is_empty() {
+                "chrome_launch_failed: bview daemon exited prematurely during startup"
+            } else {
+                "chrome_launch_failed: ${snippet}"
+            }
+            fail berr("chrome_launch_failed", msg)
+        }
+        std.time.sleep(std.time.millis(20i64))
     }
-    fail berr("daemon_start_timeout", "timed out waiting for bview daemon to become ready")
+    let snippet = read_log_snippet(log_path, 360u64)
+    fs_remove_quiet(log_path)
+    let msg = if snippet.is_empty() {
+        "timed out waiting for bview daemon to become ready"
+    } else {
+        "timed out waiting for bview daemon: ${snippet}"
+    }
+    fail berr("daemon_start_timeout", msg)
 }
 
 pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {

@@ -416,6 +416,8 @@ pub struct CheckReport {
     pub elapsed_ms: u64,
     @std.Json(omit_empty)
     pub annotated_path: str = "",
+    @std.Json(omit_empty)
+    pub annotated_files: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -479,6 +481,7 @@ pub struct DaemonRequest {
     pub by_ref: bool,
     pub value: str,
     pub timeout_ms: u64,
+    pub settle_ms: u64 = 2500u64,
     pub out_path: str,
     pub annotate_path: str = "",
     pub grant: str = "",
@@ -500,6 +503,7 @@ pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
         by_ref: false,
         value: "",
         timeout_ms: 10000u64,
+        settle_ms: 2500u64,
         out_path: "",
         annotate_path: "",
         grant: "",

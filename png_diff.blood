@@ -772,11 +772,12 @@ pub fn count_crimson_pixels(img: RgbaImage) -> u64 {
     cnt
 }
 
-pub fn capture_url_png_bytes(
+pub fn capture_url_png_bytes_settled(
     ws_url: str,
     url: str,
     vp: ViewportSpec,
     timeout_ms: u64,
+    settle_ms: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let client = CdpClient.connect(ws_url, 5000u64)?
     let sess_res = try { session_create(mut client, "diff-cap-${vp.name}", vp)? }
@@ -787,7 +788,7 @@ pub fn capture_url_png_bytes(
             fail e
         },
     }
-    let nav_res = try { session_navigate(mut client, mut sess, url, timeout_ms)? }
+    let nav_res = try { session_navigate_settled(mut client, mut sess, url, timeout_ms, settle_ms)? }
     if nav_res is .Err(e) {
         session_close(mut client, sess)
         CdpClient.close(move client)
@@ -799,7 +800,16 @@ pub fn capture_url_png_bytes(
     shot_res?
 }
 
-pub fn run_png_diff(
+pub fn capture_url_png_bytes(
+    ws_url: str,
+    url: str,
+    vp: ViewportSpec,
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    capture_url_png_bytes_settled(ws_url, url, vp, timeout_ms, DEFAULT_SETTLE_MS)?
+}
+
+pub fn run_png_diff_settled(
     a_arg: str,
     b_arg: str,
     out_path: str,
@@ -807,12 +817,13 @@ pub fn run_png_diff(
     threshold: u64,
     ws_url_opt: Option<str>,
     timeout_ms: u64,
+    settle_ms: u64,
 ) -> DiffReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let bytes_a: Vec<u8> = if looks_like_url(a_arg) {
         let .Some(ws) = ws_url_opt else {
             fail berr("diff_chrome", "headless Chrome WebSocket URL required to diff live URLs")
         }
-        capture_url_png_bytes(ws, a_arg, vp, timeout_ms)?
+        capture_url_png_bytes_settled(ws, a_arg, vp, timeout_ms, settle_ms)?
     } else {
         try { std.sys.Fs.read(a_arg)? } catch {
             e => fail berr("diff_read", "failed to read PNG '${a_arg}': ${e.path}")
@@ -823,7 +834,7 @@ pub fn run_png_diff(
         let .Some(ws) = ws_url_opt else {
             fail berr("diff_chrome", "headless Chrome WebSocket URL required to diff live URLs")
         }
-        capture_url_png_bytes(ws, b_arg, vp, timeout_ms)?
+        capture_url_png_bytes_settled(ws, b_arg, vp, timeout_ms, settle_ms)?
     } else {
         try { std.sys.Fs.read(b_arg)? } catch {
             e => fail berr("diff_read", "failed to read PNG '${b_arg}': ${e.path}")
@@ -845,6 +856,18 @@ pub fn run_png_diff(
         }
     }
     rep
+}
+
+pub fn run_png_diff(
+    a_arg: str,
+    b_arg: str,
+    out_path: str,
+    vp: ViewportSpec,
+    threshold: u64,
+    ws_url_opt: Option<str>,
+    timeout_ms: u64,
+) -> DiffReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    run_png_diff_settled(a_arg, b_arg, out_path, vp, threshold, ws_url_opt, timeout_ms, DEFAULT_SETTLE_MS)?
 }
 
 test "pure-Blood PNG encode/decode round-trip and pixel diff" {
