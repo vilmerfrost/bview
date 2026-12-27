@@ -1,0 +1,6 @@
+/bview
+/.blood-cache
+/.bview-test-*
+*.o
+*.a
+.DS_Store

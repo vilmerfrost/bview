@@ -1,0 +1,6 @@
+namespace bview
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("bview 0.1.0\n").view_of())?
+    0u8
+}

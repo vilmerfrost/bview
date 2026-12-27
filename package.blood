@@ -1,0 +1,5 @@
+Package {
+    name: "bview"
+    version: "0.1.0"
+    entry: "bview.main"
+}
