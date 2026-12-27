@@ -1,0 +1,449 @@
+namespace bview
+
+// Isolated Browser Sessions, Multi-Viewport Parallel Check & Interactive Actions
+
+pub struct BrowserSession {
+    pub session_id: str,
+    pub context_id: str,
+    pub target_id: str,
+    pub cdp_session_id: str,
+    pub url: str,
+    pub viewport: ViewportSpec,
+    pub last_used_ms: u64,
+    pub refs: Vec<MapElement>,
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+pub fn session_set_viewport(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    vp: ViewportSpec,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let mob_str = if vp.mobile { "true" } else { "false" }
+    let dpr_i = vp.dpr.to_i64()
+    let params = "{\"width\":${vp.width},\"height\":${vp.height},\"deviceScaleFactor\":${dpr_i},\"mobile\":${mob_str},\"screenWidth\":${vp.width},\"screenHeight\":${vp.height}}"
+    let _ = client.call(sess.cdp_session_id, "Emulation.setDeviceMetricsOverride", params, 5000u64)?
+    sess.viewport = vp.clone()
+    sess.last_used_ms = now_ms()
+}
+
+pub fn session_create(
+    mut client: CdpClient,
+    session_id: str,
+    vp: ViewportSpec,
+) -> BrowserSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let ctx_res = client.call("", "Target.createBrowserContext", "{\"disposeOnDetach\":true}", 5000u64)?
+    let context_id = match json_get_str_field(ctx_res, "browserContextId") {
+        .Some(id) => id,
+        .None => fail berr("cdp_context", "Target.createBrowserContext did not return browserContextId"),
+    }
+
+    let create_params = "{\"url\":\"about:blank\",\"browserContextId\":${json_quote(context_id)}}"
+    let tgt_res = client.call("", "Target.createTarget", create_params, 5000u64)?
+    let target_id = match json_get_str_field(tgt_res, "targetId") {
+        .Some(id) => id,
+        .None => fail berr("cdp_target", "Target.createTarget did not return targetId"),
+    }
+
+    let attach_params = "{\"targetId\":${json_quote(target_id)},\"flatten\":true}"
+    let att_res = client.call("", "Target.attachToTarget", attach_params, 5000u64)?
+    let cdp_sid = match json_get_str_field(att_res, "sessionId") {
+        .Some(id) => id,
+        .None => fail berr("cdp_attach", "Target.attachToTarget did not return sessionId"),
+    }
+
+    let _ = client.call(cdp_sid, "Page.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "Runtime.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "Network.enable", "{}", 5000u64)?
+    let _ = client.call(cdp_sid, "DOM.enable", "{}", 5000u64)?
+
+    let sess = BrowserSession {
+        session_id: session_id.clone(),
+        context_id,
+        target_id,
+        cdp_session_id: cdp_sid,
+        url: "about:blank",
+        viewport: vp.clone(),
+        last_used_ms: now_ms(),
+        refs: Vec.new(),
+    }
+    session_set_viewport(mut client, mut sess, vp)?
+    sess
+}
+
+pub fn session_close(
+    mut client: CdpClient,
+    sess: BrowserSession,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !sess.target_id.is_empty() {
+        let p1 = "{\"targetId\":${json_quote(sess.target_id)}}"
+        match try { client.call("", "Target.closeTarget", p1, 2000u64)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    if !sess.context_id.is_empty() {
+        let p2 = "{\"browserContextId\":${json_quote(sess.context_id)}}"
+        match try { client.call("", "Target.disposeBrowserContext", p2, 2000u64)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let _ = client.buckets.remove(sess.cdp_session_id)
+}
+
+pub fn session_eval_raw(
+    mut client: CdpClient,
+    cdp_sid: str,
+    expr: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let params = "{\"expression\":${json_quote(expr)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let res = client.call(cdp_sid, "Runtime.evaluate", params, timeout_ms)?
+    match json_get_eval_str(res) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn session_navigate(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    url: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    client.clear_events(sess.cdp_session_id)
+    let prev_loads = client.load_count(sess.cdp_session_id)
+    let params = "{\"url\":${json_quote(url)}}"
+    let _ = client.call(sess.cdp_session_id, "Page.navigate", params, timeout_ms)?
+    let _ = client.wait_for_load(sess.cdp_session_id, prev_loads, timeout_ms)?
+    // Brief settle window so images, async fetches, and immediate timers finish
+    client.drain_events(120u64)?
+    sess.url = url.clone()
+    sess.refs.clear()
+    sess.last_used_ms = now_ms()
+}
+
+pub fn session_map(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+) -> MapReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let t = std.time.Timer.start()
+    let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_MAP_JS, 8000u64)?
+    let elapsed = t.elapsed_ms()
+    let report = build_map_report(raw_json, sess.session_id, sess.viewport.name, elapsed)?
+    sess.refs = report.elements.clone()
+    sess.last_used_ms = now_ms()
+    report
+}
+
+pub fn session_check(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+) -> CheckReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let t = std.time.Timer.start()
+    client.drain_events(60u64)?
+    let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_GEOM_JS, 8000u64)?
+    let snap: GeomSnapshot = try {
+        std.json.decode<GeomSnapshot>(raw_json)?
+    } catch {
+        e => fail berr("geom_decode", "failed to decode geometry snapshot: ${e.format()}")
+    }
+    let raw_dom_bytes = snap.raw_dom_bytes
+    let page_url = redact_text(snap.url)
+    let console_logs = client.get_console(sess.cdp_session_id)
+    let network_logs = client.get_network(sess.cdp_session_id)
+    let bugs = classify_geometry_bugs(snap, sess.viewport.name, console_logs, network_logs)
+    let summary = summarize_bugs(bugs)
+    let elapsed = t.elapsed_ms()
+
+    let vps: Vec<str> = [sess.viewport.name.clone()]
+    let report = CheckReport {
+        ok: summary.total_bugs == 0u64,
+        url: page_url,
+        viewports: move vps,
+        bugs: move bugs,
+        summary,
+        raw_dom_bytes,
+        compact_bytes: 0u64,
+        bytes_saved_pct: 0.0,
+        elapsed_ms: elapsed,
+    }
+    let encoded_len = std.json.encode(report).len()
+    let saved_pct: f64 = if raw_dom_bytes > 0u64 && encoded_len < raw_dom_bytes {
+        let diff = (raw_dom_bytes - encoded_len).to_f64()
+        let pct = (diff * 100.0) / raw_dom_bytes.to_f64()
+        ((pct * 100.0).to_i64().to_f64()) / 100.0
+    } else {
+        0.0
+    }
+    report.compact_bytes = encoded_len
+    report.bytes_saved_pct = saved_pct
+    sess.last_used_ms = now_ms()
+    report
+}
+
+fn check_single_viewport_isolated(
+    ws_url: str,
+    url: str,
+    vp: ViewportSpec,
+    timeout_ms: u64,
+) -> CheckReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let client = CdpClient.connect(ws_url, 5000u64)?
+    let sess_res = try { session_create(mut client, "check-${vp.name}", vp)? }
+    let sess = match move sess_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            CdpClient.close(move client)
+            fail e
+        },
+    }
+    let nav_res = try { session_navigate(mut client, mut sess, url, timeout_ms)? }
+    if nav_res is .Err(e) {
+        session_close(mut client, sess)
+        CdpClient.close(move client)
+        fail e
+    }
+    let chk_res = try { session_check(mut client, mut sess)? }
+    session_close(mut client, sess)
+    CdpClient.close(move client)
+    match move chk_res {
+        .Ok(r) => move r,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_check_multi_viewport(
+    ws_url: str,
+    url: str,
+    viewports: Vec<ViewportSpec>,
+    timeout_ms: u64,
+) -> CheckReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let t = std.time.Timer.start()
+    if viewports.len() == 1u64 {
+        let r = check_single_viewport_isolated(ws_url, url, viewports[0].clone(), timeout_ms)?
+        return r
+    }
+
+    let results: Vec<Result<CheckReport, BviewError>> = std.tasks.par_map(viewports, { vp =>
+        try { check_single_viewport_isolated(ws_url, url, vp, timeout_ms)? }
+    })
+
+    let all_bugs: Vec<Bug> = Vec.new()
+    let vp_names: Vec<str> = Vec.new()
+    let max_raw_bytes: u64 = 0u64
+    let final_url = redact_text(url)
+
+    for res in move results {
+        let rep = res?
+        for vn in rep.viewports {
+            vp_names.push(vn.clone())
+        }
+        if rep.raw_dom_bytes > max_raw_bytes {
+            max_raw_bytes = rep.raw_dom_bytes
+        }
+        if !rep.url.is_empty() {
+            final_url = rep.url.clone()
+        }
+        for b in rep.bugs {
+            all_bugs.push(b.clone())
+        }
+    }
+
+    let summary = summarize_bugs(all_bugs)
+    let elapsed = t.elapsed_ms()
+    let merged = CheckReport {
+        ok: summary.total_bugs == 0u64,
+        url: final_url,
+        viewports: move vp_names,
+        bugs: move all_bugs,
+        summary,
+        raw_dom_bytes: max_raw_bytes,
+        compact_bytes: 0u64,
+        bytes_saved_pct: 0.0,
+        elapsed_ms: elapsed,
+    }
+    let encoded_len = std.json.encode(merged).len()
+    let saved_pct: f64 = if max_raw_bytes > 0u64 && encoded_len < max_raw_bytes {
+        let diff = (max_raw_bytes - encoded_len).to_f64()
+        let pct = (diff * 100.0) / max_raw_bytes.to_f64()
+        ((pct * 100.0).to_i64().to_f64()) / 100.0
+    } else {
+        0.0
+    }
+    merged.compact_bytes = encoded_len
+    merged.bytes_saved_pct = saved_pct
+    merged
+}
+
+fn resolve_ref(sess: BrowserSession, ref_id: u64) -> Option<MapElement> {
+    for el in sess.refs {
+        if el.ref_id == ref_id {
+            return .Some(el.clone())
+        }
+    }
+    .None
+}
+
+pub fn session_click(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    selector: str,
+    ref_id: u64,
+    by_ref: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let target_sel = if by_ref {
+        match resolve_ref(sess, ref_id) {
+            .Some(el) => el.selector,
+            .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
+        }
+    } else {
+        selector.clone()
+    }
+    let js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); el.click(); return 'OK'; })()"
+    let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    if out != "OK" {
+        fail berr("not_found", "element not found for click: $target_sel")
+    }
+    client.drain_events(40u64)?
+    sess.last_used_ms = now_ms()
+    target_sel
+}
+
+pub fn session_fill(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    selector: str,
+    ref_id: u64,
+    by_ref: bool,
+    value: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let target_sel = if by_ref {
+        match resolve_ref(sess, ref_id) {
+            .Some(el) => el.selector,
+            .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
+        }
+    } else {
+        selector.clone()
+    }
+    let js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return 'NOT_FOUND'; el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return 'OK'; })()"
+    let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    if out != "OK" {
+        fail berr("not_found", "element not found for fill: $target_sel")
+    }
+    client.drain_events(30u64)?
+    sess.last_used_ms = now_ms()
+    target_sel
+}
+
+pub fn session_type(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    text: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let params = "{\"text\":${json_quote(text)}}"
+    let _ = client.call(sess.cdp_session_id, "Input.insertText", params, 5000u64)?
+    sess.last_used_ms = now_ms()
+}
+
+pub fn session_press(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    key: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let code_num: i64 = if key == "Enter" {
+        13i64
+    } else if key == "Tab" {
+        9i64
+    } else if key == "Escape" {
+        27i64
+    } else if key == "Backspace" {
+        8i64
+    } else if key == "Space" || key == " " {
+        32i64
+    } else if key == "ArrowUp" {
+        38i64
+    } else if key == "ArrowDown" {
+        40i64
+    } else if key == "ArrowLeft" {
+        37i64
+    } else if key == "ArrowRight" {
+        39i64
+    } else {
+        0i64
+    }
+    let key_name = if key == "Space" { " " } else { key.clone() }
+    let down_p = "{\"type\":\"keyDown\",\"key\":${json_quote(key_name)},\"windowsVirtualKeyCode\":${code_num}}"
+    let up_p = "{\"type\":\"keyUp\",\"key\":${json_quote(key_name)},\"windowsVirtualKeyCode\":${code_num}}"
+    let _ = client.call(sess.cdp_session_id, "Input.dispatchKeyEvent", down_p, 5000u64)?
+    let _ = client.call(sess.cdp_session_id, "Input.dispatchKeyEvent", up_p, 5000u64)?
+    client.drain_events(30u64)?
+    sess.last_used_ms = now_ms()
+}
+
+pub fn session_wait(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    selector_or_ms: str,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let parsed_ms: Option<u64> = try { std.num.parse_u64(selector_or_ms.trim())? }
+    if parsed_ms is .Some(ms) {
+        client.drain_events(ms)?
+        sess.last_used_ms = now_ms()
+        return true
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1000000u64
+    let check_js = "(() => { const el = document.querySelector(${json_quote(selector_or_ms)}); if (!el) return '0'; const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') return '0'; return '1'; })()"
+    while std.sys.Clock.now() < deadline_ns {
+        let found = session_eval_raw(mut client, sess.cdp_session_id, check_js, 3000u64)?
+        if found == "1" {
+            sess.last_used_ms = now_ms()
+            return true
+        }
+        client.drain_events(40u64)?
+    }
+    fail berr("wait_timeout", "timed out waiting for selector: $selector_or_ms")
+}
+
+pub fn session_eval(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    js: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let out = session_eval_raw(mut client, sess.cdp_session_id, js, timeout_ms)?
+    sess.last_used_ms = now_ms()
+    redact_text(out)
+}
+
+pub fn session_screenshot(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    out_path: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { BviewError } {
+    let res = client.call(sess.cdp_session_id, "Page.captureScreenshot", "{\"format\":\"png\"}", 10000u64)?
+    let b64 = match json_get_str_field(res, "data") {
+        .Some(d) => d,
+        .None => fail berr("screenshot_data", "Page.captureScreenshot returned no data"),
+    }
+    let b64_bytes = std.bytes.Bytes.with_capacity(b64.len())
+    b64_bytes.push_str(b64)
+    let png_bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard)?
+    } catch {
+        _ => fail berr("screenshot_b64", "failed to decode PNG base64")
+    }
+    let n = png_bytes.len()
+    try {
+        std.sys.Fs.write(out_path, png_bytes)?
+    } catch {
+        e => fail berr("screenshot_write", "failed to write screenshot: ${e.path}")
+    }
+    sess.last_used_ms = now_ms()
+    n
+}

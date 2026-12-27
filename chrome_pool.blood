@@ -1,0 +1,520 @@
+namespace bview
+
+// Pure-Blood Headless Chrome Pool & Isolated Ephemeral Lifecycle
+
+pub fn default_state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BVIEW_STATE_DIR") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => std.path.join(std.sys.temp_dir(), "bview-pool"),
+    }
+}
+
+pub fn state_file_path(state_dir: str) -> str {
+    std.path.join(state_dir, "state.json")
+}
+
+fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.exists(path)? } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn fs_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    match try { std.sys.Fs.remove_tree(path)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    match try { std.sys.Fs.remove(path)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn kill_quiet(pid: u32, sig: i32) needs { std.sys.Process } {
+    match try { std.sys.Process.kill(pid.to_u64(), sig)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn find_chrome_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BVIEW_CHROME_BIN") is .Some(env_bin) {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() && fs_exists_ok(trimmed) {
+            return .Some(trimmed)
+        }
+    }
+
+    if std.os.macos() {
+        let mac_candidates: Vec<str> = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        ]
+        for path in mac_candidates {
+            if fs_exists_ok(path) {
+                return .Some(path.clone())
+            }
+        }
+    }
+
+    let path_names: Vec<str> = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "brave-browser",
+        "microsoft-edge",
+    ]
+    for name in path_names {
+        if std.sys.which(name, std.sys.WhichMode.AllowScripts) is .Some(found) {
+            return .Some(found)
+        }
+    }
+
+    .None
+}
+
+pub fn make_isolated_profile_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } fails { BviewError } {
+    let base = std.sys.temp_dir()
+    let rnd: Vec<u8> = match try { std.sys.Random.bytes(8u64)? } {
+        .Ok(v) => v,
+        .Err(_) => [0x42u8, 0x56u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8],
+    }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let pid = std.sys.Process.pid()
+    let dir_name = "${prefix}-${pid}-${hex}"
+    let full = std.path.join(base, dir_name)
+    try {
+        std.sys.Fs.create_dir_mode(full, 0o700u32)?
+    } catch {
+        e => fail berr("profile_dir", "failed to create isolated profile dir: ${e.path}")
+    }
+    full
+}
+
+pub struct ChromeInstance {
+    pub child: std.sys.IoChild,
+    pub pid: u32,
+    pub port: u16,
+    pub ws_url: str,
+    pub user_data_dir: str,
+    pub chrome_bin: str,
+}
+
+fn build_chrome_args(user_data_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = [
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=${user_data_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-default-apps",
+        "--disable-popup-blocking",
+        "--disable-translate",
+        "--metrics-recording-only",
+        "--mute-audio",
+        "--hide-scrollbars",
+        "--password-store=basic",
+        "--use-mock-keychain",
+    ]
+    if std.os.linux() {
+        args.push("--disable-dev-shm-usage")
+        let no_sandbox = match std.sys.Env.var("BVIEW_NO_SANDBOX") {
+            .Some(v) => v.trim() == "1" || ascii_lower(v.trim()) == "true",
+            .None => false,
+        }
+        if no_sandbox {
+            args.push("--no-sandbox")
+        }
+    }
+    args.push("about:blank")
+    args
+}
+
+pub fn ChromeInstance.launch() -> ChromeInstance needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { BviewError } {
+    if is_kill_switch_on() {
+        fail berr("bypassed", "BVIEW_OFF is active; refusing to launch Chrome")
+    }
+    let bin = match find_chrome_binary() {
+        .Some(p) => p,
+        .None => fail berr("chrome_not_found", "no Chrome/Chromium binary found (set BVIEW_CHROME_BIN)"),
+    }
+    let profile_dir = make_isolated_profile_dir("bview-chrome")?
+    let args = build_chrome_args(profile_dir)
+
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => {
+            fs_remove_tree_quiet(profile_dir)
+            fail berr("chrome_spawn", "failed to spawn headless Chrome: ${e.path}")
+        }
+    }
+    let pid = child.pid()
+
+    // Wait up to 10s for <user_data_dir>/DevToolsActivePort to appear
+    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + 10000u64 * 1000000u64
+    let port: u16 = 0u16
+    let ws_path = ""
+
+    while std.sys.Clock.now() < deadline_ns {
+        let exited: Option<std.sys.Exit> = match try { child.try_wait()? } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if exited.is_some() {
+            std.sys.IoChild.abort(move child)
+            fs_remove_tree_quiet(profile_dir)
+            fail berr("chrome_exited", "headless Chrome exited prematurely during startup")
+        }
+        if fs_exists_ok(port_file) {
+            let content_opt: Option<str> = try { std.sys.Fs.read_text(port_file)? }
+            let content = content_opt ?? ""
+            let lines = content.lines()
+            if lines.len() >= 2u64 {
+                let p_str = lines[0].trim()
+                let path_str = lines[1].trim()
+                let parsed_opt: Option<u64> = try { std.num.parse_u64(p_str)? }
+                let parsed = parsed_opt ?? 0u64
+                if parsed > 0u64 && parsed <= 65535u64 && path_str.starts_with("/") {
+                    port = parsed.to_u16()
+                    ws_path = path_str
+                    break
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(15i64))
+    }
+
+    if port == 0u16 {
+        std.sys.IoChild.abort(move child)
+        fs_remove_tree_quiet(profile_dir)
+        fail berr("chrome_timeout", "timed out waiting for headless Chrome DevToolsActivePort")
+    }
+
+    // Verify /json/version responds over 127.0.0.1 and resolve canonical ws_url
+    let ws_url = "ws://127.0.0.1:${port}${ws_path}"
+    let verified = false
+    let v_deadline = std.sys.Clock.now() + 5000u64 * 1000000u64
+    while std.sys.Clock.now() < v_deadline {
+        let ver_res = try { http_get_loopback(port, "/json/version", 1000u64)? }
+        if ver_res is .Ok(body) {
+            if json_get_str_field(body, "webSocketDebuggerUrl") is .Some(u) {
+                ws_url = u
+            }
+            verified = true
+            break
+        }
+        std.time.sleep(std.time.millis(20i64))
+    }
+
+    if !verified {
+        std.sys.IoChild.abort(move child)
+        fs_remove_tree_quiet(profile_dir)
+        fail berr("chrome_cdp", "Chrome HTTP DevTools endpoint did not respond on 127.0.0.1:${port}")
+    }
+
+    ChromeInstance {
+        child: move child,
+        pid,
+        port,
+        ws_url,
+        user_data_dir: profile_dir,
+        chrome_bin: bin,
+    }
+}
+
+pub fn ChromeInstance.shutdown(move inst: ChromeInstance) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ChromeInstance { child, pid: _, port: _, ws_url, user_data_dir, chrome_bin: _ } = move inst
+    // Attempt graceful Browser.close over CDP first
+    let conn_res = try { CdpClient.connect(ws_url, 500u64)? }
+    match move conn_res {
+        .Ok(c) => {
+            match try { c.call("", "Browser.close", "{}", 500u64)? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            CdpClient.close(move c)
+        },
+        .Err(_) => (),
+    }
+    // Give Chrome up to 250ms to exit cleanly, then abort process group
+    let exited: Option<std.sys.Exit> = match try { child.wait_within(250u64 * 1000000u64)? } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    if exited.is_some() {
+        match try { std.sys.IoChild.wait(move child)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+    fs_remove_tree_quiet(user_data_dir)
+}
+
+pub fn pid_is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let res = try { std.sys.Process.kill(pid.to_u64(), 0i32)? }
+    res.is_ok()
+}
+
+pub fn load_daemon_state(state_dir: str) -> Option<DaemonState> needs { std.sys.Fs, std.sys.Process } {
+    let path = state_file_path(state_dir)
+    if !fs_exists_ok(path) {
+        return .None
+    }
+    let text_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text_opt else { return .None }
+    let st_opt: Option<DaemonState> = try { std.json.decode<DaemonState>(text)? }
+    let .Some(st) = st_opt else { return .None }
+    if !pid_is_alive(st.daemon_pid) || !pid_is_alive(st.chrome_pid) {
+        return .None
+    }
+    .Some(st)
+}
+
+pub fn save_daemon_state(state_dir: str, st: DaemonState) needs { std.sys.Fs } fails { BviewError } {
+    if !fs_exists_ok(state_dir) {
+        let mk_res = try { std.sys.Fs.create_dir_mode(state_dir, 0o700u32)? }
+        if mk_res.is_err() {
+            try { std.sys.Fs.make_dir_all(state_dir)? } catch {
+                e => fail berr("state_dir", "failed to create state dir: ${e.path}")
+            }
+        }
+    }
+    let path = state_file_path(state_dir)
+    let encoded = std.json.encode(st)
+    try {
+        std.sys.write_text(path, encoded)?
+    } catch {
+        e => fail berr("state_write", "failed to write daemon state: ${e.path}")
+    }
+}
+
+pub fn remove_daemon_state(state_dir: str) needs { std.sys.Fs } {
+    fs_remove_quiet(state_file_path(state_dir))
+}
+
+// Lightweight line-delimited JSON IPC client to talk to the local daemon (127.0.0.1 only)
+pub fn daemon_rpc(st: DaemonState, req: DaemonRequest, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BviewError } {
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64() + 1i64,
+        nsec: 0i64,
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(st.daemon_port), .Some(ts))?
+    } catch {
+        _ => fail berr("daemon_connect", "failed to connect to bview daemon on 127.0.0.1:${st.daemon_port}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let line = std.json.encode(req)
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    tx.push_str(line)
+    tx.push_byte(10u8)
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        _ => fail berr("daemon_send", "failed sending request to bview daemon")
+    }
+    match try { std.sys.Net.shutdown_write(fd)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1000000u64
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail berr("daemon_timeout", "timed out waiting for bview daemon response")
+        }
+        let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
+        if !poll_readable(fd, rem_ms)? {
+            fail berr("daemon_timeout", "timed out polling bview daemon")
+        }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
+            .Ok(got) => got,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let v = rx.view_of()
+        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 {
+            break
+        }
+    }
+
+    let resp_str = try { rx.to_str()? } catch { _ => fail berr("daemon_utf8", "non-UTF8 daemon response") }
+    let trimmed = resp_str.trim()
+    if trimmed.is_empty() {
+        fail berr("daemon_empty", "empty response from bview daemon")
+    }
+    try {
+        std.json.decode<DaemonResponse>(trimmed)?
+    } catch {
+        _ => fail berr("daemon_decode", "invalid JSON response from bview daemon")
+    }
+}
+
+pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { BviewError } {
+    if is_kill_switch_on() {
+        fail berr("bypassed", "BVIEW_OFF is active")
+    }
+    if load_daemon_state(state_dir) is .Some(st) {
+        let ping = empty_daemon_request(st.token, "status")
+        let res = try { daemon_rpc(st, ping, 1500u64)? }
+        if res.is_ok() {
+            return st
+        }
+    }
+
+    // Spawn detached `bview __daemon --state-dir <state_dir>`
+    let self_bin: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail berr("self_path", "failed to resolve bview binary path: ${e.path}")
+    }
+    let cmd = std.sys.Command {
+        program: self_bin,
+        args: ["__daemon", "--state-dir", state_dir.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail berr("daemon_spawn", "failed to start bview daemon: ${e.path}")
+    }
+    let det_res = std.sys.IoChild.detach(move child)
+    match move det_res {
+        .Ok(_) => (),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: failed_child, error: _ } = move de
+            std.sys.IoChild.abort(move failed_child)
+            fail berr("daemon_detach", "failed to detach bview daemon")
+        },
+    }
+
+    // Wait up to 12s for daemon state.json + responsive status RPC
+    let deadline_ns = std.sys.Clock.now() + 12000u64 * 1000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        if load_daemon_state(state_dir) is .Some(st) {
+            let ping = empty_daemon_request(st.token, "status")
+            let res = try { daemon_rpc(st, ping, 1000u64)? }
+            if res.is_ok() {
+                return st
+            }
+        }
+        std.time.sleep(std.time.millis(30i64))
+    }
+    fail berr("daemon_start_timeout", "timed out waiting for bview daemon to become ready")
+}
+
+pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let st_opt = load_daemon_state(state_dir)
+    let .Some(st) = st_opt else {
+        remove_daemon_state(state_dir)
+        return false
+    }
+    let req = empty_daemon_request(st.token, "shutdown")
+    match try { daemon_rpc(st, req, 3000u64)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    // Wait up to 2s for daemon + chrome to exit cleanly
+    let deadline_ns = std.sys.Clock.now() + 2000u64 * 1000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        if !pid_is_alive(st.daemon_pid) && !pid_is_alive(st.chrome_pid) {
+            break
+        }
+        std.time.sleep(std.time.millis(25i64))
+    }
+    if pid_is_alive(st.chrome_pid) {
+        kill_quiet(st.chrome_pid, std.sys.SIGKILL)
+    }
+    if pid_is_alive(st.daemon_pid) {
+        kill_quiet(st.daemon_pid, std.sys.SIGKILL)
+    }
+    if !st.user_data_dir.is_empty() {
+        fs_remove_tree_quiet(st.user_data_dir)
+    }
+    remove_daemon_state(state_dir)
+    true
+}
+
+pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bin_opt = find_chrome_binary()
+    let (found, bin) = match bin_opt {
+        .Some(b) => (true, b),
+        .None => (false, ""),
+    }
+    let running = load_daemon_state(state_dir).is_some()
+    let ks = is_kill_switch_on()
+    let os_name = if std.os.macos() {
+        "macos"
+    } else if std.os.linux() {
+        "linux"
+    } else {
+        "other"
+    }
+    DoctorReport {
+        ok: found && !ks,
+        os: os_name,
+        chrome_found: found,
+        chrome_bin: bin,
+        kill_switch_active: ks,
+        daemon_running: running,
+        state_dir: state_dir.clone(),
+    }
+}

@@ -1,6 +1,457 @@
 namespace bview
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(std.bytes.of_str("bview 0.1.0\n").view_of())?
-    0u8
+// bview CLI Entrypoint
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = r#"bview 0.1.0 — pure-Blood invisible multi-agent headless CDP browser & visual-QA bug hunter
+
+Usage:
+  bview up | down | status | doctor [--json]
+  bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--json]
+  bview nav <url> [--session ID] [--json]
+  bview map [<url>] [--session ID] [--viewport ...] [--json]
+  bview check [<url>] [--session ID] [--viewport ...] [--viewports desktop,iphone15] [--json]
+  bview click <selector> | --ref <N> [--session ID] [--json]
+  bview fill (<selector> | --ref <N>) <value> [--session ID] [--json]
+  bview type <text> [--session ID] [--json]
+  bview press <key> [--session ID] [--json]
+  bview wait <selector-or-ms> [--session ID] [--timeout-ms N] [--json]
+  bview eval <js> [--session ID] [--json]
+  bview console [--session ID] [--json]
+  bview network [--session ID] [--json]
+  bview screenshot <out.png> [--session ID] [--viewport ...] [--json]
+  bview sessions [--json]
+  bview close <session_id> [--json]
+  bview torture-check [--all] [--json]
+  bview mcp
+
+Environment:
+  BVIEW_OFF=1            Kill switch: CLI exits 78, MCP returns {"bypassed":true}, 0 Chrome spawns
+  BVIEW_CHROME_BIN=PATH  Override Chrome/Chromium binary path
+  BVIEW_STATE_DIR=DIR    Override pool state directory
+  BVIEW_SESSION_TTL_SEC  Idle context auto-reap TTL in seconds (default 300)
+"#
+
+struct ParsedArgs {
+    cmd: str,
+    pos: Vec<str>,
+    json_out: bool,
+    session_id: str,
+    viewport: str,
+    viewports: str,
+    ref_id: u64,
+    by_ref: bool,
+    timeout_ms: u64,
+    state_dir: str,
+}
+
+fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { BviewError } {
+    let pa = ParsedArgs {
+        cmd: "",
+        pos: Vec.new(),
+        json_out: false,
+        session_id: "",
+        viewport: "",
+        viewports: "",
+        ref_id: 0u64,
+        by_ref: false,
+        timeout_ms: 10000u64,
+        state_dir: default_state.clone(),
+    }
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = raw[i]
+        if a == "--json" {
+            pa.json_out = true
+        } else if a == "--all" {
+            // Accepted for torture-check --all
+            ()
+        } else if a == "--session" && i + 1u64 < n {
+            i = i + 1u64
+            pa.session_id = raw[i].clone()
+        } else if a == "--viewport" && i + 1u64 < n {
+            i = i + 1u64
+            pa.viewport = raw[i].clone()
+        } else if a == "--viewports" && i + 1u64 < n {
+            i = i + 1u64
+            pa.viewports = raw[i].clone()
+        } else if a == "--ref" && i + 1u64 < n {
+            i = i + 1u64
+            let r: u64 = try {
+                std.num.parse_u64(raw[i])?
+            } catch {
+                _ => fail berr("invalid_ref", "invalid --ref value: ${raw[i]}")
+            }
+            pa.by_ref = true
+            pa.ref_id = r
+        } else if a == "--timeout-ms" && i + 1u64 < n {
+            i = i + 1u64
+            let ms: u64 = try {
+                std.num.parse_u64(raw[i])?
+            } catch {
+                _ => fail berr("invalid_timeout", "invalid --timeout-ms value: ${raw[i]}")
+            }
+            pa.timeout_ms = ms
+        } else if a == "--state-dir" && i + 1u64 < n {
+            i = i + 1u64
+            pa.state_dir = raw[i].clone()
+        } else if pa.cmd.is_empty() {
+            pa.cmd = a.clone()
+        } else {
+            pa.pos.push(a.clone())
+        }
+        i = i + 1u64
+    }
+    pa
+}
+
+fn out_println(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("bview: stdout write failed")
+    }
+}
+
+fn looks_like_url(s: str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") || s.starts_with("about:") || s.starts_with("data:")
+}
+
+fn format_check_human(rep: CheckReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let status = if rep.ok { "PASS" } else { "FAIL" }
+    b.push_str("bview check ${status}: ${rep.summary.total_bugs} bugs across ${rep.viewports.len()} viewport(s) (${rep.elapsed_ms}ms, -${rep.bytes_saved_pct}% bytes)\n")
+    for bug in rep.bugs {
+        b.push_str("  [${bug.kind}] (${bug.viewport}) ${bug.selector}: ${bug.detail}\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn format_torture_human(rep: TortureReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let tag = if rep.ok { "PASS" } else { "FAIL" }
+    b.push_str("bview torture-check ${tag}: ${rep.passed_count}/${rep.total_count} checks passed in ${rep.total_elapsed_ms}ms\n")
+    for c in rep.cases {
+        let mark = if c.passed { "PASS" } else { "FAIL" }
+        b.push_str("  [${mark}] ${c.name} (${c.elapsed_ms}ms) — ${c.detail}\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let cmd = pa.cmd
+    if cmd.is_empty() || cmd == "--help" || cmd == "-h" || cmd == "help" {
+        out_println(USAGE)
+        return 0u8
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        out_println("bview ${VERSION}")
+        return 0u8
+    }
+
+    // Internal background daemon mode
+    if cmd == "__daemon" {
+        return run_daemon_main(pa.state_dir)
+    }
+
+    // Dedicated stdio MCP server (handles BVIEW_OFF=1 internally with {"bypassed":true})
+    if cmd == "mcp" {
+        return run_mcp_server(pa.state_dir)
+    }
+
+    // Doctor works even when BVIEW_OFF=1 (reports kill_switch_active: true, 0 Chrome spawns)
+    if cmd == "doctor" {
+        let rep = run_doctor(pa.state_dir)
+        if pa.json_out {
+            out_println(std.json.encode(rep))
+        } else {
+            let st_txt = if rep.ok { "OK" } else { "WARN" }
+            out_println("bview doctor: ${st_txt} | os=${rep.os} | chrome=${rep.chrome_bin} | daemon=${rep.daemon_running} | kill_switch=${rep.kill_switch_active}")
+        }
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+
+    // Global kill switch: exit 78 immediately with 0 Chrome processes launched!
+    if is_kill_switch_on() {
+        if pa.json_out {
+            out_println("{\"bypassed\":true}")
+        } else {
+            out_println("bview bypassed (BVIEW_OFF=1)")
+        }
+        return 78u8
+    }
+
+    if cmd == "torture-check" {
+        let rep_res = try { run_torture_suite()? }
+        return match move rep_res {
+            .Ok(rep) => {
+                if pa.json_out {
+                    out_println(std.json.encode(rep))
+                } else {
+                    out_println(format_torture_human(rep))
+                }
+                if rep.ok { 0u8 } else { 1u8 }
+            },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    if cmd == "down" {
+        let stopped = stop_daemon(pa.state_dir)
+        if pa.json_out {
+            out_println("{\"stopped\":${stopped}}")
+        } else if stopped {
+            out_println("bview daemon stopped")
+        } else {
+            out_println("bview daemon was not running")
+        }
+        return 0u8
+    }
+
+    if cmd == "status" {
+        let st_opt = load_daemon_state(pa.state_dir)
+        match st_opt {
+            .Some(st) => {
+                let req = empty_daemon_request(st.token, "status")
+                let res = try { daemon_rpc(st, req, 2000u64)? }
+                match move res {
+                    .Ok(resp) if resp.ok => {
+                        out_println(resp.payload_json)
+                        return 0u8
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+        let offline = PoolStatus {
+            running: false,
+            daemon_pid: 0u32,
+            daemon_port: 0u16,
+            chrome_pid: 0u32,
+            chrome_port: 0u16,
+            chrome_bin: "",
+            session_count: 0u64,
+            ws_url: "",
+        }
+        if pa.json_out {
+            out_println(std.json.encode(offline))
+        } else {
+            out_println("bview daemon: stopped")
+        }
+        return 0u8
+    }
+
+    if cmd == "up" {
+        let st_res = try { ensure_daemon_running(pa.state_dir)? }
+        return match move st_res {
+            .Ok(st) => {
+                let req = empty_daemon_request(st.token, "status")
+                let resp_res = try { daemon_rpc(st, req, 3000u64)? }
+                match move resp_res {
+                    .Ok(resp) if resp.ok => {
+                        if pa.json_out {
+                            out_println(resp.payload_json)
+                        } else {
+                            out_println("bview daemon up (pid=${st.daemon_pid}, chrome_pid=${st.chrome_pid}, port=${st.chrome_port})")
+                        }
+                        0u8
+                    },
+                    _ => 1u8,
+                }
+            },
+            .Err(e) => {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                }
+                1u8
+            },
+        }
+    }
+
+    // All remaining commands use the running daemon (auto-starting it on demand)
+    let st_res = try { ensure_daemon_running(pa.state_dir)? }
+    let st = match move st_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            if pa.json_out {
+                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            return 1u8
+        },
+    }
+
+    let req = empty_daemon_request(st.token, cmd)
+    req.session_id = pa.session_id.clone()
+    req.viewport = pa.viewport.clone()
+    req.viewports = pa.viewports.clone()
+    req.ref_id = pa.ref_id
+    req.by_ref = pa.by_ref
+    req.timeout_ms = pa.timeout_ms
+
+    if cmd == "open" || cmd == "nav" {
+        if pa.pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview ${cmd} <url>")
+            return 2u8
+        }
+        req.url = pa.pos[0].clone()
+    } else if cmd == "map" || cmd == "check" {
+        if !pa.pos.is_empty() {
+            if looks_like_url(pa.pos[0]) {
+                req.url = pa.pos[0].clone()
+            } else if req.session_id.is_empty() {
+                req.session_id = pa.pos[0].clone()
+            }
+        }
+        if cmd == "check" && !req.url.is_empty() && req.viewports.is_empty() && !req.viewport.is_empty() {
+            req.viewports = req.viewport.clone()
+        }
+    } else if cmd == "click" {
+        if !req.by_ref {
+            if pa.pos.is_empty() {
+                std.sys.Stdio.eprintln("usage: bview click <selector> | --ref <N>")
+                return 2u8
+            }
+            req.selector = pa.pos[0].clone()
+        }
+    } else if cmd == "fill" {
+        if req.by_ref {
+            if pa.pos.is_empty() {
+                std.sys.Stdio.eprintln("usage: bview fill --ref <N> <value>")
+                return 2u8
+            }
+            req.value = pa.pos[0].clone()
+        } else {
+            if pa.pos.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: bview fill <selector> <value>")
+                return 2u8
+            }
+            req.selector = pa.pos[0].clone()
+            req.value = pa.pos[1].clone()
+        }
+    } else if cmd == "type" || cmd == "press" || cmd == "eval" {
+        if pa.pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview ${cmd} <arg>")
+            return 2u8
+        }
+        req.value = pa.pos[0].clone()
+    } else if cmd == "wait" {
+        if pa.pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview wait <selector-or-ms>")
+            return 2u8
+        }
+        req.selector = pa.pos[0].clone()
+    } else if cmd == "screenshot" {
+        if pa.pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: bview screenshot <out.png>")
+            return 2u8
+        }
+        req.out_path = pa.pos[0].clone()
+    } else if cmd == "close" {
+        if !pa.pos.is_empty() {
+            req.session_id = pa.pos[0].clone()
+        }
+    } else if cmd == "console" || cmd == "network" || cmd == "sessions" {
+        ()
+    } else {
+        std.sys.Stdio.eprintln("unknown command: ${cmd} (run bview --help)")
+        return 2u8
+    }
+
+    let rpc_res = try { daemon_rpc(st, req, req.timeout_ms + 10000u64)? }
+    match move rpc_res {
+        .Ok(resp) => {
+            if !resp.ok {
+                if pa.json_out {
+                    out_println("{\"ok\":false,\"code\":${json_quote(resp.error_code)},\"error\":${json_quote(resp.error_message)}}")
+                } else {
+                    std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
+                }
+                return 1u8
+            }
+            if pa.json_out {
+                out_println(resp.payload_json)
+            } else if cmd == "map" {
+                let dec = try { std.json.decode<MapReport>(resp.payload_json)? }
+                match move dec {
+                    .Ok(rep) => {
+                        out_println("map ${rep.url} [${rep.viewport}] (${rep.elements.len()} refs, -${rep.bytes_saved_pct}% bytes, ${rep.elapsed_ms}ms)")
+                        if !rep.compact_text.is_empty() {
+                            out_println(rep.compact_text)
+                        }
+                    },
+                    .Err(_) => out_println(resp.payload_json),
+                }
+            } else if cmd == "check" {
+                let dec = try { std.json.decode<CheckReport>(resp.payload_json)? }
+                match move dec {
+                    .Ok(rep) => {
+                        out_println(format_check_human(rep))
+                        return if rep.ok { 0u8 } else { 1u8 }
+                    },
+                    .Err(_) => out_println(resp.payload_json),
+                }
+            } else {
+                out_println(resp.payload_json)
+            }
+            0u8
+        },
+        .Err(e) => {
+            if pa.json_out {
+                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw_args = std.os.args()
+        let state_dir = default_state_dir()
+        let parsed = try { parse_cli_args(raw_args, state_dir)? }
+        match move parsed {
+            .Ok(pa) => dispatch_cli(pa),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                2u8
+            },
+        }
+    }
+}
+
+test "cli argument parsing" {
+    let pa = parse_cli_args(["check", "http://127.0.0.1:8080", "--viewports", "desktop,iphone15", "--json"], "/tmp/s")?
+    assert pa.cmd == "check"
+    assert pa.pos.len() == 1u64 && pa.pos[0] == "http://127.0.0.1:8080"
+    assert pa.viewports == "desktop,iphone15"
+    assert pa.json_out
+
+    let pa2 = parse_cli_args(["fill", "--ref", "3", "hello", "--session", "agent-1", "--timeout-ms", "2500"], "/tmp/s")?
+    assert pa2.cmd == "fill"
+    assert pa2.by_ref && pa2.ref_id == 3u64
+    assert pa2.pos.len() == 1u64 && pa2.pos[0] == "hello"
+    assert pa2.session_id == "agent-1"
+    assert pa2.timeout_ms == 2500u64
 }

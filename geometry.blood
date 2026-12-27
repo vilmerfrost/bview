@@ -1,0 +1,965 @@
+namespace bview
+
+// Pure-Blood Compact Interactive DOM Mapper & Geometry/Visual-QA Bug Engine
+
+@derive(std.Json)
+pub struct RawMapItem {
+    pub tag: str,
+    pub role: str,
+    pub label: str,
+    pub selector: str,
+    pub input_type: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub disabled: bool,
+}
+
+@derive(std.Json)
+pub struct RawMapPayload {
+    pub url: str,
+    pub raw_dom_bytes: u64,
+    pub items: Vec<RawMapItem>,
+}
+
+@derive(std.Json)
+pub struct GeomElem {
+    pub idx: i64,
+    pub parent_idx: i64,
+    pub tag: str,
+    pub role: str,
+    pub selector: str,
+    pub label: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub scroll_w: f64,
+    pub scroll_h: f64,
+    pub client_w: f64,
+    pub client_h: f64,
+    pub overflow_x: str,
+    pub overflow_y: str,
+    pub text_overflow: str,
+    pub position: str,
+    pub z_index: i64,
+    pub is_interactive: bool,
+    pub is_text_control: bool,
+    pub is_table_or_list_cell: bool,
+    pub in_scroll_container: bool,
+    pub in_modal: bool,
+    pub is_modal_or_backdrop: bool,
+    pub is_img: bool,
+    pub img_complete: bool,
+    pub img_natural_w: i64,
+    pub hidden: bool,
+    pub has_own_text: bool,
+    pub hit_top_idx: i64,
+    pub hit_top_selector: str,
+    pub hit_top_is_modal: bool,
+    pub hit_top_is_related: bool,
+}
+
+@derive(std.Json)
+pub struct GeomSnapshot {
+    pub url: str,
+    pub vw: f64,
+    pub vh: f64,
+    pub doc_scroll_w: f64,
+    pub doc_scroll_h: f64,
+    pub raw_dom_bytes: u64,
+    pub has_open_modal: bool,
+    pub elements: Vec<GeomElem>,
+}
+
+// Single fast JS probe for `bview map`: extracts ONLY visible interactive/semantic elements.
+// Never reads `.value` of `input[type=password]`.
+pub const EXTRACT_MAP_JS: str = r#"(() => {
+  const rawVw = window.innerWidth || 0;
+  const scrW = (window.screen && window.screen.width > 0) ? window.screen.width : rawVw;
+  const vw = (rawVw > 0 && scrW > 0) ? Math.min(rawVw, scrW) : (rawVw || scrW);
+  const vh = window.innerHeight || 0;
+  const rawBytes = document.documentElement ? document.documentElement.outerHTML.length : 0;
+  function cssPath(el) {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let tag = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+      let nth = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) nth++; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + nth + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join('>');
+  }
+  function isHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function getLabel(el) {
+    const tag = el.tagName.toLowerCase();
+    const itype = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && itype === 'password') {
+      return (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || 'password').trim().slice(0, 60);
+    }
+    let lbl = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+    if (!lbl && el.id) {
+      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lab) lbl = lab.innerText || '';
+    }
+    if (!lbl) lbl = el.innerText || el.textContent || '';
+    if (!lbl && tag === 'input' && itype !== 'password') lbl = el.getAttribute('name') || '';
+    return lbl.replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+  const sel = 'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="alert"],h1,h2,h3,[data-error],[aria-invalid="true"]';
+  const nodes = document.querySelectorAll(sel);
+  const items = [];
+  for (const el of nodes) {
+    if (isHidden(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    items.push({
+      tag: tag,
+      role: role,
+      label: getLabel(el),
+      selector: cssPath(el),
+      input_type: itype,
+      x: Math.round(r.left * 10) / 10,
+      y: Math.round(r.top * 10) / 10,
+      w: Math.round(r.width * 10) / 10,
+      h: Math.round(r.height * 10) / 10,
+      disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'
+    });
+  }
+  items.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+  return JSON.stringify({ url: location.href, raw_dom_bytes: rawBytes, items: items });
+})()"#
+
+// Single fast JS geometry snapshot collector for `bview check`.
+// Captures raw geometry facts only; ALL bug classification and 2D AABB math runs in pure Blood!
+pub const EXTRACT_GEOM_JS: str = r#"(() => {
+  const rawVw = window.innerWidth || 0;
+  const scrW = (window.screen && window.screen.width > 0) ? window.screen.width : rawVw;
+  const vw = (rawVw > 0 && scrW > 0) ? Math.min(rawVw, scrW) : (rawVw || scrW);
+  const vh = window.innerHeight || 0;
+  const docEl = document.documentElement;
+  const rawBytes = docEl ? docEl.outerHTML.length : 0;
+  const docScrollW = Math.max(docEl ? docEl.scrollWidth : 0, document.body ? document.body.scrollWidth : 0);
+  const docScrollH = Math.max(docEl ? docEl.scrollHeight : 0, document.body ? document.body.scrollHeight : 0);
+
+  function cssPath(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + CSS.escape(el.id);
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let tag = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+      let nth = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) nth++; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + nth + ')');
+      cur = cur.parentElement;
+    }
+    return parts.join('>');
+  }
+
+  function isHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isModalNode(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const ariaModal = (el.getAttribute('aria-modal') || '').toLowerCase();
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    const id = (el.id || '').toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog' || ariaModal === 'true') return true;
+    if (tag === 'dialog' && el.hasAttribute('open')) return true;
+    if (cls.includes('modal-backdrop') || cls.includes('backdrop') || id.includes('modal-backdrop')) {
+      const cs = getComputedStyle(el);
+      if (cs.position === 'fixed' || cs.position === 'absolute') return true;
+    }
+    return false;
+  }
+
+  const allNodes = Array.from(document.querySelectorAll('body *'));
+  let hasOpenModal = false;
+  const modalSet = new Set();
+  for (const el of allNodes) {
+    if (!isHidden(el) && isModalNode(el)) {
+      hasOpenModal = true;
+      modalSet.add(el);
+    }
+  }
+
+  function ancestorInModal(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (modalSet.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function ancestorScrollContainer(el) {
+    let cur = el.parentElement;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      if (cs.overflowX === 'auto' || cs.overflowX === 'scroll') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isTableOrListCell(el) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (tag === 'td' || tag === 'th' || role === 'cell' || role === 'gridcell' || role === 'listitem') return true;
+    let p = el.parentElement;
+    for (let d = 0; d < 2 && p; d++, p = p.parentElement) {
+      const pt = p.tagName.toLowerCase();
+      const pr = (p.getAttribute('role') || '').toLowerCase();
+      if (pt === 'td' || pt === 'th' || pr === 'cell' || pr === 'gridcell') return true;
+    }
+    return false;
+  }
+
+  function hasDirectText(el) {
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) return true;
+    }
+    return false;
+  }
+
+  function safeLabel(el) {
+    const tag = el.tagName.toLowerCase();
+    const itype = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && itype === 'password') {
+      return (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || 'password').trim().slice(0, 60);
+    }
+    const lbl = el.getAttribute('aria-label') || el.getAttribute('alt') || el.innerText || el.textContent || '';
+    return lbl.replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+
+  const interactiveTags = new Set(['button', 'a', 'input', 'select', 'textarea']);
+  const interactiveRoles = new Set(['button', 'link', 'tab', 'menuitem', 'checkbox', 'switch', 'radio', 'option']);
+  const textControlTags = new Set(['button', 'a', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'label', 'span', 'div', 'p', 'li']);
+
+  const idxMap = new Map();
+  const kept = [];
+
+  for (const el of allNodes) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg' || tag === 'path' || tag === 'g') continue;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const isInter = interactiveTags.has(tag) || interactiveRoles.has(role);
+    const isImg = tag === 'img';
+    const hidden = isHidden(el);
+    if (hidden) continue;
+
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    const isBadgeLike = cls.includes('badge') || cls.includes('pill') || cls.includes('chip') || cls.includes('tag');
+    const isTextCtrl = isInter || isBadgeLike || (textControlTags.has(tag) && hasDirectText(el));
+    const mayClip = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+    const mayOverflow = r.right > vw + 1 || r.left < -1;
+
+    if (!isInter && !isImg && !isBadgeLike && !mayClip && !mayOverflow && !modalSet.has(el)) continue;
+
+    const idx = kept.length;
+    idxMap.set(el, idx);
+    kept.push({ el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, r, cs });
+  }
+
+  const elements = [];
+  for (const item of kept) {
+    const { el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, r, cs } = item;
+    let parentIdx = -1;
+    let p = el.parentElement;
+    while (p) {
+      if (idxMap.has(p)) { parentIdx = idxMap.get(p); break; }
+      p = p.parentElement;
+    }
+
+    let hitTopIdx = -1;
+    let hitTopSelector = '';
+    let hitTopIsModal = false;
+    let hitTopIsRelated = true;
+
+    if (isInter && r.width > 0 && r.height > 0) {
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx >= 0 && cx <= vw && cy >= 0 && cy <= vh) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit) {
+          hitTopIsRelated = (hit === el || el.contains(hit) || hit.contains(el));
+          hitTopSelector = cssPath(hit);
+          hitTopIsModal = ancestorInModal(hit) || isModalNode(hit);
+          if (idxMap.has(hit)) hitTopIdx = idxMap.get(hit);
+        }
+      }
+    }
+
+    const zi = parseInt(cs.zIndex, 10);
+    elements.push({
+      idx: idx,
+      parent_idx: parentIdx,
+      tag: tag,
+      role: role,
+      selector: cssPath(el),
+      label: safeLabel(el),
+      x: Math.round(r.left * 10) / 10,
+      y: Math.round(r.top * 10) / 10,
+      w: Math.round(r.width * 10) / 10,
+      h: Math.round(r.height * 10) / 10,
+      scroll_w: el.scrollWidth || 0,
+      scroll_h: el.scrollHeight || 0,
+      client_w: el.clientWidth || 0,
+      client_h: el.clientHeight || 0,
+      overflow_x: cs.overflowX || 'visible',
+      overflow_y: cs.overflowY || 'visible',
+      text_overflow: cs.textOverflow || 'clip',
+      position: cs.position || 'static',
+      z_index: Number.isFinite(zi) ? zi : 0,
+      is_interactive: isInter,
+      is_text_control: isTextCtrl,
+      is_table_or_list_cell: isTableOrListCell(el),
+      in_scroll_container: ancestorScrollContainer(el),
+      in_modal: ancestorInModal(el),
+      is_modal_or_backdrop: modalSet.has(el),
+      is_img: isImg,
+      img_complete: isImg ? !!el.complete : false,
+      img_natural_w: isImg ? (el.naturalWidth || 0) : 0,
+      hidden: hidden,
+      has_own_text: hasDirectText(el),
+      hit_top_idx: hitTopIdx,
+      hit_top_selector: hitTopSelector,
+      hit_top_is_modal: hitTopIsModal,
+      hit_top_is_related: hitTopIsRelated
+    });
+  }
+
+  return JSON.stringify({
+    url: location.href,
+    vw: vw,
+    vh: vh,
+    doc_scroll_w: docScrollW,
+    doc_scroll_h: docScrollH,
+    raw_dom_bytes: rawBytes,
+    has_open_modal: hasOpenModal,
+    elements: elements
+  });
+})()"#
+
+pub fn build_map_report(
+    payload_json: str,
+    session_id: str,
+    viewport_name: str,
+    elapsed_ms: u64,
+) -> MapReport fails { BviewError } {
+    let raw: RawMapPayload = try {
+        std.json.decode<RawMapPayload>(payload_json)?
+    } catch {
+        e => fail berr("map_decode", "failed to decode map payload: ${e.format()}")
+    }
+
+    let elements: Vec<MapElement> = Vec.new()
+    let text_buf = std.bytes.Bytes.with_capacity(512u64)
+    let ref_num: u64 = 1u64
+    for it in raw.items {
+        let clean_label = redact_text(it.label)
+        let elem = MapElement {
+            ref_id: ref_num,
+            tag: it.tag.clone(),
+            role: it.role.clone(),
+            label: clean_label.clone(),
+            selector: it.selector.clone(),
+            input_type: it.input_type.clone(),
+            x: it.x,
+            y: it.y,
+            w: it.w,
+            h: it.h,
+            disabled: it.disabled,
+        }
+        let kind_str = if !it.role.is_empty() {
+            it.role.clone()
+        } else if !it.input_type.is_empty() {
+            "${it.tag}[${it.input_type}]"
+        } else {
+            it.tag.clone()
+        }
+        let xi = it.x.to_i64()
+        let yi = it.y.to_i64()
+        let wi = it.w.to_i64()
+        let hi = it.h.to_i64()
+        if ref_num > 1u64 {
+            text_buf.push_byte(10u8)
+        }
+        text_buf.push_str("[${ref_num}] ${kind_str} \"${clean_label}\" (x=${xi},y=${yi},w=${wi},h=${hi})")
+        if it.disabled {
+            text_buf.push_str(" disabled")
+        }
+        elements.push(move elem)
+        ref_num = ref_num + 1u64
+    }
+
+    let compact_text = std.text.from_utf8_lossy(text_buf.view_of())
+    let compact_bytes = compact_text.len()
+    let raw_bytes = raw.raw_dom_bytes
+    let saved_pct: f64 = if raw_bytes > 0u64 && compact_bytes < raw_bytes {
+        let diff = (raw_bytes - compact_bytes).to_f64()
+        let pct = (diff * 100.0) / raw_bytes.to_f64()
+        ((pct * 100.0).to_i64().to_f64()) / 100.0
+    } else {
+        0.0
+    }
+
+    MapReport {
+        ok: true,
+        session_id: session_id.clone(),
+        url: redact_text(raw.url),
+        viewport: viewport_name.clone(),
+        elements: move elements,
+        compact_text,
+        raw_dom_bytes: raw_bytes,
+        compact_bytes,
+        bytes_saved_pct: saved_pct,
+        elapsed_ms,
+    }
+}
+
+fn is_ancestor_of(elements: Vec<GeomElem>, maybe_anc: i64, node_idx: i64) -> bool {
+    let cur = node_idx
+    let steps: u64 = 0u64
+    while cur >= 0i64 && steps < 64u64 {
+        let u = cur.to_u64()
+        if u >= elements.len() {
+            return false
+        }
+        let p = elements[u].parent_idx
+        if p == maybe_anc {
+            return true
+        }
+        cur = p
+        steps = steps + 1u64
+    }
+    false
+}
+
+fn is_scroll_overflow(val: str) -> bool {
+    val == "auto" || val == "scroll"
+}
+
+fn is_clip_overflow(val: str) -> bool {
+    val == "hidden" || val == "clip"
+}
+
+fn aabb_overlap_dims(a: GeomElem, b: GeomElem) -> (f64, f64) {
+    let ax2 = a.x + a.w
+    let ay2 = a.y + a.h
+    let bx2 = b.x + b.w
+    let by2 = b.y + b.h
+    let ix1 = if a.x > b.x { a.x } else { b.x }
+    let iy1 = if a.y > b.y { a.y } else { b.y }
+    let ix2 = if ax2 < bx2 { ax2 } else { bx2 }
+    let iy2 = if ay2 < by2 { ay2 } else { by2 }
+    let iw = ix2 - ix1
+    let ih = iy2 - iy1
+    (iw, ih)
+}
+
+fn summary_add_bug(mut sum: CheckSummary, kind: str) {
+    sum.total_bugs = sum.total_bugs + 1u64
+    if kind == "CLIPPED" {
+        sum.clipped = sum.clipped + 1u64
+    } else if kind == "HORIZONTAL_OVERFLOW" {
+        sum.horizontal_overflow = sum.horizontal_overflow + 1u64
+    } else if kind == "OVERLAP" {
+        sum.overlap = sum.overlap + 1u64
+    } else if kind == "OCCLUDED" {
+        sum.occluded = sum.occluded + 1u64
+    } else if kind == "BROKEN_IMAGE" {
+        sum.broken_image = sum.broken_image + 1u64
+    } else if kind == "ZERO_SIZE_INTERACTIVE" {
+        sum.zero_size_interactive = sum.zero_size_interactive + 1u64
+    } else if kind == "CONSOLE_ERROR" {
+        sum.console_error = sum.console_error + 1u64
+    } else if kind == "JS_EXCEPTION" {
+        sum.js_exception = sum.js_exception + 1u64
+    } else if kind == "HTTP_ERROR" {
+        sum.http_error = sum.http_error + 1u64
+    } else if kind == "NETWORK_FAILED" {
+        sum.network_failed = sum.network_failed + 1u64
+    }
+}
+
+pub fn summarize_bugs(bugs: Vec<Bug>) -> CheckSummary {
+    let sum = empty_summary()
+    for b in bugs {
+        summary_add_bug(mut sum, b.kind)
+    }
+    sum
+}
+
+// Pure-Blood Deterministic Geometry & QA Classifier (0 JS heuristics, 100% Blood math)
+pub fn classify_geometry_bugs(
+    snap: GeomSnapshot,
+    viewport_name: str,
+    console_logs: Vec<ConsoleEntry>,
+    network_logs: Vec<NetworkEntry>,
+) -> Vec<Bug> {
+    let bugs: Vec<Bug> = Vec.new()
+    let elems = snap.elements
+    let n = elems.len()
+
+    // Track which elements have overflowing descendants so we report leaf/offending elements cleanly
+    let has_overflow_child: Vec<bool> = Vec.filled(n, false)
+    let i: u64 = 0u64
+    while i < n {
+        let el = elems[i]
+        let is_scroller = is_scroll_overflow(el.overflow_x)
+        if !el.hidden && !el.in_scroll_container && !is_scroller && !el.is_modal_or_backdrop && el.w > 0.0 && el.h > 0.0 {
+            let right = el.x + el.w
+            if right > snap.vw + 1.0 || el.x < -1.0 {
+                let p = el.parent_idx
+                let steps: u64 = 0u64
+                while p >= 0i64 && steps < 64u64 {
+                    let pu = p.to_u64()
+                    if pu >= n { break }
+                    has_overflow_child[pu] = true
+                    p = elems[pu].parent_idx
+                    steps = steps + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let reported_horizontal = false
+
+    // Pass 1: Per-element geometry checks (CLIPPED, HORIZONTAL_OVERFLOW, OCCLUDED, BROKEN_IMAGE, ZERO_SIZE_INTERACTIVE)
+    let idx: u64 = 0u64
+    while idx < n {
+        let el = elems[idx]
+        if el.hidden {
+            idx = idx + 1u64
+            continue
+        }
+        let clean_label = redact_text(el.label)
+
+        // 1. BROKEN_IMAGE
+        if el.is_img && el.img_complete && el.img_natural_w == 0i64 {
+            bugs.push(Bug {
+                kind: "BROKEN_IMAGE",
+                severity: "high",
+                viewport: viewport_name.clone(),
+                selector: el.selector.clone(),
+                label: clean_label.clone(),
+                detail: "image loaded with naturalWidth=0",
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+            })
+            idx = idx + 1u64
+            continue
+        }
+
+        // 2. ZERO_SIZE_INTERACTIVE
+        if el.is_interactive && (el.w <= 0.0 || el.h <= 0.0) {
+            bugs.push(Bug {
+                kind: "ZERO_SIZE_INTERACTIVE",
+                severity: "high",
+                viewport: viewport_name.clone(),
+                selector: el.selector.clone(),
+                label: clean_label.clone(),
+                detail: "visible interactive element has zero width or height",
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+            })
+            idx = idx + 1u64
+            continue
+        }
+
+        // 3. CLIPPED text / pill / button / heading
+        if el.w > 0.0 && el.h > 0.0 && el.is_text_control && el.tag != "input" && el.tag != "textarea" && el.tag != "select" {
+            let intentional_scroll = is_scroll_overflow(el.overflow_x) || is_scroll_overflow(el.overflow_y)
+            let intentional_ellipsis = el.text_overflow == "ellipsis" && el.is_table_or_list_cell
+            if !intentional_scroll && !intentional_ellipsis {
+                let horiz_clip = el.client_w > 0.0 && el.scroll_w > el.client_w + 2.0
+                    && (is_clip_overflow(el.overflow_x) || el.text_overflow == "ellipsis" || el.is_interactive)
+                let vert_clip = el.client_h > 0.0 && el.scroll_h > el.client_h + 2.0
+                    && is_clip_overflow(el.overflow_y)
+                if horiz_clip || vert_clip {
+                    let sw = el.scroll_w.to_i64()
+                    let cw = el.client_w.to_i64()
+                    let sh = el.scroll_h.to_i64()
+                    let ch = el.client_h.to_i64()
+                    bugs.push(Bug {
+                        kind: "CLIPPED",
+                        severity: "medium",
+                        viewport: viewport_name.clone(),
+                        selector: el.selector.clone(),
+                        label: clean_label.clone(),
+                        detail: "content clipped (scroll=${sw}x${sh} > client=${cw}x${ch})",
+                        x: el.x,
+                        y: el.y,
+                        w: el.w,
+                        h: el.h,
+                    })
+                }
+            }
+        }
+
+        // 4. HORIZONTAL_OVERFLOW (element extends beyond viewport width, excluding intentional overflow-x: auto|scroll containers)
+        let is_scroller = is_scroll_overflow(el.overflow_x)
+        if !el.in_scroll_container && !is_scroller && !el.is_modal_or_backdrop && el.w > 0.0 && el.h > 0.0 && !has_overflow_child[idx] {
+            let right = el.x + el.w
+            if right > snap.vw + 1.0 || el.x < -1.0 {
+                reported_horizontal = true
+                let ri = right.to_i64()
+                let vwi = snap.vw.to_i64()
+                bugs.push(Bug {
+                    kind: "HORIZONTAL_OVERFLOW",
+                    severity: "high",
+                    viewport: viewport_name.clone(),
+                    selector: el.selector.clone(),
+                    label: clean_label.clone(),
+                    detail: "element extends beyond viewport (right=${ri}px > vw=${vwi}px)",
+                    x: el.x,
+                    y: el.y,
+                    w: el.w,
+                    h: el.h,
+                })
+            }
+        }
+
+        // 5. OCCLUDED (interactive element center point covered by unrelated non-modal element)
+        if el.is_interactive && el.w > 0.0 && el.h > 0.0 && !el.hit_top_is_related && !el.hit_top_selector.is_empty() {
+            let exempt_modal = el.hit_top_is_modal || (snap.has_open_modal && !el.in_modal)
+            if !exempt_modal {
+                // Only flag occlusion if the occluding element is not just another interactive sibling (those are caught by OVERLAP)
+                let occluder_is_interactive = if el.hit_top_idx >= 0i64 && el.hit_top_idx.to_u64() < n {
+                    elems[el.hit_top_idx.to_u64()].is_interactive
+                } else {
+                    false
+                }
+                if !occluder_is_interactive {
+                    bugs.push(Bug {
+                        kind: "OCCLUDED",
+                        severity: "high",
+                        viewport: viewport_name.clone(),
+                        selector: el.selector.clone(),
+                        label: clean_label.clone(),
+                        detail: "center point occluded by ${el.hit_top_selector}",
+                        x: el.x,
+                        y: el.y,
+                        w: el.w,
+                        h: el.h,
+                    })
+                }
+            }
+        }
+
+        idx = idx + 1u64
+    }
+
+    // Document-level horizontal overflow fallback if no leaf element reported it
+    if !reported_horizontal && snap.doc_scroll_w > snap.vw + 2.0 {
+        let dsw = snap.doc_scroll_w.to_i64()
+        let vwi = snap.vw.to_i64()
+        bugs.push(Bug {
+            kind: "HORIZONTAL_OVERFLOW",
+            severity: "high",
+            viewport: viewport_name.clone(),
+            selector: "html",
+            label: "document",
+            detail: "document scrollWidth=${dsw}px exceeds viewport=${vwi}px",
+            x: 0.0,
+            y: 0.0,
+            w: snap.doc_scroll_w,
+            h: snap.vh,
+        })
+    }
+
+    // Pass 2: Exact 2D AABB OVERLAP across visible interactive siblings/elements in pure Blood
+    let a_idx: u64 = 0u64
+    while a_idx < n {
+        let a = elems[a_idx]
+        if a.hidden || !a.is_interactive || a.w <= 0.0 || a.h <= 0.0 {
+            a_idx = a_idx + 1u64
+            continue
+        }
+        let b_idx: u64 = a_idx + 1u64
+        while b_idx < n {
+            let b = elems[b_idx]
+            if b.hidden || !b.is_interactive || b.w <= 0.0 || b.h <= 0.0 {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            // Skip modal vs background (intentional modal dialog)
+            if snap.has_open_modal && a.in_modal != b.in_modal {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            // Skip ancestor-descendant pairs
+            if is_ancestor_of(elems, a.idx, b.idx) || is_ancestor_of(elems, b.idx, a.idx) {
+                b_idx = b_idx + 1u64
+                continue
+            }
+            let (iw, ih) = aabb_overlap_dims(a, b)
+            if iw > 2.0 && ih > 2.0 {
+                let area_a = a.w * a.h
+                let area_b = b.w * b.h
+                let min_area = if area_a < area_b { area_a } else { area_b }
+                let overlap_area = iw * ih
+                if min_area > 0.0 && (overlap_area / min_area) >= 0.05 {
+                    let iwi = iw.to_i64()
+                    let ihi = ih.to_i64()
+                    bugs.push(Bug {
+                        kind: "OVERLAP",
+                        severity: "high",
+                        viewport: viewport_name.clone(),
+                        selector: "${a.selector} <> ${b.selector}",
+                        label: redact_text("${a.label} / ${b.label}"),
+                        detail: "interactive elements overlap by ${iwi}x${ihi}px",
+                        x: if a.x > b.x { a.x } else { b.x },
+                        y: if a.y > b.y { a.y } else { b.y },
+                        w: iw,
+                        h: ih,
+                    })
+                }
+            }
+            b_idx = b_idx + 1u64
+        }
+        a_idx = a_idx + 1u64
+    }
+
+    // Pass 3: Runtime console errors & uncaught JS exceptions
+    for c in console_logs {
+        if c.is_exception {
+            bugs.push(Bug {
+                kind: "JS_EXCEPTION",
+                severity: "critical",
+                viewport: viewport_name.clone(),
+                selector: c.url.clone(),
+                label: "exception",
+                detail: redact_text(c.text),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            })
+        } else if c.level == "error" {
+            // Skip generic Chrome resource-load console errors if already captured in network_logs
+            let is_dup_net = c.text.contains("Failed to load resource: the server responded with a status of")
+            if !is_dup_net {
+                bugs.push(Bug {
+                    kind: "CONSOLE_ERROR",
+                    severity: "high",
+                    viewport: viewport_name.clone(),
+                    selector: c.url.clone(),
+                    label: "console.error",
+                    detail: redact_text(c.text),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                })
+            }
+        }
+    }
+
+    // Pass 4: HTTP 4xx/5xx & failed network loads
+    for net in network_logs {
+        if !net.ok {
+            if net.status >= 400i64 {
+                bugs.push(Bug {
+                    kind: "HTTP_ERROR",
+                    severity: if net.status >= 500i64 { "critical" } else { "high" },
+                    viewport: viewport_name.clone(),
+                    selector: redact_text(net.url),
+                    label: "${net.method} ${net.status}",
+                    detail: "HTTP ${net.status} ${redact_text(net.error_text)} (${net.resource_type})",
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                })
+            } else {
+                bugs.push(Bug {
+                    kind: "NETWORK_FAILED",
+                    severity: "high",
+                    viewport: viewport_name.clone(),
+                    selector: redact_text(net.url),
+                    label: net.method.clone(),
+                    detail: "network load failed: ${redact_text(net.error_text)}",
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                })
+            }
+        }
+    }
+
+    bugs
+}
+
+test "pure blood geometry math catches bugs and respects zero-fp exemptions" {
+    let clipped_btn = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#clip-btn", label: "Very Long Save Label",
+        x: 10.0, y: 10.0, w: 48.0, h: 32.0, scroll_w: 140.0, scroll_h: 32.0, client_w: 48.0, client_h: 32.0,
+        overflow_x: "hidden", overflow_y: "hidden", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 0i64, hit_top_selector: "#clip-btn",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let trap_ellipsis_td = GeomElem {
+        idx: 1i64, parent_idx: -1i64, tag: "td", role: "cell", selector: "#trap-td", label: "Long table cell...",
+        x: 10.0, y: 60.0, w: 80.0, h: 24.0, scroll_w: 220.0, scroll_h: 24.0, client_w: 80.0, client_h: 24.0,
+        overflow_x: "hidden", overflow_y: "hidden", text_overflow: "ellipsis", position: "static", z_index: 0i64,
+        is_interactive: false, is_text_control: true, is_table_or_list_cell: true, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let trap_carousel_item = GeomElem {
+        idx: 2i64, parent_idx: -1i64, tag: "div", role: "", selector: "#carousel-card", label: "Card 5",
+        x: 420.0, y: 100.0, w: 200.0, h: 80.0, scroll_w: 200.0, scroll_h: 80.0, client_w: 200.0, client_h: 80.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: false, is_text_control: false, is_table_or_list_cell: false, in_scroll_container: true,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let overlap_a = GeomElem {
+        idx: 3i64, parent_idx: -1i64, tag: "button", role: "", selector: "#ov-a", label: "A",
+        x: 10.0, y: 200.0, w: 100.0, h: 36.0, scroll_w: 100.0, scroll_h: 36.0, client_w: 100.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 3i64, hit_top_selector: "#ov-a",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let overlap_b = GeomElem {
+        idx: 4i64, parent_idx: -1i64, tag: "button", role: "", selector: "#ov-b", label: "B",
+        x: 80.0, y: 205.0, w: 100.0, h: 36.0, scroll_w: 100.0, scroll_h: 36.0, client_w: 100.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 4i64, hit_top_selector: "#ov-b",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+
+    let snap = GeomSnapshot {
+        url: "http://127.0.0.1/test",
+        vw: 390.0,
+        vh: 844.0,
+        doc_scroll_w: 390.0,
+        doc_scroll_h: 844.0,
+        raw_dom_bytes: 1000u64,
+        has_open_modal: false,
+        elements: [clipped_btn, trap_ellipsis_td, trap_carousel_item, overlap_a, overlap_b],
+    }
+    let bugs = classify_geometry_bugs(snap, "iphone15", Vec.new(), Vec.new())
+    assert bugs.len() == 2u64
+    assert bugs[0].kind == "CLIPPED" && bugs[0].selector == "#clip-btn"
+    assert bugs[1].kind == "OVERLAP"
+}
+
+test "geometry modal exemption, occlusion, broken image, zero size, and runtime logs" {
+    let bg_btn = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#bg-btn", label: "Behind",
+        x: 100.0, y: 120.0, w: 100.0, h: 36.0, scroll_w: 100.0, scroll_h: 36.0, client_w: 100.0, client_h: 36.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 1i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: ".modal-backdrop",
+        hit_top_is_modal: true, hit_top_is_related: false,
+    }
+    let modal_snap = GeomSnapshot {
+        url: "http://127.0.0.1/modal", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
+        raw_dom_bytes: 500u64, has_open_modal: true, elements: [bg_btn],
+    }
+    let modal_bugs = classify_geometry_bugs(modal_snap, "iphone15", Vec.new(), Vec.new())
+    assert modal_bugs.is_empty()
+
+    let broken_img = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "img", role: "", selector: "#logo", label: "Logo",
+        x: 10.0, y: 10.0, w: 40.0, h: 40.0, scroll_w: 40.0, scroll_h: 40.0, client_w: 40.0, client_h: 40.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: false, is_text_control: false, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: true, img_complete: true, img_natural_w: 0i64,
+        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let zero_btn = GeomElem {
+        idx: 1i64, parent_idx: -1i64, tag: "button", role: "", selector: "#zero", label: "",
+        x: 10.0, y: 60.0, w: 0.0, h: 0.0, scroll_w: 0.0, scroll_h: 0.0, client_w: 0.0, client_h: 0.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: false, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+    }
+    let occ_btn = GeomElem {
+        idx: 2i64, parent_idx: -1i64, tag: "button", role: "", selector: "#submit", label: "Submit",
+        x: 20.0, y: 800.0, w: 100.0, h: 32.0, scroll_w: 100.0, scroll_h: 32.0, client_w: 100.0, client_h: 32.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "fixed", z_index: 1i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "#sticky-footer",
+        hit_top_is_modal: false, hit_top_is_related: false,
+    }
+    let logs_con: Vec<ConsoleEntry> = [
+        ConsoleEntry { level: "error", text: "boom", url: "http://127.0.0.1/app.js", line: 10i64, is_exception: false },
+        ConsoleEntry { level: "error", text: "TypeError: x", url: "http://127.0.0.1/app.js", line: 20i64, is_exception: true },
+    ]
+    let logs_net: Vec<NetworkEntry> = [
+        NetworkEntry { url: "http://127.0.0.1/api", method: "POST", status: 500i64, ok: false, error_text: "Internal", resource_type: "Fetch" },
+        NetworkEntry { url: "http://127.0.0.1/down", method: "GET", status: 0i64, ok: false, error_text: "ERR_CONNECTION_REFUSED", resource_type: "XHR" },
+    ]
+    let snap = GeomSnapshot {
+        url: "http://127.0.0.1/qa", vw: 390.0, vh: 844.0, doc_scroll_w: 390.0, doc_scroll_h: 844.0,
+        raw_dom_bytes: 1200u64, has_open_modal: false, elements: [broken_img, zero_btn, occ_btn],
+    }
+    let bugs = classify_geometry_bugs(snap, "iphone15", logs_con, logs_net)
+    let sum = summarize_bugs(bugs)
+    assert sum.total_bugs == 7u64
+    assert sum.broken_image == 1u64
+    assert sum.zero_size_interactive == 1u64
+    assert sum.occluded == 1u64
+    assert sum.console_error == 1u64
+    assert sum.js_exception == 1u64
+    assert sum.http_error == 1u64
+    assert sum.network_failed == 1u64
+}

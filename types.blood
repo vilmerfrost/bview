@@ -1,0 +1,530 @@
+namespace bview
+
+@derive(std.Eq, std.Show)
+pub struct BviewError {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn berr(code: str, message: str) -> BviewError {
+    BviewError { code: code.clone(), message: message.clone() }
+}
+
+@derive(std.Json, std.Eq)
+pub struct ViewportSpec {
+    pub name: str,
+    pub width: u64,
+    pub height: u64,
+    pub dpr: f64,
+    pub mobile: bool,
+}
+
+pub fn viewport_desktop() -> ViewportSpec {
+    ViewportSpec {
+        name: "desktop",
+        width: 1440u64,
+        height: 900u64,
+        dpr: 1.0,
+        mobile: false,
+    }
+}
+
+pub fn viewport_iphone15() -> ViewportSpec {
+    ViewportSpec {
+        name: "iphone15",
+        width: 390u64,
+        height: 844u64,
+        dpr: 3.0,
+        mobile: true,
+    }
+}
+
+pub fn parse_viewport(spec: str) -> ViewportSpec fails { BviewError } {
+    let lower = ascii_lower(spec.trim())
+    if lower == "" || lower == "desktop" {
+        return viewport_desktop()
+    }
+    if lower == "iphone15" || lower == "mobile" {
+        return viewport_iphone15()
+    }
+    if lower == "tablet" {
+        return ViewportSpec {
+            name: "tablet",
+            width: 768u64,
+            height: 1024u64,
+            dpr: 2.0,
+            mobile: true,
+        }
+    }
+    let sep_pos: u64 = try {
+        lower.find("x")?
+    } catch {
+        NotFound => fail berr("invalid_viewport", "unknown viewport: $spec")
+    }
+    let w_str = str_slice_copy(lower, 0u64, sep_pos)
+    let h_str = str_slice_copy(lower, sep_pos + 1u64, lower.len())
+    let w: u64 = try {
+        std.num.parse_u64(w_str)?
+    } catch {
+        _ => fail berr("invalid_viewport", "invalid viewport width in $spec")
+    }
+    let h: u64 = try {
+        std.num.parse_u64(h_str)?
+    } catch {
+        _ => fail berr("invalid_viewport", "invalid viewport height in $spec")
+    }
+    if w < 100u64 || h < 100u64 || w > 7680u64 || h > 4320u64 {
+        fail berr("invalid_viewport", "viewport dimensions out of range: $spec")
+    }
+    let is_mob = w <= 500u64
+    ViewportSpec {
+        name: "${w}x${h}",
+        width: w,
+        height: h,
+        dpr: if is_mob { 3.0 } else { 1.0 },
+        mobile: is_mob,
+    }
+}
+
+pub fn parse_viewports(csv: str) -> Vec<ViewportSpec> fails { BviewError } {
+    let out: Vec<ViewportSpec> = Vec.new()
+    let parts = csv.split(",")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(parse_viewport(t)?)
+        }
+    }
+    if out.is_empty() {
+        out.push(viewport_desktop())
+    }
+    out
+}
+
+pub fn str_slice_copy(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i: u64 = a
+    while i < b {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_kill_switch_on() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BVIEW_OFF") {
+        .Some(v) => {
+            let l = ascii_lower(v.trim())
+            l == "1" || l == "true" || l == "yes" || l == "on"
+        },
+        .None => false,
+    }
+}
+
+pub fn is_sensitive_header(name: str) -> bool {
+    let l = ascii_lower(name.trim())
+    l == "authorization"
+        || l == "proxy-authorization"
+        || l == "cookie"
+        || l == "set-cookie"
+        || l == "x-api-key"
+        || l == "api-key"
+        || l == "x-auth-token"
+        || l == "x-access-token"
+        || l == "x-csrf-token"
+}
+
+fn is_token_delim(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8
+        || b == 125u8 || b == 93u8 || b == 41u8 || b == 62u8
+}
+
+fn is_header_end(b: u8) -> bool {
+    b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 125u8 || b == 93u8
+}
+
+fn match_ci_at(lower: str, at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at + n > lower.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if lower.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn is_word_boundary_before(s: str, at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let prev = s.byte(at - 1u64)
+    let is_alnum = (prev >= 48u8 && prev <= 57u8)
+        || (prev >= 65u8 && prev <= 90u8)
+        || (prev >= 97u8 && prev <= 122u8)
+        || prev == 95u8
+        || prev == 45u8
+    !is_alnum
+}
+
+pub fn redact_text(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let lower = ascii_lower(s)
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    while i < n {
+        if is_word_boundary_before(lower, i) {
+            // Bearer <token> / Basic <token>
+            if match_ci_at(lower, i, "bearer ") {
+                out.push_str("Bearer [REDACTED]")
+                i = i + 7u64
+                while i < n && s.byte(i) == 32u8 {
+                    i = i + 1u64
+                }
+                while i < n && !is_token_delim(s.byte(i)) {
+                    i = i + 1u64
+                }
+                continue
+            }
+            if match_ci_at(lower, i, "basic ") {
+                out.push_str("Basic [REDACTED]")
+                i = i + 6u64
+                while i < n && s.byte(i) == 32u8 {
+                    i = i + 1u64
+                }
+                while i < n && !is_token_delim(s.byte(i)) {
+                    i = i + 1u64
+                }
+                continue
+            }
+            // Header-like patterns: Authorization:, Set-Cookie:, Cookie:, X-API-Key:
+            let header_len: u64 = if match_ci_at(lower, i, "authorization:") {
+                14u64
+            } else if match_ci_at(lower, i, "set-cookie:") {
+                11u64
+            } else if match_ci_at(lower, i, "cookie:") {
+                7u64
+            } else if match_ci_at(lower, i, "x-api-key:") {
+                10u64
+            } else if match_ci_at(lower, i, "x-auth-token:") {
+                13u64
+            } else {
+                0u64
+            }
+            if header_len > 0u64 {
+                let k: u64 = 0u64
+                while k < header_len {
+                    out.push_byte(s.byte(i + k))
+                    k = k + 1u64
+                }
+                out.push_str(" [REDACTED]")
+                i = i + header_len
+                while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+                    i = i + 1u64
+                }
+                // Consume until end of header value or next header keyword
+                while i < n && !is_header_end(s.byte(i)) {
+                    if s.byte(i) == 32u8 && i + 1u64 < n {
+                        let next_i = i + 1u64
+                        if match_ci_at(lower, next_i, "cookie:")
+                            || match_ci_at(lower, next_i, "set-cookie:")
+                            || match_ci_at(lower, next_i, "authorization:")
+                            || match_ci_at(lower, next_i, "x-api-key:")
+                        {
+                            break
+                        }
+                    }
+                    i = i + 1u64
+                }
+                continue
+            }
+            // Key=value patterns: password=, api_key=, token=, session=, sid=
+            let kv_len: u64 = if match_ci_at(lower, i, "password=") {
+                9u64
+            } else if match_ci_at(lower, i, "api_key=") {
+                8u64
+            } else if match_ci_at(lower, i, "x-api-key=") {
+                10u64
+            } else if match_ci_at(lower, i, "session=") {
+                8u64
+            } else {
+                0u64
+            }
+            if kv_len > 0u64 {
+                let k: u64 = 0u64
+                while k < kv_len {
+                    out.push_byte(s.byte(i + k))
+                    k = k + 1u64
+                }
+                out.push_str("[REDACTED]")
+                i = i + kv_len
+                while i < n && !is_token_delim(s.byte(i)) && s.byte(i) != 38u8 {
+                    i = i + 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@derive(std.Json, std.Eq)
+pub struct ConsoleEntry {
+    pub level: str,
+    pub text: str,
+    pub url: str,
+    pub line: i64,
+    pub is_exception: bool,
+}
+
+@derive(std.Json, std.Eq)
+pub struct NetworkEntry {
+    pub url: str,
+    pub method: str,
+    pub status: i64,
+    pub ok: bool,
+    pub error_text: str,
+    pub resource_type: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct MapElement {
+    pub ref_id: u64,
+    pub tag: str,
+    pub role: str,
+    pub label: str,
+    pub selector: str,
+    pub input_type: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub disabled: bool,
+}
+
+@derive(std.Json)
+pub struct MapReport {
+    pub ok: bool,
+    pub session_id: str,
+    pub url: str,
+    pub viewport: str,
+    pub elements: Vec<MapElement>,
+    pub compact_text: str,
+    pub raw_dom_bytes: u64,
+    pub compact_bytes: u64,
+    pub bytes_saved_pct: f64,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Bug {
+    pub kind: str,
+    pub severity: str,
+    pub viewport: str,
+    pub selector: str,
+    pub label: str,
+    pub detail: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CheckSummary {
+    pub total_bugs: u64,
+    pub clipped: u64,
+    pub horizontal_overflow: u64,
+    pub overlap: u64,
+    pub occluded: u64,
+    pub broken_image: u64,
+    pub zero_size_interactive: u64,
+    pub console_error: u64,
+    pub js_exception: u64,
+    pub http_error: u64,
+    pub network_failed: u64,
+}
+
+pub fn empty_summary() -> CheckSummary {
+    CheckSummary {
+        total_bugs: 0u64,
+        clipped: 0u64,
+        horizontal_overflow: 0u64,
+        overlap: 0u64,
+        occluded: 0u64,
+        broken_image: 0u64,
+        zero_size_interactive: 0u64,
+        console_error: 0u64,
+        js_exception: 0u64,
+        http_error: 0u64,
+        network_failed: 0u64,
+    }
+}
+
+@derive(std.Json)
+pub struct CheckReport {
+    pub ok: bool,
+    pub url: str,
+    pub viewports: Vec<str>,
+    pub bugs: Vec<Bug>,
+    pub summary: CheckSummary,
+    pub raw_dom_bytes: u64,
+    pub compact_bytes: u64,
+    pub bytes_saved_pct: f64,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct SessionInfo {
+    pub session_id: str,
+    pub target_id: str,
+    pub context_id: str,
+    pub url: str,
+    pub viewport: str,
+    pub console_count: u64,
+    pub network_count: u64,
+    pub last_used_ms: u64,
+}
+
+@derive(std.Json)
+pub struct PoolStatus {
+    pub running: bool,
+    pub daemon_pid: u32,
+    pub daemon_port: u16,
+    pub chrome_pid: u32,
+    pub chrome_port: u16,
+    pub chrome_bin: str,
+    pub session_count: u64,
+    pub ws_url: str,
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    pub ok: bool,
+    pub os: str,
+    pub chrome_found: bool,
+    pub chrome_bin: str,
+    pub kill_switch_active: bool,
+    pub daemon_running: bool,
+    pub state_dir: str,
+}
+
+@derive(std.Json)
+pub struct DaemonState {
+    pub daemon_pid: u32,
+    pub daemon_port: u16,
+    pub token: str,
+    pub chrome_pid: u32,
+    pub chrome_port: u16,
+    pub chrome_bin: str,
+    pub ws_url: str,
+    pub user_data_dir: str,
+}
+
+@derive(std.Json)
+pub struct DaemonRequest {
+    pub token: str,
+    pub cmd: str,
+    pub session_id: str,
+    pub url: str,
+    pub viewport: str,
+    pub viewports: str,
+    pub selector: str,
+    pub ref_id: u64,
+    pub by_ref: bool,
+    pub value: str,
+    pub timeout_ms: u64,
+    pub out_path: str,
+}
+
+pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
+    DaemonRequest {
+        token: token.clone(),
+        cmd: cmd.clone(),
+        session_id: "",
+        url: "",
+        viewport: "",
+        viewports: "",
+        selector: "",
+        ref_id: 0u64,
+        by_ref: false,
+        value: "",
+        timeout_ms: 10000u64,
+        out_path: "",
+    }
+}
+
+@derive(std.Json)
+pub struct DaemonResponse {
+    pub ok: bool,
+    pub error_code: str,
+    pub error_message: str,
+    pub payload_json: str,
+}
+
+test "viewport parsing" {
+    let d = parse_viewport("desktop")?
+    assert d.width == 1440u64 && d.height == 900u64 && !d.mobile
+    let m = parse_viewport("iphone15")?
+    assert m.width == 390u64 && m.height == 844u64 && m.mobile
+    let c = parse_viewport("1280x720")?
+    assert c.width == 1280u64 && c.height == 720u64 && !c.mobile
+    let list = parse_viewports("desktop,iphone15")?
+    assert list.len() == 2u64
+}
+
+test "secret redaction" {
+    let s1 = redact_text("Authorization: Bearer sk-live-secret12345 Cookie: session=abc987xyz")
+    assert !s1.contains("sk-live-secret12345")
+    assert !s1.contains("abc987xyz")
+    assert s1.contains("[REDACTED]")
+
+    let s2 = redact_text("X-API-Key: key_hidden_777\nSet-Cookie: sid=supersecretcookie")
+    assert !s2.contains("key_hidden_777")
+    assert !s2.contains("supersecretcookie")
+    assert s2.contains("[REDACTED]")
+
+    let s3 = redact_text("login?user=alice&password=SuperSecretPass99!&next=/home")
+    assert !s3.contains("SuperSecretPass99!")
+    assert s3.contains("user=alice")
+    assert s3.contains("password=[REDACTED]")
+    assert s3.contains("&next=/home")
+}

@@ -1,0 +1,468 @@
+namespace bview
+
+// Lightweight Background Pool Daemon (`bview __daemon`)
+// Manages ONE shared headless Chrome, isolated browser contexts per session_id,
+// idle TTL reaping, and line-delimited JSON IPC over 127.0.0.1:<ephemeral_port>.
+
+fn session_ttl_ms() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("BVIEW_SESSION_TTL_SEC") {
+        .Some(v) => {
+            let parsed: Option<u64> = try { std.num.parse_u64(v.trim())? }
+            match parsed {
+                .Some(secs) if secs >= 10u64 => secs * 1000u64,
+                _ => 300000u64,
+            }
+        },
+        .None => 300000u64,
+    }
+}
+
+fn reap_idle_sessions(
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    ttl_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let expired: Vec<str> = Vec.new()
+    for k in sessions.keys_view() {
+        if sessions.get_view(k) is .Some(s) {
+            if now > s.last_used_ms && (now - s.last_used_ms) > ttl_ms {
+                expired.push(k.clone())
+            }
+        }
+    }
+    for sid in expired {
+        if sessions.remove(sid) is .Some(sess) {
+            session_close(mut client, sess)
+        }
+    }
+}
+
+fn daemon_ok(payload_json: str) -> DaemonResponse {
+    DaemonResponse {
+        ok: true,
+        error_code: "",
+        error_message: "",
+        payload_json: redact_text(payload_json),
+    }
+}
+
+fn daemon_err(code: str, msg: str) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        error_code: code.clone(),
+        error_message: redact_text(msg),
+        payload_json: "",
+    }
+}
+
+fn get_or_create_session(
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    sid: str,
+    vp_str: str,
+) -> BrowserSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let eff_sid = if sid.is_empty() { "default" } else { sid.clone() }
+    if sessions.remove(eff_sid) is .Some(existing) {
+        if !vp_str.is_empty() {
+            let vp = parse_viewport(vp_str)?
+            if vp != existing.viewport {
+                session_set_viewport(mut client, mut existing, vp)?
+            }
+        }
+        return existing
+    }
+    let vp = if vp_str.is_empty() { viewport_desktop() } else { parse_viewport(vp_str)? }
+    session_create(mut client, eff_sid, vp)?
+}
+
+fn handle_daemon_request(
+    req: DaemonRequest,
+    st: DaemonState,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+) -> (DaemonResponse, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    if req.token != st.token {
+        return (daemon_err("unauthorized", "invalid daemon auth token"), false)
+    }
+    let cmd = req.cmd
+    let sid = if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
+    let timeout = if req.timeout_ms == 0u64 { 10000u64 } else { req.timeout_ms }
+
+    if cmd == "shutdown" {
+        return (daemon_ok("{\"stopped\":true}"), true)
+    }
+
+    if cmd == "status" {
+        let info = PoolStatus {
+            running: true,
+            daemon_pid: st.daemon_pid,
+            daemon_port: st.daemon_port,
+            chrome_pid: st.chrome_pid,
+            chrome_port: st.chrome_port,
+            chrome_bin: st.chrome_bin.clone(),
+            session_count: sessions.len(),
+            ws_url: st.ws_url.clone(),
+        }
+        return (daemon_ok(std.json.encode(info)), false)
+    }
+
+    if cmd == "sessions" {
+        let list: Vec<SessionInfo> = Vec.new()
+        for k in sessions.keys_view() {
+            if sessions.get_view(k) is .Some(s) {
+                let c_cnt = client.get_console(s.cdp_session_id).len()
+                let n_cnt = client.get_network(s.cdp_session_id).len()
+                list.push(SessionInfo {
+                    session_id: s.session_id.clone(),
+                    target_id: s.target_id.clone(),
+                    context_id: s.context_id.clone(),
+                    url: redact_text(s.url),
+                    viewport: s.viewport.name.clone(),
+                    console_count: c_cnt,
+                    network_count: n_cnt,
+                    last_used_ms: s.last_used_ms,
+                })
+            }
+        }
+        return (daemon_ok(std.json.encode(list)), false)
+    }
+
+    if cmd == "close" {
+        if sessions.remove(sid) is .Some(sess) {
+            session_close(mut client, sess)
+            return (daemon_ok("{\"closed\":true,\"session_id\":${json_quote(sid)}}"), false)
+        }
+        return (daemon_ok("{\"closed\":false,\"session_id\":${json_quote(sid)}}"), false)
+    }
+
+    if cmd == "open" || cmd == "nav" {
+        let sess_res = try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
+        let sess = match move sess_res {
+            .Ok(s) => move s,
+            .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+        let out = match nav_res {
+            .Ok(_) => {
+                let info = SessionInfo {
+                    session_id: sess.session_id.clone(),
+                    target_id: sess.target_id.clone(),
+                    context_id: sess.context_id.clone(),
+                    url: redact_text(sess.url),
+                    viewport: sess.viewport.name.clone(),
+                    console_count: client.get_console(sess.cdp_session_id).len(),
+                    network_count: client.get_network(sess.cdp_session_id).len(),
+                    last_used_ms: sess.last_used_ms,
+                }
+                daemon_ok(std.json.encode(info))
+            },
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+        sessions.insert(sess.session_id.clone(), move sess)
+        return (out, false)
+    }
+
+    if cmd == "map" {
+        let sess_res = try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
+        let sess = match move sess_res {
+            .Ok(s) => move s,
+            .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        if !req.url.is_empty() {
+            let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+            if nav_res is .Err(e) {
+                sessions.insert(sess.session_id.clone(), move sess)
+                return (daemon_err(e.code, e.message), false)
+            }
+        }
+        let map_res = try { session_map(mut client, mut sess)? }
+        let out = match move map_res {
+            .Ok(rep) => daemon_ok(std.json.encode(rep)),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+        sessions.insert(sess.session_id.clone(), move sess)
+        return (out, false)
+    }
+
+    if cmd == "check" {
+        // Multi-viewport URL check runs in parallel isolated contexts directly against Chrome!
+        if !req.url.is_empty() && !req.viewports.is_empty() {
+            let vps_res = try { parse_viewports(req.viewports)? }
+            let vps = match move vps_res {
+                .Ok(v) => move v,
+                .Err(e) => return (daemon_err(e.code, e.message), false),
+            }
+            let chk_res = try { run_check_multi_viewport(st.ws_url, req.url, vps, timeout)? }
+            return match move chk_res {
+                .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
+                .Err(e) => (daemon_err(e.code, e.message), false),
+            }
+        }
+        // Single-session check (with optional navigation)
+        let sess_res = try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
+        let sess = match move sess_res {
+            .Ok(s) => move s,
+            .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        if !req.url.is_empty() {
+            let nav_res = try { session_navigate(mut client, mut sess, req.url, timeout)? }
+            if nav_res is .Err(e) {
+                sessions.insert(sess.session_id.clone(), move sess)
+                return (daemon_err(e.code, e.message), false)
+            }
+        }
+        let chk_res = try { session_check(mut client, mut sess)? }
+        let out = match move chk_res {
+            .Ok(rep) => daemon_ok(std.json.encode(rep)),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+        sessions.insert(sess.session_id.clone(), move sess)
+        return (out, false)
+    }
+
+    // All remaining commands operate on an existing session
+    let sess_opt = sessions.remove(sid)
+    let .Some(sess) = sess_opt else {
+        return (daemon_err("no_session", "session '$sid' not found (run bview open <url> --session $sid first)"), false)
+    }
+
+    let out = if cmd == "click" {
+        match try { session_click(mut client, mut sess, req.selector, req.ref_id, req.by_ref)? } {
+            .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)}}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "fill" {
+        match try { session_fill(mut client, mut sess, req.selector, req.ref_id, req.by_ref, req.value)? } {
+            .Ok(sel) => daemon_ok("{\"filled\":true,\"selector\":${json_quote(sel)}}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "type" {
+        match try { session_type(mut client, mut sess, req.value)? } {
+            .Ok(_) => daemon_ok("{\"typed\":true}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "press" {
+        match try { session_press(mut client, mut sess, req.value)? } {
+            .Ok(_) => daemon_ok("{\"pressed\":true,\"key\":${json_quote(req.value)}}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "wait" {
+        match try { session_wait(mut client, mut sess, req.selector, timeout)? } {
+            .Ok(_) => daemon_ok("{\"waited\":true}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "eval" {
+        match try { session_eval(mut client, mut sess, req.value, timeout)? } {
+            .Ok(val) => daemon_ok("{\"value\":${json_quote(val)}}"),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    } else if cmd == "console" {
+        let drain_res = try { client.drain_events(40u64)? }
+        if drain_res is .Err(e) {
+            daemon_err(e.code, e.message)
+        } else {
+            let entries = client.get_console(sess.cdp_session_id)
+            daemon_ok(std.json.encode(entries))
+        }
+    } else if cmd == "network" {
+        let drain_res = try { client.drain_events(40u64)? }
+        if drain_res is .Err(e) {
+            daemon_err(e.code, e.message)
+        } else {
+            let entries = client.get_network(sess.cdp_session_id)
+            daemon_ok(std.json.encode(entries))
+        }
+    } else if cmd == "screenshot" {
+        let vp_err: Option<BviewError> = .None
+        if !req.viewport.is_empty() {
+            let vp_res = try {
+                let vp = parse_viewport(req.viewport)?
+                session_set_viewport(mut client, mut sess, vp)?
+            }
+            if vp_res is .Err(e) {
+                vp_err = .Some(e)
+            }
+        }
+        match vp_err {
+            .Some(e) => daemon_err(e.code, e.message),
+            .None => match try { session_screenshot(mut client, mut sess, req.out_path)? } {
+                .Ok(nbytes) => daemon_ok("{\"saved\":true,\"path\":${json_quote(req.out_path)},\"bytes\":${nbytes}}"),
+                .Err(e) => daemon_err(e.code, e.message),
+            },
+        }
+    } else {
+        daemon_err("unknown_cmd", "unknown daemon command: $cmd")
+    }
+
+    sessions.insert(sess.session_id.clone(), move sess)
+    (out, false)
+}
+
+fn read_ipc_line(fd: std.os.Fd, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1000000u64 + 1u64
+        let readable = match try { poll_readable(fd, rem_ms)? } {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        if !readable {
+            break
+        }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let v = rx.view_of()
+        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 {
+            break
+        }
+        if v.len() > 1048576u64 {
+            break
+        }
+    }
+    let s = std.text.from_utf8_lossy(rx.view_of())
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    if is_kill_switch_on() {
+        return 78u8
+    }
+
+    let chrome_res = try { ChromeInstance.launch()? }
+    let chrome = match move chrome_res {
+        .Ok(c) => move c,
+        .Err(_) => return 1u8,
+    }
+
+    let cdp_res = try { CdpClient.connect(chrome.ws_url, 5000u64)? }
+    let client = match move cdp_res {
+        .Ok(c) => move c,
+        .Err(_) => {
+            ChromeInstance.shutdown(move chrome)
+            return 1u8
+        },
+    }
+
+    let listener_res = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    }
+    let listener = match move listener_res {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            CdpClient.close(move client)
+            ChromeInstance.shutdown(move chrome)
+            return 1u8
+        },
+    }
+
+    let listen_port: u16 = match try { std.sys.Net.local_port(listener)? } {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    let tok_bytes: Vec<u8> = match try { std.sys.Random.bytes(16u64)? } {
+        .Ok(v) => v,
+        .Err(_) => [1u8, 2u8, 3u8, 4u8],
+    }
+    let token = std.enc.hex_str(tok_bytes.view_of())
+
+    let st = DaemonState {
+        daemon_pid: std.sys.Process.pid(),
+        daemon_port: listen_port,
+        token,
+        chrome_pid: chrome.pid,
+        chrome_port: chrome.port,
+        chrome_bin: chrome.chrome_bin.clone(),
+        ws_url: chrome.ws_url.clone(),
+        user_data_dir: chrome.user_data_dir.clone(),
+    }
+
+    let save_res = try { save_daemon_state(state_dir, st)? }
+    if save_res.is_err() {
+        std.sys.Net.close_quiet(move listener)
+        CdpClient.close(move client)
+        ChromeInstance.shutdown(move chrome)
+        return 1u8
+    }
+
+    let sessions: Map<str, BrowserSession> = Map.new()
+    let ttl_ms = session_ttl_ms()
+    let running = true
+
+    while running {
+        // Poll listener with 1s timeout so we can reap idle sessions periodically
+        let has_conn = match try { poll_readable(listener, 1000u64)? } {
+            .Ok(r) => r,
+            .Err(_) => false,
+        }
+        if !has_conn {
+            reap_idle_sessions(mut client, mut sessions, ttl_ms)
+            continue
+        }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        let conn = match move conn_res {
+            .Ok(fd) => move fd,
+            .Err(_) => continue,
+        }
+
+        let line_opt = read_ipc_line(conn, 5000u64)
+        let resp = match line_opt {
+            .Some(line) => {
+                let dec_res = try { std.json.decode<DaemonRequest>(line)? }
+                match move dec_res {
+                    .Ok(req) => {
+                        let (r, should_stop) = handle_daemon_request(req, st, mut client, mut sessions)
+                        if should_stop {
+                            running = false
+                        }
+                        r
+                    },
+                    .Err(_) => daemon_err("bad_request", "invalid JSON request"),
+                }
+            },
+            .None => daemon_err("empty_request", "empty IPC request"),
+        }
+
+        let out_line = std.json.encode(resp)
+        let tx = std.bytes.Bytes.with_capacity(out_line.len() + 1u64)
+        tx.push_str(out_line)
+        tx.push_byte(10u8)
+        let send_res = try { std.sys.Net.send(conn, tx.view_of())? }
+        if send_res.is_err() {
+            std.sys.Net.close_quiet(move conn)
+        } else {
+            std.sys.Net.close_quiet(move conn)
+        }
+
+        if running {
+            reap_idle_sessions(mut client, mut sessions, ttl_ms)
+        }
+    }
+
+    // Graceful cleanup: close all sessions, remove state file, close CDP + Chrome
+    let all_sids: Vec<str> = Vec.new()
+    for k in sessions.keys_view() {
+        all_sids.push(k.clone())
+    }
+    for sid in all_sids {
+        if sessions.remove(sid) is .Some(sess) {
+            session_close(mut client, sess)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    CdpClient.close(move client)
+    ChromeInstance.shutdown(move chrome)
+    remove_daemon_state(state_dir)
+    0u8
+}

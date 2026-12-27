@@ -1,0 +1,955 @@
+namespace bview
+
+// Adversarial Torture Suite (`bview torture-check --all`)
+// Pure-Blood loopback HTTP fixture server + 6 real headless Chrome verification checks.
+
+@derive(std.Json)
+pub struct TortureCaseResult {
+    pub name: str,
+    pub passed: bool,
+    pub elapsed_ms: u64,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct TortureReport {
+    pub ok: bool,
+    pub passed_count: u64,
+    pub total_count: u64,
+    pub total_elapsed_ms: u64,
+    pub cases: Vec<TortureCaseResult>,
+}
+
+fn build_bloated_spa_html() -> str {
+    let b = std.bytes.Bytes.with_capacity(56000u64)
+    b.push_str("<!doctype html><html><head><meta charset='utf-8'><title>Bloated SPA</title>")
+    b.push_str("<style>body{margin:0;font-family:sans-serif;padding:16px}.row{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}button,a,input{padding:6px 10px}</style></head><body>")
+    b.push_str("<h1>Dashboard Workspace</h1>")
+    b.push_str("<div class='row'><input id='search' type='text' placeholder='Search items'><button id='btn-new'>New Item</button><button id='btn-save'>Save</button><button id='btn-export'>Export</button><a id='link-docs' href='#docs'>Docs</a><a id='link-help' href='#help'>Help</a></div>")
+    b.push_str("<div class='row'><button id='tab-1' role='tab'>Overview</button><button id='tab-2' role='tab'>Metrics</button><button id='tab-3' role='tab'>Alerts</button><select id='env-sel' aria-label='Environment'><option>prod</option><option>staging</option></select></div>")
+    // Add >45KB of realistic nested wrapper divs, utility classes, and decorative SVG paths
+    let i: u64 = 0u64
+    while i < 90u64 {
+        b.push_str("<div class='card-shell flex flex-col rounded-lg border border-slate-200 bg-white shadow-sm p-3 mb-2'>")
+        b.push_str("<div class='card-inner-wrap grid grid-cols-12 gap-2 items-center'>")
+        b.push_str("<div class='icon-holder col-span-1 flex items-center justify-center'>")
+        b.push_str("<svg width='16' height='16' viewBox='0 0 24 24' aria-hidden='true'><path d='M12 2L2 7l10 5 10-5-10-5zm0 7.5L4.5 6 12 2.5 19.5 6 12 9.5zm-10 3.5l10 5 10-5v2l-10 5-10-5v-2zm0 4l10 5 10-5v2l-10 5-10-5v-2z' fill='#64748b'/></svg>")
+        b.push_str("</div><div class='meta-col col-span-11 flex flex-col gap-1'>")
+        b.push_str("<span class='text-xs font-medium text-slate-600 tracking-wide'>metric-card-row-${i}-wrapper-noise-padding-metadata</span>")
+        b.push_str("<span class='text-xs text-slate-400'>decorative-status-subtitle-description-token-bloat-${i}</span>")
+        b.push_str("</div></div></div>")
+        i = i + 1u64
+    }
+    b.push_str("</body></html>")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+const BUGS_AND_TRAPS_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Planted 15 Bugs + Traps</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 52px 8px 64px 8px; font-family: sans-serif; font-size: 14px; }
+  #sticky-top-bar { position: fixed; top: 0; left: 0; width: 390px; height: 42px; background: #111; color: #fff; z-index: 50; padding: 10px; }
+  #sticky-banner { position: fixed; bottom: 0; left: 0; width: 390px; height: 50px; background: #222; color: #fff; z-index: 50; padding: 12px; }
+  #occluded-top-action { position: fixed; top: 8px; left: 200px; z-index: 10; height: 28px; }
+  #occluded-submit { position: fixed; bottom: 8px; left: 20px; z-index: 10; height: 32px; }
+  .row { margin: 10px 0; }
+  #clip-btn { width: 52px; overflow: hidden; white-space: nowrap; }
+  #clip-pill { display: inline-block; width: 40px; overflow: hidden; white-space: nowrap; background: #eee; padding: 2px 4px; border-radius: 12px; }
+  #clip-heading { width: 70px; overflow: hidden; white-space: nowrap; margin: 6px 0; font-size: 16px; }
+  #overflow-btn { position: relative; left: 320px; width: 120px; height: 30px; }
+  #overflow-link { display: inline-block; position: relative; left: 340px; width: 110px; height: 26px; }
+  .ov-wrap { display: flex; align-items: center; margin: 10px 0; }
+  #overlap-a { width: 90px; height: 32px; }
+  #overlap-b { width: 90px; height: 32px; margin-left: -35px; }
+  #overlap-link-1 { display: inline-block; width: 80px; height: 28px; }
+  #overlap-link-2 { display: inline-block; width: 80px; height: 28px; margin-left: -30px; }
+  #zero-btn { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; display: inline-block; }
+  #trap-carousel { display: flex; gap: 8px; overflow-x: auto; width: 360px; padding: 4px; border: 1px solid #ccc; }
+  .card { flex: 0 0 120px; height: 40px; background: #f5f5f5; padding: 8px; }
+  table { width: 200px; table-layout: fixed; border-collapse: collapse; margin-top: 8px; }
+  #trap-ellipsis { max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <header id="sticky-top-bar">Sticky Header</header>
+  <button id="occluded-top-action">Top Action</button>
+
+  <!-- Trap 4: Non-overlapping button cleanly below sticky header -->
+  <div class="row"><button id="trap-below-header">Clean Button</button></div>
+
+  <!-- Bugs 1, 2, 3: Clipped button, clipped pill, clipped heading -->
+  <div class="row">
+    <button id="clip-btn">Very Long Primary Action Label</button>
+    <span class="badge" id="clip-pill">Production Enterprise</span>
+  </div>
+  <h2 id="clip-heading">Extremely Wide Section Heading Title</h2>
+
+  <!-- Bugs 4, 5: Horizontal overflow elements -->
+  <div class="row"><button id="overflow-btn">Wide</button></div>
+  <div class="row"><a id="overflow-link" href="#more">More</a></div>
+
+  <!-- Bugs 8, 9: Overlapping interactive siblings -->
+  <div class="ov-wrap"><button id="overlap-a">Alpha</button><button id="overlap-b">Beta</button></div>
+  <div class="ov-wrap"><a id="overlap-link-1" href="#1">First</a><a id="overlap-link-2" href="#2">Second</a></div>
+
+  <!-- Bug 10: Broken image (HTTP 200 invalid PNG -> naturalWidth == 0) -->
+  <div class="row"><img id="broken-img" src="/broken-img.png" alt="Logo" width="40" height="40"></div>
+
+  <!-- Bug 11: Zero-size interactive button -->
+  <div class="row"><button id="zero-btn"></button></div>
+
+  <!-- Trap 1: Intentional overflow-x: auto horizontal carousel -->
+  <div id="trap-carousel">
+    <div class="card">Card 1</div><div class="card">Card 2</div><div class="card">Card 3</div>
+    <div class="card">Card 4</div><div class="card">Card 5</div><div class="card">Card 6</div>
+  </div>
+
+  <!-- Trap 2: Intentional text-overflow: ellipsis data table cell -->
+  <table><tr><td id="trap-ellipsis">Very long intentional ellipsis table cell description text</td></tr></table>
+
+  <!-- Trap 3: display: none hidden elements -->
+  <button id="trap-hidden" style="display:none;width:0;height:0">Hidden</button>
+  <div id="trap-hidden-wide" style="display:none;width:2000px">Hidden Wide</div>
+
+  <!-- Bug 6: Sticky bottom bar occluding submit button -->
+  <button id="occluded-submit">Submit Order</button>
+  <div id="sticky-banner">Cookie Banner</div>
+
+  <!-- Bug 15: 404 script -->
+  <script src="/missing-bundle.js"></script>
+  <script>
+    // Bug 12: console.error
+    console.error("planted console failure");
+    // Bug 13: uncaught JS exception
+    setTimeout(function() { throw new Error("planted uncaught crash"); }, 10);
+    // Bug 14: 500 API fetch
+    fetch("/api/boom").catch(function() {});
+  </script>
+</body>
+</html>"##
+
+const MODAL_TRAP_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Modal Trap</title>
+<style>
+  body { margin: 0; padding: 20px; font-family: sans-serif; }
+  #bg-btn { position: fixed; top: 120px; left: 120px; width: 120px; height: 40px; z-index: 1; }
+  .modal-backdrop { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 100; }
+  #confirm-modal { position: fixed; top: 90px; left: 40px; width: 300px; height: 160px; background: #fff; padding: 16px; z-index: 101; }
+</style>
+</head>
+<body>
+  <button id="bg-btn">Behind Modal</button>
+  <div class="modal-backdrop"></div>
+  <div id="confirm-modal" role="dialog" aria-modal="true">
+    <h3>Confirm Action</h3>
+    <button id="modal-ok">Confirm</button>
+  </div>
+</body>
+</html>"##
+
+const INTERACTIVE_FORM_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Interactive Flow</title>
+<style>
+  body { margin: 0; padding: 20px; font-family: sans-serif; }
+  .box { display: flex; gap: 10px; align-items: center; }
+  input { padding: 8px; width: 220px; }
+  button { padding: 8px 14px; }
+  #result-banner { display: none; margin-top: 16px; padding: 10px; background: #dcfce7; border: 1px solid #16a34a; }
+</style>
+</head>
+<body>
+  <h1>Interactive Test</h1>
+  <div class="box">
+    <input id="name-input" type="text" placeholder="Enter handle">
+    <button id="submit-btn" type="button">Submit</button>
+  </div>
+  <div id="result-banner"></div>
+  <script>
+    document.getElementById("submit-btn").addEventListener("click", function() {
+      var v = document.getElementById("name-input").value;
+      var b = document.getElementById("result-banner");
+      b.textContent = "Submitted: " + v;
+      b.style.display = "block";
+    });
+  </script>
+</body>
+</html>"##
+
+const SECRETS_PAGE_HTML: str = r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Secrets Redaction</title></head>
+<body>
+  <h1>Auth Form</h1>
+  <input id="pw" type="password" aria-label="Account Password" value="SuperSecretPass99!">
+  <button id="login-btn">Sign In</button>
+  <script>
+    console.error("Authorization: Bearer sk-live-secret12345 Cookie: session=abc987xyz");
+    fetch("/api/secret-500", {
+      headers: {
+        "Authorization": "Bearer tok_topsecret_999",
+        "X-API-Key": "key_hidden_777"
+      }
+    }).catch(function() {});
+  </script>
+</body>
+</html>"##
+
+const MOBILE_TOOLBAR_HTML: str = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mobile Terminal Toolbar</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0f172a; color: #f8fafc; font-family: monospace; }
+  .terminal { padding: 12px; height: 760px; }
+  .toolbar {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    display: flex; flex-wrap: nowrap; gap: 6px; padding: 6px;
+    background: #1e293b; border-top: 1px solid #334155;
+  }
+  .toolbar button {
+    flex: 0 0 auto; min-width: 56px; height: 34px;
+    background: #334155; color: #f8fafc; border: none; border-radius: 6px;
+    font-size: 13px; padding: 0 8px;
+  }
+</style>
+</head>
+<body>
+  <div class="terminal">$ ready</div>
+  <div class="toolbar">
+    <button id="btn-ctrl">Ctrl</button>
+    <button id="btn-esc">Esc</button>
+    <button id="btn-tab">Tab</button>
+    <button id="btn-arrows">Arrows</button>
+    <button id="btn-paste">Paste</button>
+    <button id="btn-clear">Clear</button>
+    <button id="btn-snip">Snip</button>
+  </div>
+</body>
+</html>"##
+
+struct FixtureResp {
+    status: str,
+    content_type: str,
+    extra_headers: str,
+    body: str,
+}
+
+fn send_http_response(fd: std.os.Fd, r: FixtureResp) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 ${r.status}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\n${r.extra_headers}Connection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.with_capacity(hdr.len() + r.body.len())
+    buf.push_str(hdr)
+    buf.push_str(r.body)
+    match try { std.sys.Net.send(fd, buf.view_of())? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, std.sys.Poll } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let readable = match try { poll_readable(conn, 1000u64)? } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if readable {
+        match try { std.sys.Net.recv(conn, mut rx)? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let req_str = std.text.from_utf8_lossy(rx.view_of())
+    let first_line = match req_str.lines().get_cloned(0u64) {
+        .Some(l) => l,
+        .None => "",
+    }
+    let parts = first_line.split(" ")
+    let target = if parts.len() >= 2u64 { parts[1].clone() } else { "/" }
+
+    if target.starts_with("/isolation") {
+        let agent = "0"
+        if try { target.find("agent=")? } is .Ok(pos) {
+            agent = str_slice_copy(target, pos + 6u64, target.len())
+        }
+        let html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'><title>Agent ${agent}</title></head><body><div id='agent'>agent_${agent}</div><script>localStorage.setItem('agent_key','secret_${agent}');</script></body></html>"
+        send_http_response(conn, FixtureResp {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            extra_headers: "Set-Cookie: agent_cookie=tok_${agent}; Path=/\r\n",
+            body: html,
+        })
+    } else if target == "/bugs-and-traps" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: BUGS_AND_TRAPS_HTML })
+    } else if target == "/modal-trap" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: MODAL_TRAP_HTML })
+    } else if target == "/broken-img.png" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "image/png", extra_headers: "", body: "not-a-valid-png-payload" })
+    } else if target == "/api/boom" {
+        send_http_response(conn, FixtureResp { status: "500 Internal Server Error", content_type: "application/json", extra_headers: "", body: "{\"error\":\"boom\"}" })
+    } else if target == "/missing-bundle.js" {
+        send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "application/javascript", extra_headers: "", body: "// missing" })
+    } else if target == "/bloated-spa" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: bloated_html.clone() })
+    } else if target == "/interactive-form" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: INTERACTIVE_FORM_HTML })
+    } else if target == "/secrets-page" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: SECRETS_PAGE_HTML })
+    } else if target == "/api/secret-500" {
+        send_http_response(conn, FixtureResp {
+            status: "500 Internal Server Error",
+            content_type: "application/json",
+            extra_headers: "Set-Cookie: sid=supersecretcookie; Path=/\r\n",
+            body: "{\"error\":\"Bearer tok_topsecret_999\"}",
+        })
+    } else if target == "/mobile-toolbar" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: MOBILE_TOOLBAR_HTML })
+    } else {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
+    }
+}
+
+fn run_fixture_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    bloated_html: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let ready = match try { poll_readable(listener, 50u64)? } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !ready {
+            continue
+        }
+        let conn_res = try { std.sys.Net.accept(listener)? }
+        match move conn_res {
+            .Ok(conn) => {
+                handle_fixture_conn(conn, bloated_html)
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+// Check 1: 10 concurrent agents hitting the SAME shared Chrome + loopback server simultaneously
+fn check_1_concurrent_10_agent_isolation(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let agent_ids: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+
+    let outcomes: Vec<Result<str, BviewError>> = std.tasks.par_map(agent_ids, { idx =>
+        try {
+            let vp = if (idx % 2u64) == 0u64 { viewport_desktop() } else { viewport_iphone15() }
+            let want_w = vp.width
+            let client = CdpClient.connect(ws_url, 8000u64)?
+            let sess_res = try { session_create(mut client, "agent-${idx}", vp)? }
+            let sess = match move sess_res {
+                .Ok(s) => move s,
+                .Err(e) => {
+                    CdpClient.close(move client)
+                    fail e
+                },
+            }
+            let url = "${base_url}/isolation?agent=${idx}"
+            let nav_res = try { session_navigate(mut client, mut sess, url, 8000u64)? }
+            if nav_res is .Err(e) {
+                session_close(mut client, sess)
+                CdpClient.close(move client)
+                fail e
+            }
+            // Overlap in time across concurrent agents
+            std.time.sleep(std.time.millis(30i64))
+            let probe = "JSON.stringify({cookie:document.cookie,ls:localStorage.getItem('agent_key'),w:window.innerWidth})"
+            let got_res = try { session_eval_raw(mut client, sess.cdp_session_id, probe, 5000u64)? }
+            session_close(mut client, sess)
+            CdpClient.close(move client)
+            let got = got_res?
+            let want_cookie = "agent_cookie=tok_${idx}"
+            let want_ls = "secret_${idx}"
+            let want_w_str = "\"w\":${want_w}"
+            if !got.contains(want_cookie) || !got.contains(want_ls) || !got.contains(want_w_str) {
+                fail berr("isolation_leak", "agent ${idx} mismatch: ${got}")
+            }
+            "ok:${idx}"
+        }
+    })
+
+    let isolated_ok: u64 = 0u64
+    let first_err = ""
+    for res in move outcomes {
+        match res {
+            .Ok(_) => isolated_ok = isolated_ok + 1u64,
+            .Err(e) => {
+                if first_err.is_empty() {
+                    first_err = e.message
+                }
+            },
+        }
+    }
+
+    // Verify 0 zombie page targets pointing at our isolation URL
+    let zombies: u64 = 0u64
+    let chk_client_res = try { CdpClient.connect(ws_url, 3000u64)? }
+    match move chk_client_res {
+        .Ok(c) => {
+            let targets_json = match try { c.call("", "Target.getTargets", "{}", 3000u64)? } {
+                .Ok(v) => v,
+                .Err(_) => "",
+            }
+            if targets_json.contains("/isolation?agent=") {
+                zombies = 1u64
+            }
+            CdpClient.close(move c)
+        },
+        .Err(_) => (),
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = isolated_ok == 10u64 && zombies == 0u64
+    let detail = if passed {
+        "10/10 isolated contexts verified (5 desktop + 5 iphone15), 0 leaks, 0 zombies in ${elapsed}ms"
+    } else {
+        "isolated=${isolated_ok}/10 zombies=${zombies} err=${first_err}"
+    }
+    TortureCaseResult {
+        name: "concurrent_10_agent_isolation",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 2: 15 real planted UI bugs + 5 intentional false-positive traps -> 15/15 caught, 0 FP
+fn check_2_planted_15_bugs_5_traps_zero_fp(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let r1_res = try {
+        run_check_multi_viewport(ws_url, "${base_url}/bugs-and-traps", [viewport_iphone15()], 10000u64)?
+    }
+    let r1 = match move r1_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "planted_15_bugs_5_traps_zero_fp",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "bugs-and-traps check failed: ${e.message}",
+        },
+    }
+
+    // Trap 5: Intentional modal with backdrop -> must report 0 bugs!
+    let r2_res = try {
+        run_check_multi_viewport(ws_url, "${base_url}/modal-trap", [viewport_iphone15()], 10000u64)?
+    }
+    let r2 = match move r2_res {
+        .Ok(r) => move r,
+        .Err(e) => return TortureCaseResult {
+            name: "planted_15_bugs_5_traps_zero_fp",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "modal-trap check failed: ${e.message}",
+        },
+    }
+
+    // Verify none of the 5 traps were flagged
+    let fp_count: u64 = r2.summary.total_bugs
+    for b in r1.bugs {
+        if b.selector.contains("trap-") || b.selector.contains("carousel") || b.selector.contains("card") {
+            fp_count = fp_count + 1u64
+        }
+    }
+
+    let s = r1.summary
+    let exact_15 = s.total_bugs == 15u64
+        && s.clipped == 3u64
+        && s.horizontal_overflow == 2u64
+        && s.occluded == 2u64
+        && s.overlap == 2u64
+        && s.broken_image == 1u64
+        && s.zero_size_interactive == 1u64
+        && s.console_error == 1u64
+        && s.js_exception == 1u64
+        && s.http_error == 2u64
+
+    let elapsed = t.elapsed_ms()
+    let passed = exact_15 && fp_count == 0u64
+    let detail = if passed {
+        "15/15 bugs caught (clip=3, h_ovf=2, occ=2, ovl=2, img=1, zero=1, con=1, exc=1, http=2), 0/5 false positives"
+    } else {
+        "got total=${s.total_bugs} (clip=${s.clipped}, h_ovf=${s.horizontal_overflow}, occ=${s.occluded}, ovl=${s.overlap}, img=${s.broken_image}, zero=${s.zero_size_interactive}, con=${s.console_error}, exc=${s.js_exception}, http=${s.http_error}, net=${s.network_failed}), fp=${fp_count}, modal_bugs=${r2.summary.total_bugs}"
+    }
+    TortureCaseResult {
+        name: "planted_15_bugs_5_traps_zero_fp",
+        passed,
+        elapsed_ms: elapsed,
+        detail,
+    }
+}
+
+// Check 3: Bloated SPA (>40KB) -> >=95% token/byte reduction
+fn check_3_token_compression_95pct(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let client_res = try { CdpClient.connect(ws_url, 5000u64)? }
+    let client = match move client_res {
+        .Ok(c) => move c,
+        .Err(e) => return TortureCaseResult {
+            name: "token_compression_95pct",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: e.message,
+        },
+    }
+    let sess_res = try { session_create(mut client, "compress-test", viewport_desktop())? }
+    let sess = match move sess_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            CdpClient.close(move client)
+            return TortureCaseResult {
+                name: "token_compression_95pct",
+                passed: false,
+                elapsed_ms: t.elapsed_ms(),
+                detail: e.message,
+            }
+        },
+    }
+
+    let flow_res = try {
+        session_navigate(mut client, mut sess, "${base_url}/bloated-spa", 8000u64)?
+        let m = session_map(mut client, mut sess)?
+        let c = session_check(mut client, mut sess)?
+        (m, c)
+    }
+    session_close(mut client, sess)
+    CdpClient.close(move client)
+
+    let elapsed = t.elapsed_ms()
+    match move flow_res {
+        .Ok((map_rep, chk_rep)) => {
+            let passed = map_rep.raw_dom_bytes >= 40000u64
+                && map_rep.bytes_saved_pct >= 95.0
+                && chk_rep.bytes_saved_pct >= 95.0
+                && map_rep.elements.len() >= 10u64
+            let detail = "raw=${map_rep.raw_dom_bytes}B map=${map_rep.compact_bytes}B (-${map_rep.bytes_saved_pct}%), check=${chk_rep.compact_bytes}B (-${chk_rep.bytes_saved_pct}%), refs=${map_rep.elements.len()}"
+            TortureCaseResult {
+                name: "token_compression_95pct",
+                passed,
+                elapsed_ms: elapsed,
+                detail,
+            }
+        },
+        .Err(e) => TortureCaseResult {
+            name: "token_compression_95pct",
+            passed: false,
+            elapsed_ms: elapsed,
+            detail: e.message,
+        },
+    }
+}
+
+// Check 4: End-to-end open -> map -> fill --ref -> click --ref -> wait -> check + real stdio MCP round-trip
+fn check_4_interactive_flow_and_mcp(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+
+    // Part A: Interactive flow via ref IDs
+    let client_res = try { CdpClient.connect(ws_url, 5000u64)? }
+    let client = match move client_res {
+        .Ok(c) => move c,
+        .Err(e) => return TortureCaseResult { name: "interactive_flow_and_mcp", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let sess_res = try { session_create(mut client, "flow-test", viewport_desktop())? }
+    let sess = match move sess_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            CdpClient.close(move client)
+            return TortureCaseResult { name: "interactive_flow_and_mcp", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message }
+        },
+    }
+
+    let part_a = try {
+        session_navigate(mut client, mut sess, "${base_url}/interactive-form", 8000u64)?
+        let m = session_map(mut client, mut sess)?
+        let input_ref: u64 = 0u64
+        let btn_ref: u64 = 0u64
+        for el in m.elements {
+            if el.tag == "input" { input_ref = el.ref_id }
+            if el.tag == "button" { btn_ref = el.ref_id }
+        }
+        if input_ref == 0u64 || btn_ref == 0u64 {
+            fail berr("map_refs", "missing input/button refs in map")
+        }
+        let _ = session_fill(mut client, mut sess, "", input_ref, true, "agent-42")?
+        let _ = session_click(mut client, mut sess, "", btn_ref, true)?
+        let _ = session_wait(mut client, mut sess, "#result-banner", 5000u64)?
+        let banner = session_eval(mut client, mut sess, "document.getElementById('result-banner').textContent", 5000u64)?
+        let chk = session_check(mut client, mut sess)?
+        if banner != "Submitted: agent-42" || !chk.ok {
+            fail berr("flow_assert", "banner='${banner}' bugs=${chk.summary.total_bugs}")
+        }
+        "ok"
+    }
+    session_close(mut client, sess)
+    CdpClient.close(move client)
+
+    if part_a is .Err(e) {
+        return TortureCaseResult {
+            name: "interactive_flow_and_mcp",
+            passed: false,
+            elapsed_ms: t.elapsed_ms(),
+            detail: "Part A failed: ${e.message}",
+        }
+    }
+
+    // Part B: Real stdio JSON-RPC 2.0 MCP round-trip using self binary + isolated state dir
+    let mcp_state = try { make_isolated_profile_dir("bview-mcp-test")? }
+    let mcp_dir = match move mcp_state {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "interactive_flow_and_mcp", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    defer {
+        let _ = stop_daemon(mcp_dir)
+        fs_remove_tree_quiet(mcp_dir)
+    }
+
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "interactive_flow_and_mcp", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let mcp_cmd = std.sys.Command {
+        program: self_bin,
+        args: ["mcp", "--state-dir", mcp_dir.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 20000u64 * 1000000u64,
+    }
+    let mcp_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_res = try { std.sys.spawn_io(mcp_cmd, mcp_opts)? }
+    let child = match move child_res {
+        .Ok(c) => move c,
+        .Err(_) => return TortureCaseResult { name: "interactive_flow_and_mcp", passed: false, elapsed_ms: t.elapsed_ms(), detail: "failed to spawn bview mcp" },
+    }
+
+    let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    reqs.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_doctor\",\"arguments\":{}}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_check\",\"arguments\":{\"url\":\"${base_url}/interactive-form\",\"viewports\":\"desktop\"}}}\n")
+    let tx = std.bytes.Bytes.with_capacity(reqs.len())
+    tx.push_str(reqs)
+    match try { child.write_all(tx.view_of())? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    child.close_stdin()
+
+    let out_res = try { std.sys.IoChild.close(move child)? }
+    let elapsed = t.elapsed_ms()
+    match move out_res {
+        .Ok(output) => {
+            let stdout_str = output.stdout
+            let has_init = stdout_str.contains("\"protocolVersion\":\"2024-11-05\"")
+            let has_tools = stdout_str.contains("bview_check") && stdout_str.contains("bview_map") && stdout_str.contains("bview_doctor")
+            let has_doc = stdout_str.contains("\\\"chrome_found\\\":true")
+            let has_chk = stdout_str.contains("\\\"total_bugs\\\":0")
+            let passed = has_init && has_tools && has_doc && has_chk
+            let detail = if passed {
+                "open->map->fill(--ref)->click(--ref)->wait->check OK + stdio MCP initialize/tools_list/bview_doctor/bview_check OK"
+            } else {
+                "MCP assertions failed: init=${has_init} tools=${has_tools} doc=${has_doc} chk=${has_chk} out=${str_slice_copy(stdout_str, 0u64, 240u64)}"
+            }
+            TortureCaseResult {
+                name: "interactive_flow_and_mcp",
+                passed,
+                elapsed_ms: elapsed,
+                detail,
+            }
+        },
+        .Err(_) => TortureCaseResult {
+            name: "interactive_flow_and_mcp",
+            passed: false,
+            elapsed_ms: elapsed,
+            detail: "bview mcp child close failed",
+        },
+    }
+}
+
+// Check 5: BVIEW_OFF=1 kill switch (exit 78 CLI, {"bypassed":true} MCP, 0 Chrome spawns) + 100% secret redaction
+fn check_5_killswitch_and_secret_redaction(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "killswitch_and_secret_redaction", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+
+    // Build clean env with BVIEW_OFF=1 and BVIEW_CHROME_BIN=/nonexistent/must-never-launch
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_CHROME_BIN" {
+            env_list.push("${pair.0}=${pair.1}")
+        }
+    }
+    env_list.push("BVIEW_OFF=1")
+    env_list.push("BVIEW_CHROME_BIN=/nonexistent/must-never-launch")
+
+    // Part A1: CLI BVIEW_OFF=1 -> exit 78
+    let cli_cmd = std.sys.Command {
+        program: self_bin.clone(),
+        args: ["check", "${base_url}/interactive-form", "--json"],
+        cwd: "",
+        env: .Some(env_list.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5000u64 * 1000000u64,
+    }
+    let cli_out = try { std.sys.Process.run_status(cli_cmd)? }
+    let cli_exit_ok = match cli_out {
+        .Ok(o) => match o.status {
+            std.sys.Exit.Code { code } => code == 78u8,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+
+    // Part A2: MCP BVIEW_OFF=1 -> {"bypassed":true} with 0 Chrome spawns
+    let mcp_cmd = std.sys.Command {
+        program: self_bin,
+        args: ["mcp"],
+        cwd: "",
+        env: .Some(env_list),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 5000u64 * 1000000u64,
+    }
+    let mcp_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let mcp_bypass_ok = false
+    let ch_res = try { std.sys.spawn_io(mcp_cmd, mcp_opts)? }
+    match move ch_res {
+        .Ok(ch) => {
+            let line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_check\",\"arguments\":{\"url\":\"${base_url}/\"}}}\n"
+            let tb = std.bytes.Bytes.with_capacity(line.len())
+            tb.push_str(line)
+            match try { ch.write_all(tb.view_of())? } {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            ch.close_stdin()
+            if try { std.sys.IoChild.close(move ch)? } is .Ok(o) {
+                mcp_bypass_ok = o.stdout.contains("bypassed") && o.stdout.contains("true")
+            }
+        },
+        .Err(_) => (),
+    }
+
+    // Part B: Secret redaction across map, console, network, check
+    let client_res = try { CdpClient.connect(ws_url, 5000u64)? }
+    let client = match move client_res {
+        .Ok(c) => move c,
+        .Err(e) => return TortureCaseResult { name: "killswitch_and_secret_redaction", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let sess_res = try { session_create(mut client, "secret-test", viewport_desktop())? }
+    let sess = match move sess_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            CdpClient.close(move client)
+            return TortureCaseResult { name: "killswitch_and_secret_redaction", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message }
+        },
+    }
+
+    let sec_res = try {
+        session_navigate(mut client, mut sess, "${base_url}/secrets-page", 8000u64)?
+        let m = session_map(mut client, mut sess)?
+        let chk = session_check(mut client, mut sess)?
+        let con = client.get_console(sess.cdp_session_id)
+        let net = client.get_network(sess.cdp_session_id)
+        let blob = std.json.encode(m)
+        blob.push(std.json.encode(chk))
+        blob.push(std.json.encode(con))
+        blob.push(std.json.encode(net))
+        blob
+    }
+    session_close(mut client, sess)
+    CdpClient.close(move client)
+
+    let elapsed = t.elapsed_ms()
+    match move sec_res {
+        .Ok(blob) => {
+            let leaked = blob.contains("SuperSecretPass99!")
+                || blob.contains("sk-live-secret12345")
+                || blob.contains("abc987xyz")
+                || blob.contains("tok_topsecret_999")
+                || blob.contains("key_hidden_777")
+                || blob.contains("supersecretcookie")
+            let has_redacted = blob.contains("[REDACTED]")
+            let passed = cli_exit_ok && mcp_bypass_ok && !leaked && has_redacted
+            let detail = if passed {
+                "BVIEW_OFF=1 CLI exit=78 + MCP bypassed=true (0 Chrome spawns) + 100% password/Bearer/Cookie/API-Key redacted"
+            } else {
+                "cli_exit_78=${cli_exit_ok} mcp_bypass=${mcp_bypass_ok} leaked=${leaked} has_redacted=${has_redacted}"
+            }
+            TortureCaseResult {
+                name: "killswitch_and_secret_redaction",
+                passed,
+                elapsed_ms: elapsed,
+                detail,
+            }
+        },
+        .Err(e) => TortureCaseResult {
+            name: "killswitch_and_secret_redaction",
+            passed: false,
+            elapsed_ms: elapsed,
+            detail: e.message,
+        },
+    }
+}
+
+// Check 6: Dogfood mobile 390x844 terminal toolbar where right-edge `Snip` clips past viewport edge (<1s)
+fn check_6_dogfood_mobile_toolbar_clip(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let rep_res = try {
+        run_check_multi_viewport(ws_url, "${base_url}/mobile-toolbar", [viewport_iphone15()], 5000u64)?
+    }
+    let elapsed = t.elapsed_ms()
+    match move rep_res {
+        .Ok(rep) => {
+            let caught_snip = false
+            for b in rep.bugs {
+                if (b.selector.contains("btn-snip") || b.label.contains("Snip"))
+                    && (b.kind == "HORIZONTAL_OVERFLOW" || b.kind == "CLIPPED")
+                {
+                    caught_snip = true
+                }
+            }
+            let passed = caught_snip && elapsed < 1000u64
+            let detail = if passed {
+                "caught #btn-snip mobile viewport overflow at 390x844 in ${elapsed}ms (bugs=${rep.summary.total_bugs})"
+            } else {
+                "caught_snip=${caught_snip} elapsed=${elapsed}ms bugs=${rep.summary.total_bugs}"
+            }
+            TortureCaseResult {
+                name: "dogfood_mobile_toolbar_clip",
+                passed,
+                elapsed_ms: elapsed,
+                detail,
+            }
+        },
+        .Err(e) => TortureCaseResult {
+            name: "dogfood_mobile_toolbar_clip",
+            passed: false,
+            elapsed_ms: elapsed,
+            detail: e.message,
+        },
+    }
+}
+
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let total_timer = std.time.Timer.start()
+
+    // Start pure-Blood loopback HTTP fixture server
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    } catch {
+        _ => fail berr("fixture_listen", "failed to bind loopback HTTP fixture server")
+    }
+    let srv_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            fail berr("fixture_port", "failed to read fixture server port")
+        }
+    }
+    let base_url = "http://127.0.0.1:${srv_port}"
+    let bloated_html = build_bloated_spa_html()
+
+    // Launch ONE isolated headless Chrome for the suite (guaranteed shutdown on exit!)
+    let chrome_res = try { ChromeInstance.launch()? }
+    let chrome = match move chrome_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let ws_url = chrome.ws_url.clone()
+
+    let stop = std.sync.Atomic.new(false)
+    let cases: Vec<TortureCaseResult> = Vec.new()
+
+    scope {
+        let srv_task = fork {
+            run_fixture_server(listener, stop, bloated_html)
+        }
+
+        cases.push(check_1_concurrent_10_agent_isolation(ws_url, base_url))
+        cases.push(check_2_planted_15_bugs_5_traps_zero_fp(ws_url, base_url))
+        cases.push(check_3_token_compression_95pct(ws_url, base_url))
+        cases.push(check_4_interactive_flow_and_mcp(ws_url, base_url))
+        cases.push(check_5_killswitch_and_secret_redaction(ws_url, base_url))
+        cases.push(check_6_dogfood_mobile_toolbar_clip(ws_url, base_url))
+
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move srv_task)
+    }
+
+    ChromeInstance.shutdown(move chrome)
+    std.sys.Net.close_quiet(move listener)
+
+    let passed: u64 = 0u64
+    for c in cases {
+        if c.passed {
+            passed = passed + 1u64
+        }
+    }
+    let total = cases.len()
+    TortureReport {
+        ok: passed == total && total == 6u64,
+        passed_count: passed,
+        total_count: total,
+        total_elapsed_ms: total_timer.elapsed_ms(),
+        cases: move cases,
+    }
+}
