@@ -733,6 +733,36 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         let svg_img = "data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2280%22 height=%2260%22><rect width=%2280%22 height=%2260%22 fill=%22%23cbd5e1%22/></svg>"
         let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.2 Bugs</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.card-touch{margin-bottom:24px}#btn-view-approved{display:block;height:34px;padding:0 14px;margin:0;border:1px solid #334155;background:#fff;color:#111}#approved-card{width:340px;height:76px;padding:12px;margin:0;background:#f4f4f5;border:1px solid #d4d4d8}.tile-bar{display:flex;gap:14px;margin-bottom:24px}.img-tile{width:110px;height:96px;padding:6px;border:1px solid #d4d4d8;background:#fff;color:#111;display:flex;flex-direction:column;align-items:center;gap:4px}.img-tile img{width:80px;height:60px;display:block}#tiny-18{width:18px;height:18px;padding:0;border:1px solid #334155;background:#fff;color:#111;font-size:10px}.zero-clip{overflow:hidden;padding:0;height:32px;display:inline-flex}#zero-clip-btn{height:32px;padding:0 12px;border:1px solid #334155;background:#fff;color:#111}#zero-clip-btn:focus{outline:3px solid #2563eb;outline-offset:2px}</style></head><body><div class='card-touch'><button id='btn-view-approved' type='button'>View approved images</button><div id='approved-card'>Approved Images Summary</div></div><div class='tile-bar'><button id='tile-1' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 1'><span>Untagged</span></button><button id='tile-2' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 2'><span>Untagged</span></button><button id='tile-3' class='img-tile' type='button'><img src='${svg_img}' alt='Tile 3'><span>Untagged</span></button></div><button id='tiny-18' type='button' aria-label='Tiny'>x</button><div class='zero-clip'><button id='zero-clip-btn' type='button'>Zero Clearance</button></div></body></html>"
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s53-ref-rows" {
+        let rows_b = std.bytes.Bytes.with_capacity(2048u64)
+        let ri: u64 = 1u64
+        while ri <= 5u64 {
+            rows_b.push_str("<div class='row'><div class='row-shell'><div class='row-inner'><div class='row-actions'><button type='button' class='open-btn' onclick=\"document.getElementById('picked').textContent='Product ${ri}'\">Product ${ri}</button></div></div></div></div>")
+            ri = ri + 1u64
+        }
+        let rows_html = std.text.from_utf8_lossy(rows_b.view_of())
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.3 Ref Rows</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.row{margin-bottom:8px}.open-btn{padding:8px 16px;border:1px solid #334155;background:#f8fafc;color:#111;cursor:pointer}#picked{margin-top:16px;font-weight:700}</style></head><body><h1>Catalog Rows</h1><div class='page-wrap'><div class='list-box'>${rows_html}</div></div><div id='picked'>none</div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/invite" {
+        send_http_response(conn, FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /login\r\n", body: "" })
+    } else if target == "/s53-map-settle" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Slice 5.3 Map Settle</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}.spinner{padding:12px;border:1px solid #cbd5e1;display:inline-block}</style></head><body><h1>Product Detail</h1><div class='spinner'>Loading product…</div><div id='mount'></div><script>setTimeout(()=>{const s=document.querySelector('.spinner');if(s)s.remove();document.getElementById('mount').innerHTML='<button id=\"loaded-btn\" type=\"button\">Buy Now</button>';},600);</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target.starts_with("/s53-page-") {
+        let num_str = str_slice_copy(target, 10u64, target.len())
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Page ${num_str}</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fafafa;color:#111}.hdr{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:#fff;border:1px solid #e4e4e7;border-radius:8px;margin-bottom:18px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{background:#fff;border:1px solid #e4e4e7;border-radius:8px;padding:16px;min-height:110px}</style></head><body><div class='hdr'><strong>Workspace Route ${num_str}</strong><span>Active</span></div><div class='grid'><div class='card'><h3>Metric A-${num_str}</h3><p>Healthy throughput across node ${num_str}.</p></div><div class='card'><h3>Metric B-${num_str}</h3><p>Verified status for item ${num_str}.</p></div><div class='card'><h3>Metric C-${num_str}</h3><p>Latency stable on route ${num_str}.</p></div></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s53-review-and-untagged" {
+        let li_b = std.bytes.Bytes.with_capacity(2048u64)
+        let li_i: u64 = 1u64
+        while li_i <= 10u64 {
+            li_b.push_str("<li class='rev-li'><button type='button' class='rev-btn'>SKU-${li_i} Review Item</button></li>")
+            li_i = li_i + 1u64
+        }
+        let li_html = std.text.from_utf8_lossy(li_b.view_of())
+        let svg_img = "data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2296%22 height=%2272%22><rect width=%2296%22 height=%2272%22 fill=%22%23cbd5e1%22/></svg>"
+        let html = "<!doctype html><html><head><meta charset='utf-8'><title>Review &amp; Untagged</title><style>*{box-sizing:border-box}body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}ul.rev-list{list-style:none;margin:0 0 24px;padding:0;width:480px;border:1px solid #e4e4e7;border-radius:6px}li.rev-li{border-bottom:1px solid #e4e4e7;margin:0;padding:0}li.rev-li:last-child{border-bottom:none}.rev-btn{display:block;width:100%;text-align:left;padding:12px 14px;border:none;background:#fff;color:#111;cursor:pointer}.thumb-grid{display:grid;grid-template-columns:repeat(3,160px);gap:14px}.thumb-card{border:1px solid #d4d4d8;border-radius:6px;padding:10px;background:#fafafa}.thumb-card img{width:96px;height:72px;display:block;margin-bottom:8px}.meta{display:flex;justify-content:space-between;align-items:center;font-size:12px}.badge{display:inline-block;padding:2px 6px;border-radius:4px;background:#e4e4e7;color:#18181b;font-size:11px}</style></head><body><h1>Review Queue</h1><ul class='rev-list'>${li_html}</ul><div class='thumb-grid'><div class='thumb-card'><img src='${svg_img}' alt='Sample Front'><div class='meta'><span>#1</span><span class='badge'>Untagged</span></div></div><div class='thumb-card'><img src='${svg_img}' alt='Sample Side'><div class='meta'><span>#2</span><span class='badge'>Untagged</span></div></div><div class='thumb-card'><img src='${svg_img}' alt='Sample Rear'><div class='meta'><span>#3</span><span class='badge'>Untagged</span></div></div></div></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
     } else {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body>ok</body></html>" })
     }
@@ -5228,6 +5258,286 @@ fn check_32_slice52_guard_precision_untagged_and_discover(
     TortureCaseResult { name: "slice52_guard_precision_untagged_and_discover", passed, elapsed_ms: elapsed, detail }
 }
 
+// Check 33: Slice 5.3 — Bulletproof ref clicks on 5 identical-class rows (clicks Product 3, NEVER row 1!), signed-in async audit with /invite marks /invite as redirected without aborting remaining pages as auth_lost, and bview_map honors settle_ms (waits for 600ms spinner before ready=true, and reports ready=false when capped)!
+fn check_33_slice53_ref_click_invite_and_map_settle(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s53-c33")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice53_ref_click_invite_and_map_settle", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice53_ref_click_invite_and_map_settle", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    // 1. 5 identical-class deeply-nested rows -> map + click ref for "Product 3" MUST click Product 3 (NEVER row 1!)
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s53-ref-rows", "--session", "ref53", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, map_out, _) = run_bview_cli(self_bin, ["map", "--session", "ref53", "--full", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let prod3_ref: u64 = 0u64
+    if try { std.json.decode<MapReport>(map_out.trim())? } is .Ok(mr) {
+        for el in mr.elements {
+            if el.label == "Product 3" {
+                prod3_ref = el.ref_id
+                break
+            }
+        }
+    }
+    let ref_click_ok = false
+    let picked_val = ""
+    if prod3_ref > 0u64 {
+        let (crc, _, _) = run_bview_cli(self_bin, ["click", "--ref", "e${prod3_ref}", "--session", "ref53", "--state-dir", state_dir.clone(), "--json"], env_list)
+        let (_, ev_out, _) = run_bview_cli(self_bin, ["eval", "document.getElementById('picked').textContent", "--session", "ref53", "--state-dir", state_dir.clone(), "--json"], env_list)
+        picked_val = ev_out.trim()
+        ref_click_ok = crc == 0u8 && picked_val.contains("Product 3") && !picked_val.contains("Product 1")
+    }
+
+    // 2. Signed-in async audit containing /invite (which redirects to /login) marks /invite as redirected and completes all remaining pages!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s51-auth-login", "--session", "s53-auth", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, async_out, _) = run_bview_cli(
+        self_bin,
+        ["audit", "/s51-auth-secret,/invite,/s51-auth-secret-2", "--base-url", base_url.clone(), "--session", "s53-auth", "--settle-ms", "200", "--async", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let invite_ok = false
+    let invite_dbg = ""
+    if try { std.json.decode<AuditJobStatus>(async_out.trim())? } is .Ok(init_j) {
+        let poll_i: u64 = 0u64
+        while poll_i < 100u64 {
+            let (_, st_out, _) = run_bview_cli(self_bin, ["audit-status", init_j.audit_job_id.clone(), "--json"], env_list)
+            if try { std.json.decode<AuditJobStatus>(st_out.trim())? } is .Ok(cur_j) {
+                if cur_j.status == "done" || cur_j.status == "auth_lost" || cur_j.status == "error" {
+                    if cur_j.report is .Some(rep) {
+                        let p0_ok = rep.pages.len() == 3u64 && rep.pages[0].status == "pass"
+                        let p1_redir = rep.pages.len() == 3u64 && rep.pages[1].status == "redirected"
+                        let p2_ok = rep.pages.len() == 3u64 && rep.pages[2].status == "pass"
+                        invite_dbg = "job=${cur_j.status},rep=${rep.status},pages=${rep.pages_checked},p1=${if rep.pages.len() > 1u64 { rep.pages[1].status } else { "" }}"
+                        invite_ok = cur_j.status == "done" && rep.ok && rep.status == "pass" && p0_ok && p1_redir && p2_ok
+                    } else {
+                        invite_dbg = "job=${cur_j.status},no_report"
+                    }
+                    break
+                }
+            }
+            std.time.sleep(std.time.millis(50i64))
+            poll_i = poll_i + 1u64
+        }
+    }
+
+    // 3. bview_map honors settle_ms: waits for 600ms loading spinner before returning ready=true, and reports ready=false when settle_capped!
+    let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s53-map-settle", "--session", "map53", "--settle-ms", "0", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let (_, m_wait_out, _) = run_bview_cli(self_bin, ["map", "--session", "map53", "--settle-ms", "3000", "--state-dir", state_dir.clone(), "--json"], env_list)
+    let map_settle_ok = false
+    let map_dbg = ""
+    if try { std.json.decode<MapReport>(m_wait_out.trim())? } is .Ok(mr1) {
+        let (_, _, _) = run_bview_cli(self_bin, ["open", "${base_url}/s51-settle-cap", "--session", "map53", "--settle-ms", "0", "--state-dir", state_dir.clone(), "--json"], env_list)
+        let (_, m_cap_out, _) = run_bview_cli(self_bin, ["map", "--session", "map53", "--settle-ms", "200", "--state-dir", state_dir.clone(), "--json"], env_list)
+        let cap_ok = if try { std.json.decode<MapReport>(m_cap_out.trim())? } is .Ok(mr2) {
+            !mr2.ready && mr2.settle_capped && mr2.status == "SETTLE_CAPPED"
+        } else {
+            false
+        }
+        map_dbg = "ready1=${mr1.ready},hasBtn=${mr1.compact_text.contains("Buy Now")},el=${mr1.elapsed_ms}ms,cap_ok=${cap_ok}"
+        map_settle_ok = mr1.ready && mr1.status == "pass" && mr1.compact_text.contains("Buy Now") && cap_ok
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = ref_click_ok && invite_ok && map_settle_ok
+    let detail = if passed {
+        "ref click e${prod3_ref} hit exact Product 3 (never row 1!), async signed-in audit marked /invite redirected & completed 3/3 pages, map honored settle_ms (${map_dbg})"
+    } else {
+        "ref_click=${ref_click_ok}(ref=${prod3_ref},picked=${picked_val}) invite=${invite_ok}(${invite_dbg}) map_settle=${map_settle_ok}(${map_dbg})"
+    }
+    TortureCaseResult { name: "slice53_ref_click_invite_and_map_settle", passed, elapsed_ms: elapsed, detail }
+}
+
+// Check 34: Slice 5.3 — 16-page x 4-viewport audit with html_report:true (NO explicit annotate!) auto-captures 64 PNG pairs, embeds crisp JPEGs strictly <850 KB total with lightbox zoom controls (Fit/100%/150%/200%/300%/-/+) ; Azure Functions host.json + @ui_route("ui/budget") emits /api/ui/budget & rejects /products/$:sku; 10 stacked <li> rows give 0 TOUCHING_CONTROLS while 3x nested <span class="badge">Untagged</span> cards ARE caught as DUPLICATE_ITEM_LABEL!
+fn check_34_slice53_sharp_budget_lightbox_discover_and_untagged(
+    ws_url: str,
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let tmp_res = try { make_isolated_profile_dir("bview-s53-c34")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name: "slice53_sharp_budget_lightbox_discover_and_untagged", passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    let repo_dir = std.path.join(tmp_dir, "az-app")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name: "slice53_sharp_budget_lightbox_discover_and_untagged", passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+
+    let (up_rc, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+
+    // 1. 16 pages x 4 viewports via MCP bview_audit with html_report:true and NO explicit annotate!
+    let urls16_b = std.bytes.Bytes.with_capacity(512u64)
+    let pi: u64 = 1u64
+    while pi <= 16u64 {
+        if pi > 1u64 { urls16_b.push_byte(44u8) }
+        urls16_b.push_str("${base_url}/s53-page-${pi}")
+        pi = pi + 1u64
+    }
+    let urls16 = std.text.from_utf8_lossy(urls16_b.view_of())
+    let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_audit\",\"arguments\":{\"urls\":${json_quote(urls16)},\"viewports\":\"1280x800,1440x900,1728x1117,1920x1080\",\"html_report\":true,\"settle_ms\":100}}}"
+    let budget_ok = false
+    let lightbox_ok = false
+    let report16_bytes: u64 = 0u64
+    let rpt16_dbg = ""
+    if up_rc == 0u8 {
+        if handle_mcp_line(mcp_req, state_dir) is .Some(mresp) {
+            let rb = std.bytes.Bytes.with_capacity(mresp.len())
+            rb.push_str(mresp)
+            let cur = std.json.Cursor.new(rb.view_of())
+            let inner = ""
+            if cur_opt_field(cur, "result") is .Some(rc) {
+                if cur_opt_field(rc, "content") is .Some(cc) {
+                    let it = cc
+                    let el_opt: Option<std.json.Cursor> = match try { it.next_elem()? } { .Ok(v) => v, .Err(_) => .None }
+                    if el_opt is .Some(el) {
+                        inner = cur_str_or(el, "text", "")
+                    }
+                }
+            }
+            if try { std.json.decode<AuditReport>(inner)? } is .Ok(ar) {
+                let htxt_opt: Option<str> = try { std.sys.Fs.read_text(ar.html_report_path)? }
+                if htxt_opt is .Some(htxt) {
+                    report16_bytes = htxt.len()
+                    let has_jpg = htxt.contains("data:image/jpeg;base64,")
+                    let has_full = htxt.contains("data-full=\"./")
+                    budget_ok = ar.pages_checked == 16u64
+                        && ar.annotated_files.len() == 64u64
+                        && has_jpg
+                        && has_full
+                        && report16_bytes > 20000u64
+                        && report16_bytes < 870400u64
+                    lightbox_ok = htxt.contains("width:min(92vw,1360px)")
+                        && htxt.contains("setLightboxZoom('fit')")
+                        && htxt.contains("setLightboxZoom(100)")
+                        && htxt.contains("setLightboxZoom(150)")
+                        && htxt.contains("setLightboxZoom(200)")
+                        && htxt.contains("setLightboxZoom(300)")
+                        && htxt.contains("stepLightboxZoom(-1)")
+                        && htxt.contains("stepLightboxZoom(1)")
+                        && htxt.contains(">Fit</button>")
+                        && htxt.contains(">100%</button>")
+                        && htxt.contains(">150%</button>")
+                        && htxt.contains(">200%</button>")
+                        && htxt.contains(">−<")
+                        && htxt.contains(">+<")
+                    rpt16_dbg = "bytes=${report16_bytes},shots=${ar.annotated_files.len()},jpg=${has_jpg},full=${has_full}"
+                }
+            }
+        }
+    }
+
+    // 2. Azure Functions host.json + @ui_route("ui/budget") emits /api/ui/budget & rejects JS/TS template interpolation routes!
+    let disc_ok = false
+    let disc_dbg = ""
+    let d_setup = match try {
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "api"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dir, "web/src/router"))?
+        std.sys.write_text(
+            std.path.join(repo_dir, "api/host.json"),
+            "{\"version\":\"2.0\"}",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "api/function_app.py"),
+            "import azure.functions as func\napp = func.FunctionApp()\n@ui_route(\"ui/budget\")\ndef budget(): pass\n@app.route(route=\"ui/status\")\ndef status(): pass\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo_dir, "web/src/router/index.ts"),
+            r#"import { createRouter } from 'vue-router'
+export const routes = [
+  { path: '/products' },
+  { path: `/products/${sku}` },
+  { path: `/products/${workspace.sku}` },
+]
+"#,
+        )?
+    } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if d_setup {
+        if try { discover_codebase_routes(DiscoverOptions { dir: repo_dir.clone(), include_mutating: true, crawl: false, base_url: "", params: Map.new() })? } is .Ok(dr) {
+            let any_dollar = false
+            for u in dr.ui_static { if u.contains(r#"$"#) { any_dollar = true } }
+            for u in dr.ui_param { if u.contains(r#"$"#) { any_dollar = true } }
+            for u in dr.api_get_safe { if u.contains(r#"$"#) { any_dollar = true } }
+            disc_ok = dr.ok
+                && dr.api_get_safe.contains("/api/ui/budget")
+                && dr.api_get_safe.contains("/api/ui/status")
+                && !dr.api_get_safe.contains("/ui/budget")
+                && dr.ui_static.contains("/products")
+                && !any_dollar
+            disc_dbg = "api=${std.text.join(dr.api_get_safe, ",")};ui=${std.text.join(dr.ui_static, ",")};param=${std.text.join(dr.ui_param, ",")}"
+        }
+    }
+
+    // 3. 10 stacked <li> list rows with 1px parent border -> 0 TOUCHING_CONTROLS; 3x nested <span class="badge">Untagged</span> cards -> DUPLICATE_ITEM_LABEL caught!
+    let vp_1280 = ViewportSpec { name: "1280x800", width: 1280u64, height: 800u64, dpr: 1.0, mobile: false }
+    let vp_1440 = ViewportSpec { name: "1440x900", width: 1440u64, height: 900u64, dpr: 1.0, mobile: false }
+    let geom_ok = false
+    let geom_dbg = ""
+    match try {
+        run_check_multi_viewport_opts(
+            ws_url,
+            "${base_url}/s53-review-and-untagged",
+            [vp_1280, vp_1440],
+            MultiCheckOpts { timeout_ms: 8000u64, settle_ms: 200u64, warn_ms: 3000u64, a11y: true },
+        )?
+    } {
+        .Ok(r) => {
+            let has_3x_untagged = for b in r.bugs {
+                if b.kind == "DUPLICATE_ITEM_LABEL" && b.detail.contains("Untagged") {
+                    break true
+                }
+            } else {
+                false
+            }
+            geom_dbg = "tc=${r.summary.touching_controls},dup=${r.summary.duplicate_item_label},untagged=${has_3x_untagged}"
+            geom_ok = r.summary.touching_controls == 0u64 && r.summary.duplicate_item_label >= 2u64 && has_3x_untagged
+        },
+        .Err(e) => {
+            geom_dbg = e.message
+        },
+    }
+
+    let elapsed = t.elapsed_ms()
+    let passed = budget_ok && lightbox_ok && disc_ok && geom_ok
+    let detail = if passed {
+        "16p×4vp html_report:true (no annotate!) auto-captured 64 PNGs & embedded crisp JPEGs in ${report16_bytes}B (<850KB) + lightbox Fit/100%/150%/200%/300%/−/+ OK; Azure host.json -> /api/ui/budget & 0 template interpolations; 10 <li> rows 0 TOUCHING_CONTROLS + 3× Untagged caught (${geom_dbg})"
+    } else {
+        "budget=${budget_ok}(${rpt16_dbg}) lightbox=${lightbox_ok} disc=${disc_ok}(${disc_dbg}) geom=${geom_ok}(${geom_dbg})"
+    }
+    TortureCaseResult { name: "slice53_sharp_budget_lightbox_discover_and_untagged", passed, elapsed_ms: elapsed, detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -5299,6 +5609,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_30_slice51_compact_report_lightbox_and_load_buckets(base_url))
         cases.push(check_31_slice52_t3_report_human_and_cleanup(base_url))
         cases.push(check_32_slice52_guard_precision_untagged_and_discover(ws_url, base_url))
+        cases.push(check_33_slice53_ref_click_invite_and_map_settle(base_url))
+        cases.push(check_34_slice53_sharp_budget_lightbox_discover_and_untagged(ws_url, base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -5315,7 +5627,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 32u64,
+        ok: passed == total && total == 34u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

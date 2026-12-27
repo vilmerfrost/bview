@@ -321,6 +321,28 @@ pub fn is_login_route_path(path: str) -> bool {
         || low.starts_with("/auth/")
 }
 
+pub fn is_auth_exempt_route_path(path: str) -> bool {
+    let low = ascii_lower(path.trim())
+    if low.starts_with("/api/") {
+        return false
+    }
+    is_login_route_path(low)
+        || low == "/invite"
+        || low.starts_with("/invite/")
+        || low == "/accept-invite"
+        || low.starts_with("/accept-invite/")
+        || low == "/reset-password"
+        || low.starts_with("/reset-password/")
+        || low == "/forgot-password"
+        || low.starts_with("/forgot-password/")
+        || low == "/verify"
+        || low.starts_with("/verify/")
+        || low == "/activate"
+        || low.starts_with("/activate/")
+        || low == "/logout"
+        || low.starts_with("/logout/")
+}
+
 fn page_has_visible_password_input(
     mut client: CdpClient,
     cdp_sid: str,
@@ -923,6 +945,20 @@ pub fn run_site_audit(
         write_json_0600_atomic(std.path.join(run_dir, "meta.json"), std.json.encode(meta))
     }
 
+    // Sanitize html_report_path upfront so boolean strings "true"/"false" NEVER become literal filenames,
+    // and auto-capture screenshots (`annotate = "auto"`) whenever html_report is enabled!
+    let clean_html_opt = eff_opts.html_report_path.trim()
+    let low_html_opt = ascii_lower(clean_html_opt)
+    if low_html_opt == "true" || low_html_opt == "1" || low_html_opt == "auto" || clean_html_opt == "__auto__" {
+        clean_html_opt = ""
+    } else if low_html_opt == "false" || low_html_opt == "0" || low_html_opt == "none" || low_html_opt == "off" {
+        clean_html_opt = ""
+        eff_opts.disable_html_report = true
+    }
+    if !eff_opts.disable_html_report && eff_opts.annotate_path.trim().is_empty() {
+        eff_opts.annotate_path = "auto"
+    }
+
     let vps = parse_viewports(if vp_csv.is_empty() { "desktop" } else { vp_csv })?
     let ignore_pats = load_ignore_patterns(eff_opts.ignore_path)?
     let has_baseline = !eff_opts.baseline_path.trim().is_empty()
@@ -982,6 +1018,8 @@ pub fn run_site_audit(
     let p_idx: u64 = 0u64
     let auth_lost_hit = false
     let auth_lost_msg = ""
+    let non_exempt_checked: u64 = 0u64
+    let consecutive_login_redirects: u64 = 0u64
     let cancel_flag_path = std.path.join(run_dir, "cancel.flag")
     for u in urls {
         if fs_exists_ok(cancel_flag_path) {
@@ -1080,64 +1118,169 @@ pub fn run_site_audit(
             continue
         }
 
-        // Login-redirect tripwire: abort loudly with status="auth_lost" instead of silently auditing /login N times!
-        if is_auth_audit && sess.last_network_error.is_empty() && !is_login_route_path(url_path_only(u)) {
+        // Login-redirect tripwire:
+        // 1. Exempt token-gated/onboarding routes (/invite, /reset-password, /verify, /logout, /login, etc.) -> status="redirected", NEVER abort!
+        // 2. For non-exempt routes redirecting to /login: ONLY abort as auth_lost if either the first non-exempt route fails
+        //    OR 2 consecutive non-exempt routes redirect to /login (never let one isolated redirect kill a whole audit!).
+        let req_path = url_path_only(u)
+        if is_auth_audit && sess.last_network_error.is_empty() {
             let fin_url = if sess.last_final_url.is_empty() { sess.url.clone() } else { sess.last_final_url.clone() }
             let fin_path = url_path_only(fin_url)
+            let is_exempt = is_auth_exempt_route_path(req_path)
             let redir_login = is_login_route_path(fin_path)
-            let has_pw_form = if redir_login { true } else { page_has_visible_password_input(mut client, sess.cdp_session_id) }
-            if redir_login || has_pw_form {
-                auth_lost_hit = true
-                auth_lost_msg = "authenticated session redirected to login (${fin_path}) while auditing ${url_path_only(u)}"
-                let al_bug = Bug {
-                    kind: "AUTH_LOST",
-                    severity: "critical",
-                    viewport: vps[0].name.clone(),
-                    page: url_path_only(u),
-                    selector: clean_network_url(fin_url),
-                    label: "Login Redirect",
-                    detail: auth_lost_msg.clone(),
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
+            if is_exempt {
+                if !is_login_route_path(req_path) && (redir_login || (!fin_path.is_empty() && fin_path != req_path)) {
+                    let pr = AuditPageResult {
+                        url: clean_network_url(u),
+                        ok: true,
+                        ready: true,
+                        status: "redirected",
+                        network_error: "",
+                        bug_count: 0u64,
+                        unique_bug_count: 0u64,
+                        page_load_ms: sess.last_page_load_ms,
+                        content_ready_ms: sess.last_content_ready_ms,
+                        settle_ms_used: sess.last_settle_ms_used,
+                        settle_capped: false,
+                        slowest_request_ms: 0u64,
+                        slow_requests: Vec.new(),
+                        run_timings: .None,
+                        viewport_results: Vec.new(),
+                        annotated_files: Vec.new(),
+                        clean_files: Vec.new(),
+                    }
+                    let rsnap = AuditPageSnapshot {
+                        index: p_idx,
+                        url: clean_network_url(u),
+                        completed: true,
+                        failed: false,
+                        page_result: pr.clone(),
+                        bugs: Vec.new(),
+                        slow_requests: Vec.new(),
+                        annotated_files: Vec.new(),
+                        clean_files: Vec.new(),
+                        ignored_count: 0u64,
+                    }
+                    save_page_snapshot(run_dir, rsnap)
+                    completed_pages_preview.push(pr)
+                    snaps.push(move rsnap)
+                    p_idx = p_idx + 1u64
+                    let partial_rep = build_audit_report_from_snapshots(
+                        run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
+                    )
+                    write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
+                    update_job_and_busy_progress(
+                        eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
+                    )
+                    continue
                 }
-                let pr = AuditPageResult {
-                    url: clean_network_url(u),
-                    ok: false,
-                    ready: false,
-                    status: "auth_lost",
-                    network_error: "",
-                    bug_count: 1u64,
-                    unique_bug_count: 1u64,
-                    page_load_ms: sess.last_page_load_ms,
-                    content_ready_ms: sess.last_content_ready_ms,
-                    settle_ms_used: sess.last_settle_ms_used,
-                    settle_capped: false,
-                    slowest_request_ms: 0u64,
-                    slow_requests: Vec.new(),
-                    run_timings: .None,
-                    viewport_results: Vec.new(),
-                    annotated_files: Vec.new(),
-                    clean_files: Vec.new(),
+            } else {
+                let has_pw_form = if redir_login { true } else { page_has_visible_password_input(mut client, sess.cdp_session_id) }
+                if redir_login || has_pw_form {
+                    consecutive_login_redirects = consecutive_login_redirects + 1u64
+                    let should_abort = non_exempt_checked == 0u64 || consecutive_login_redirects >= 2u64
+                    if should_abort {
+                        auth_lost_hit = true
+                        auth_lost_msg = "authenticated session redirected to login (${fin_path}) while auditing ${req_path}"
+                        let al_bug = Bug {
+                            kind: "AUTH_LOST",
+                            severity: "critical",
+                            viewport: vps[0].name.clone(),
+                            page: req_path.clone(),
+                            selector: clean_network_url(fin_url),
+                            label: "Login Redirect",
+                            detail: auth_lost_msg.clone(),
+                            x: 0.0,
+                            y: 0.0,
+                            w: 0.0,
+                            h: 0.0,
+                        }
+                        let pr = AuditPageResult {
+                            url: clean_network_url(u),
+                            ok: false,
+                            ready: false,
+                            status: "auth_lost",
+                            network_error: "",
+                            bug_count: 1u64,
+                            unique_bug_count: 1u64,
+                            page_load_ms: sess.last_page_load_ms,
+                            content_ready_ms: sess.last_content_ready_ms,
+                            settle_ms_used: sess.last_settle_ms_used,
+                            settle_capped: false,
+                            slowest_request_ms: 0u64,
+                            slow_requests: Vec.new(),
+                            run_timings: .None,
+                            viewport_results: Vec.new(),
+                            annotated_files: Vec.new(),
+                            clean_files: Vec.new(),
+                        }
+                        let asnap = AuditPageSnapshot {
+                            index: p_idx,
+                            url: clean_network_url(u),
+                            completed: false,
+                            failed: true,
+                            page_result: pr.clone(),
+                            bugs: [al_bug],
+                            slow_requests: Vec.new(),
+                            annotated_files: Vec.new(),
+                            clean_files: Vec.new(),
+                            ignored_count: 0u64,
+                        }
+                        save_page_snapshot(run_dir, asnap)
+                        completed_pages_preview.push(pr)
+                        snaps.push(move asnap)
+                        p_idx = p_idx + 1u64
+                        break
+                    } else {
+                        // Single isolated non-exempt redirect after earlier authenticated pages passed -> mark redirected & continue!
+                        let pr = AuditPageResult {
+                            url: clean_network_url(u),
+                            ok: true,
+                            ready: true,
+                            status: "redirected",
+                            network_error: "",
+                            bug_count: 0u64,
+                            unique_bug_count: 0u64,
+                            page_load_ms: sess.last_page_load_ms,
+                            content_ready_ms: sess.last_content_ready_ms,
+                            settle_ms_used: sess.last_settle_ms_used,
+                            settle_capped: false,
+                            slowest_request_ms: 0u64,
+                            slow_requests: Vec.new(),
+                            run_timings: .None,
+                            viewport_results: Vec.new(),
+                            annotated_files: Vec.new(),
+                            clean_files: Vec.new(),
+                        }
+                        let rsnap = AuditPageSnapshot {
+                            index: p_idx,
+                            url: clean_network_url(u),
+                            completed: true,
+                            failed: false,
+                            page_result: pr.clone(),
+                            bugs: Vec.new(),
+                            slow_requests: Vec.new(),
+                            annotated_files: Vec.new(),
+                            clean_files: Vec.new(),
+                            ignored_count: 0u64,
+                        }
+                        save_page_snapshot(run_dir, rsnap)
+                        completed_pages_preview.push(pr)
+                        snaps.push(move rsnap)
+                        p_idx = p_idx + 1u64
+                        let partial_rep = build_audit_report_from_snapshots(
+                            run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
+                        )
+                        write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
+                        update_job_and_busy_progress(
+                            eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
+                        )
+                        continue
+                    }
+                } else {
+                    consecutive_login_redirects = 0u64
+                    non_exempt_checked = non_exempt_checked + 1u64
                 }
-                let asnap = AuditPageSnapshot {
-                    index: p_idx,
-                    url: clean_network_url(u),
-                    completed: false,
-                    failed: true,
-                    page_result: pr.clone(),
-                    bugs: [al_bug],
-                    slow_requests: Vec.new(),
-                    annotated_files: Vec.new(),
-                    clean_files: Vec.new(),
-                    ignored_count: 0u64,
-                }
-                save_page_snapshot(run_dir, asnap)
-                completed_pages_preview.push(pr)
-                snaps.push(move asnap)
-                p_idx = p_idx + 1u64
-                break
             }
         }
 
@@ -1272,50 +1415,63 @@ pub fn run_site_audit(
         )
     }
 
-    // Sanitize html_report_path defensively so boolean strings "true"/"false" NEVER become literal filenames!
-    let clean_html_opt = eff_opts.html_report_path.trim()
-    let low_html_opt = ascii_lower(clean_html_opt)
-    if low_html_opt == "true" || low_html_opt == "1" || low_html_opt == "auto" {
-        clean_html_opt = ""
-    } else if low_html_opt == "false" || low_html_opt == "0" || low_html_opt == "none" || low_html_opt == "off" {
-        clean_html_opt = ""
-        eff_opts.disable_html_report = true
-    }
-
-    // Always generate compact dynamically-budgeted JPEG thumbnails via Chrome CDP before closing sess
-    // so report.html works inside sandboxed T3 Code previews (0 broken <img> icons) AND stays < 900 KB!
+    // Always generate crisp, dynamically-budgeted JPEG thumbnails via Chrome CDP before closing sess:
+    // - Computes exact HTML shell size estimate and per-page byte budget under a HARD 820 KB total ceiling (<850 KB cap!).
+    // - Embeds 1 crisp 960-1080px wide quality-62 annotated JPEG per page (~35-42 KB each on 16-page audits = ~720 KB total!),
+    //   keeping ALL full-HD sibling PNGs on disk wired via data-full="./slug-vp.png".
     let jpeg_uris: Map<str, str> = Map.new()
     if !eff_opts.disable_html_report {
         let total_slides: u64 = 0u64
+        let pages_with_shots: u64 = 0u64
+        let est_groups: u64 = 0u64
         for sn in snaps {
-            total_slides = total_slides + sn.annotated_files.len()
+            est_groups = est_groups + sn.page_result.unique_bug_count
+            if !sn.annotated_files.is_empty() {
+                pages_with_shots = pages_with_shots + 1u64
+                total_slides = total_slides + sn.annotated_files.len()
+            }
         }
-        if total_slides > 0u64 {
-            let max_w: u64 = if eff_opts.portable_html {
-                1200u64
-            } else if total_slides > 12u64 {
-                480u64
-            } else {
-                560u64
-            }
-            let jpg_q: u64 = if eff_opts.portable_html {
-                75u64
-            } else if total_slides > 12u64 {
-                38u64
-            } else {
-                42u64
-            }
-            // Keep small 1-4 slide default reports super compact (<150 KB total) and large 16x4 reports strictly <900 KB!
-            let img_budget: u64 = if eff_opts.portable_html {
+        if total_slides > 0u64 && pages_with_shots > 0u64 {
+            // Accurate shell estimate (CSS + JS + tables + SLIDES metadata; IMGS[] is deduplicated!)
+            let shell_est: u64 = 32000u64 + snaps.len() * 1400u64 + est_groups * 780u64 + total_slides * 240u64
+            let hard_total_cap: u64 = if eff_opts.portable_html {
                 4000000u64
-            } else if total_slides <= 4u64 {
-                105000u64
+            } else if pages_with_shots <= 2u64 && total_slides <= 4u64 {
+                140000u64
             } else {
-                760000u64
+                820000u64
+            }
+            let img_budget: u64 = if hard_total_cap > shell_est {
+                hard_total_cap - shell_est
+            } else {
+                0u64
+            }
+            let per_page_budget: u64 = img_budget / pages_with_shots
+            let start_w: u64 = if eff_opts.portable_html {
+                1200u64
+            } else if per_page_budget >= 38000u64 {
+                1040u64
+            } else if per_page_budget >= 26000u64 {
+                960u64
+            } else if per_page_budget >= 18000u64 {
+                820u64
+            } else {
+                640u64
+            }
+            let start_q: u64 = if eff_opts.portable_html {
+                75u64
+            } else if per_page_budget >= 26000u64 {
+                62u64
+            } else if per_page_budget >= 18000u64 {
+                52u64
+            } else {
+                44u64
             }
             let used_bytes: u64 = 0u64
 
-            // Priority Pass 1: Embed primary viewport (1440x900 / desktop, else first) annotated + clean for EVERY page!
+            // Priority Pass 1: Embed ONE sharp annotated JPEG per page (prefer 1440x900 / desktop, else first)
+            // strictly respecting each page's exact share of the remaining budget so EVERY page gets a crisp image!
+            let pages_done_img: u64 = 0u64
             for sn in snaps {
                 if sn.annotated_files.is_empty() {
                     continue
@@ -1330,67 +1486,86 @@ pub fn run_site_audit(
                     }
                     fi = fi + 1u64
                 }
+                let rem_pages = if pages_with_shots > pages_done_img { pages_with_shots - pages_done_img } else { 1u64 }
+                let rem_budget = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
+                let this_page_cap = if eff_opts.portable_html { 500000u64 } else { rem_budget / rem_pages }
                 let ap = sn.annotated_files[pri_idx]
-                if !jpeg_uris.contains(ap) && used_bytes < img_budget {
-                    let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, max_w, jpg_q, eff_opts.portable_html)
+                if !jpeg_uris.contains(ap) && this_page_cap >= 4000u64 {
+                    let uri = encode_jpeg_within_budget_cdp(
+                        mut client,
+                        sess.cdp_session_id,
+                        ap,
+                        start_w,
+                        start_q,
+                        this_page_cap,
+                        eff_opts.portable_html,
+                    )
                     if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
                         used_bytes = used_bytes + uri.len()
                         jpeg_uris.insert(ap.clone(), uri)
                     }
                 }
-                if pri_idx < sn.clean_files.len() {
-                    let cp = sn.clean_files[pri_idx]
-                    if !jpeg_uris.contains(cp) && used_bytes < img_budget {
-                        let jpg_side = "${cp}.jpg"
-                        let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
-                            match try { std.sys.Fs.read(jpg_side)? } {
-                                .Ok(jb) if !jb.is_empty() => {
-                                    fs_remove_quiet(jpg_side)
-                                    "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
-                                },
-                                _ => png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html),
-                            }
-                        } else {
-                            png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html)
-                        }
-                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
-                            used_bytes = used_bytes + uri.len()
-                            jpeg_uris.insert(cp.clone(), uri)
-                        }
-                    }
-                }
+                pages_done_img = pages_done_img + 1u64
             }
 
-            // Priority Pass 2: Embed all remaining viewports' annotated JPEGs, then clean JPEGs while under budget!
-            for sn in snaps {
-                for ap in sn.annotated_files {
-                    if !jpeg_uris.contains(ap) && used_bytes < img_budget {
-                        let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, max_w, jpg_q, eff_opts.portable_html)
-                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
-                            used_bytes = used_bytes + uri.len()
-                            jpeg_uris.insert(ap.clone(), uri)
+            // Priority Pass 2: On small reports (<=4 pages) or portable_html, use remaining headroom for clean & extra viewports!
+            if eff_opts.portable_html || (pages_with_shots <= 4u64 && used_bytes + 16000u64 < img_budget) {
+                for sn in snaps {
+                    if sn.annotated_files.is_empty() || sn.clean_files.is_empty() {
+                        continue
+                    }
+                    let pri_idx: u64 = 0u64
+                    let fi: u64 = 0u64
+                    while fi < sn.annotated_files.len() {
+                        let alow = ascii_lower(sn.annotated_files[fi])
+                        if alow.contains("-1440x900.") || alow.contains("-desktop.") {
+                            pri_idx = fi
+                            break
+                        }
+                        fi = fi + 1u64
+                    }
+                    if pri_idx < sn.clean_files.len() {
+                        let cp = sn.clean_files[pri_idx]
+                        let rem_b = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
+                        if !jpeg_uris.contains(cp) && (eff_opts.portable_html || rem_b >= 12000u64) {
+                            let jpg_side = "${cp}.jpg"
+                            let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
+                                match try { std.sys.Fs.read(jpg_side)? } {
+                                    .Ok(jb) if !jb.is_empty() => {
+                                        fs_remove_quiet(jpg_side)
+                                        "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
+                                    },
+                                    _ => encode_jpeg_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html),
+                                }
+                            } else {
+                                encode_jpeg_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html)
+                            }
+                            if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
+                                used_bytes = used_bytes + uri.len()
+                                jpeg_uris.insert(cp.clone(), uri)
+                            }
                         }
                     }
                 }
-            }
-            for sn in snaps {
-                for cp in sn.clean_files {
-                    if !jpeg_uris.contains(cp) && used_bytes < img_budget {
-                        let jpg_side = "${cp}.jpg"
-                        let uri = if eff_opts.portable_html && fs_exists_ok(jpg_side) {
-                            match try { std.sys.Fs.read(jpg_side)? } {
-                                .Ok(jb) if !jb.is_empty() => {
-                                    fs_remove_quiet(jpg_side)
-                                    "data:image/jpeg;base64,${std.enc.base64_str(jb.view_of(), .Standard)}"
-                                },
-                                _ => png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html),
+                if eff_opts.portable_html {
+                    for sn in snaps {
+                        for ap in sn.annotated_files {
+                            if !jpeg_uris.contains(ap) && used_bytes < img_budget {
+                                let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, ap, start_w, start_q, true)
+                                if !uri.is_empty() {
+                                    used_bytes = used_bytes + uri.len()
+                                    jpeg_uris.insert(ap.clone(), uri)
+                                }
                             }
-                        } else {
-                            png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, max_w, jpg_q, eff_opts.portable_html)
                         }
-                        if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
-                            used_bytes = used_bytes + uri.len()
-                            jpeg_uris.insert(cp.clone(), uri)
+                        for cp in sn.clean_files {
+                            if !jpeg_uris.contains(cp) && used_bytes < img_budget {
+                                let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, true)
+                                if !uri.is_empty() {
+                                    used_bytes = used_bytes + uri.len()
+                                    jpeg_uris.insert(cp.clone(), uri)
+                                }
+                            }
                         }
                     }
                 }
@@ -1473,6 +1648,11 @@ pub fn start_async_audit_job(
     let urls = parse_audit_urls_with_base(opts.urls_raw, opts.base_url)?
     let (run_id, run_dir) = make_audit_run_dir()?
     let started_ms = now_ms()
+    let init_html = opts.html_report_path.trim()
+    let init_low = ascii_lower(init_html)
+    let eff_disable_html = opts.disable_html_report || init_low == "false" || init_low == "0" || init_low == "none" || init_low == "off"
+    let eff_html_path = if eff_disable_html || init_low == "true" || init_low == "1" || init_low == "auto" || init_html == "__auto__" { "" } else { init_html }
+    let eff_annotate = if !eff_disable_html && opts.annotate_path.trim().is_empty() { "auto" } else { opts.annotate_path.clone() }
     let meta = AuditRunMeta {
         run_id: run_id.clone(),
         run_dir: run_dir.clone(),
@@ -1483,7 +1663,7 @@ pub fn start_async_audit_job(
         timeout_ms: opts.timeout_ms,
         settle_ms: opts.settle_ms,
         warn_ms: opts.warn_ms,
-        annotate_path: opts.annotate_path.clone(),
+        annotate_path: eff_annotate,
         full_page: opts.full_page,
         baseline_path: opts.baseline_path.clone(),
         ignore_path: opts.ignore_path.clone(),
@@ -1493,8 +1673,8 @@ pub fn start_async_audit_job(
         a11y: opts.a11y,
         runs: opts.runs,
         steps_json: opts.steps_json.clone(),
-        html_report_path: opts.html_report_path.clone(),
-        disable_html_report: opts.disable_html_report,
+        html_report_path: eff_html_path,
+        disable_html_report: eff_disable_html,
         base_url: opts.base_url.clone(),
         portable_html: opts.portable_html,
         read_only: opts.read_only,
@@ -1640,6 +1820,14 @@ test "audit URL parsing, relative paths, and structured ignore rules" {
     assert is_login_route_path("/auth/signin")
     assert !is_login_route_path("/api/ui/auth/me")
     assert !is_login_route_path("/overview")
+    assert is_auth_exempt_route_path("/invite")
+    assert is_auth_exempt_route_path("/accept-invite")
+    assert is_auth_exempt_route_path("/reset-password")
+    assert is_auth_exempt_route_path("/forgot-password")
+    assert is_auth_exempt_route_path("/verify")
+    assert is_auth_exempt_route_path("/activate")
+    assert is_auth_exempt_route_path("/logout")
+    assert !is_auth_exempt_route_path("/products")
 
     let b = Bug {
         kind: "CLIPPED",

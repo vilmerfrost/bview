@@ -477,6 +477,8 @@ fn format_vp_short(vp: str) -> str {
 fn status_dot_class(status: str) -> str {
     if status == "pass" {
         "dot-ok"
+    } else if status == "redirected" {
+        "dot-low"
     } else if status == "slow_only" || status == "SETTLE_CAPPED" {
         "dot-warn"
     } else {
@@ -486,6 +488,7 @@ fn status_dot_class(status: str) -> str {
 
 fn status_display_text(status: str) -> str {
     if status == "pass" { "Pass" }
+    else if status == "redirected" { "Redirected" }
     else if status == "visual_bugs" { "Visual bugs" }
     else if status == "slow_only" { "Slow only" }
     else if status == "SETTLE_CAPPED" { "Settle capped" }
@@ -535,11 +538,30 @@ struct ReportSlide {
     vp: str,
     vp_disp: str,
     vp_short: str,
+    annot_img_idx: i64,
     annot_src: str,
     annot_full: str,
+    clean_img_idx: i64,
     clean_src: str,
     clean_full: str,
     caption: str,
+}
+
+fn register_report_img(
+    src: str,
+    mut img_pool: Vec<str>,
+    mut img_index: Map<str, u64>,
+) -> (i64, str) {
+    if src.starts_with("data:") {
+        if img_index.get_view(src) is .Some(existing) {
+            return (existing.to_i64(), "")
+        }
+        let idx = img_pool.len()
+        img_pool.push(src.clone())
+        img_index.insert(src.clone(), idx)
+        return (idx.to_i64(), "")
+    }
+    (-1i64, src.clone())
 }
 
 fn resolve_shot_pair(
@@ -597,7 +619,10 @@ pub fn generate_offline_html_report_opts(
     }
 
     // Build slide list mapped per page & viewport so findings link straight to their lightbox slide
+    // Deduplicate embedded data:image/* URIs into a single IMGS[] pool so each JPEG appears ONCE in HTML!
     let slides: Vec<ReportSlide> = Vec.new()
+    let img_pool: Vec<str> = Vec.new()
+    let img_index: Map<str, u64> = Map.new()
     let page_first_slide: Map<u64, u64> = Map.new()
     let page_vp_slide: Map<str, u64> = Map.new()
 
@@ -622,9 +647,11 @@ pub fn generate_offline_html_report_opts(
                 let vp = extract_vp_from_filename(ap, rep.viewports)
                 let vp_disp = format_vp_display(vp)
                 let vp_short = format_vp_short(vp)
-                let (a_src, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
-                let (c_src, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
-                if !a_src.is_empty() {
+                let (a_src_raw, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
+                let (c_src_raw, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
+                if !a_src_raw.is_empty() {
+                    let (a_idx, a_src) = register_report_img(a_src_raw, mut img_pool, mut img_index)
+                    let (c_idx, c_src) = register_report_img(c_src_raw, mut img_pool, mut img_index)
                     let sidx = slides.len()
                     if !page_first_slide.contains(pi) {
                         page_first_slide.insert(pi, sidx)
@@ -640,8 +667,10 @@ pub fn generate_offline_html_report_opts(
                         vp,
                         vp_disp,
                         vp_short,
+                        annot_img_idx: a_idx,
                         annot_src: a_src,
                         annot_full: a_full,
+                        clean_img_idx: c_idx,
                         clean_src: c_src,
                         clean_full: c_full,
                         caption: cap,
@@ -663,10 +692,12 @@ pub fn generate_offline_html_report_opts(
             let vp = extract_vp_from_filename(ap, rep.viewports)
             let vp_disp = format_vp_display(vp)
             let vp_short = format_vp_short(vp)
-            let (a_src, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
-            let (c_src, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
+            let (a_src_raw, a_full) = resolve_shot_pair(ap, out_path, portable_html, jpeg_uris, fb_annot)
+            let (c_src_raw, c_full) = resolve_shot_pair(cp, out_path, portable_html, jpeg_uris, eff_fb_clean)
             let p_path = if !rep.pages.is_empty() { url_path_only(rep.pages[0].url) } else { "/" }
-            if !a_src.is_empty() {
+            if !a_src_raw.is_empty() {
+                let (a_idx, a_src) = register_report_img(a_src_raw, mut img_pool, mut img_index)
+                let (c_idx, c_src) = register_report_img(c_src_raw, mut img_pool, mut img_index)
                 let sidx = slides.len()
                 if !page_first_slide.contains(0u64) { page_first_slide.insert(0u64, sidx) }
                 let pv_key = "${p_path}|${vp}"
@@ -680,8 +711,10 @@ pub fn generate_offline_html_report_opts(
                     vp,
                     vp_disp,
                     vp_short,
+                    annot_img_idx: a_idx,
                     annot_src: a_src,
                     annot_full: a_full,
+                    clean_img_idx: c_idx,
                     clean_src: c_src,
                     clean_full: c_full,
                     caption: cap,
@@ -743,17 +776,23 @@ pub fn generate_offline_html_report_opts(
     h.push_str(".shot-thumb img{width:100%;height:96px;object-fit:cover;object-position:top;display:block;border-bottom:1px solid var(--border)}\n")
     h.push_str(".shot-cap{padding:5px 8px;display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}\n")
     h.push_str(".hidden{display:none!important}\n")
-    // Lightbox modal styles
+    // Lightbox modal + zoom & pan viewer styles
     h.push_str(".lb{position:fixed;inset:0;z-index:9999;background:rgba(9,9,11,0.92);display:flex;flex-direction:column;color:#fafafa}\n")
     h.push_str(".lb-head{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 18px;border-bottom:1px solid #27272a;background:#09090b;flex-wrap:wrap}\n")
     h.push_str(".lb-meta{display:flex;align-items:center;gap:10px;min-width:0;flex:1}.lb-counter{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:2px 7px;border:1px solid #3f3f46;border-radius:5px;color:#e4e4e7;white-space:nowrap}\n")
     h.push_str(".lb-caption{font-size:12.5px;color:#d4d4d8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n")
     h.push_str(".lb-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\n")
-    h.push_str(".lb-btn{background:#18181b;color:#fafafa;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit}\n")
+    h.push_str(".lb-zoom-bar{display:inline-flex;align-items:center;gap:4px;padding-right:8px;margin-right:2px;border-right:1px solid #27272a}\n")
+    h.push_str(".lb-btn{background:#18181b;color:#fafafa;border:1px solid #3f3f46;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit;white-space:nowrap}\n")
     h.push_str(".lb-btn:hover{background:#27272a}.lb-btn.active{background:#fafafa;color:#09090b;border-color:#fafafa}\n")
     h.push_str(".lb-stage{flex:1;position:relative;display:flex;align-items:center;justify-content:center;padding:18px 64px;overflow:auto;min-height:0}\n")
-    h.push_str(".lb-stage img{max-width:100%;max-height:100%;border-radius:6px;border:1px solid #27272a;box-shadow:0 16px 48px rgba(0,0,0,0.45)}\n")
-    h.push_str(".lb-nav{position:fixed;top:50%;transform:translateY(-50%);width:40px;height:40px;border-radius:8px;background:#18181b;color:#fafafa;border:1px solid #3f3f46;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center}\n")
+    h.push_str(".lb-stage.is-zoomed{align-items:flex-start;justify-content:flex-start;padding:24px;cursor:grab}\n")
+    h.push_str(".lb-stage.is-zoomed.is-dragging{cursor:grabbing;user-select:none}\n")
+    h.push_str(".lb-stage img{border-radius:6px;border:1px solid #27272a;box-shadow:0 16px 48px rgba(0,0,0,0.45);display:block;user-select:none;-webkit-user-drag:none}\n")
+    h.push_str(".lb-stage img.zoom-fit{width:min(92vw,1360px);height:auto;max-height:calc(100vh - 128px);object-fit:contain;cursor:zoom-in}\n")
+    h.push_str(".lb-stage.is-zoomed img{max-width:none;max-height:none;height:auto;cursor:grab}\n")
+    h.push_str(".lb-stage.is-zoomed.is-dragging img{cursor:grabbing}\n")
+    h.push_str(".lb-nav{position:fixed;top:50%;transform:translateY(-50%);width:40px;height:40px;border-radius:8px;background:#18181b;color:#fafafa;border:1px solid #3f3f46;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:10}\n")
     h.push_str(".lb-nav:hover{background:#27272a}.lb-prev{left:14px}.lb-next{right:14px}\n")
     h.push_str(".lb-hint{text-align:center;font-size:11px;color:#71717a;padding:8px 14px;border-top:1px solid #27272a;background:#09090b}\n")
     h.push_str("</style>\n</head>\n<body>\n<div class=\"wrap\">\n")
@@ -916,8 +955,14 @@ pub fn generate_offline_html_report_opts(
             for s_idx in p_slide_idxs {
                 let sl = slides[s_idx]
                 h.push_str("<div class=\"shot-thumb\" onclick=\"openLightbox(${s_idx},curShotMode)\">")
-                h.push_str("<img class=\"shot-annot\" loading=\"lazy\" src=\"${html_escape(sl.annot_src)}\" data-full=\"${html_escape(sl.annot_full)}\" alt=\"${html_escape(sl.caption)}\">")
-                if !sl.clean_src.is_empty() {
+                if sl.annot_img_idx >= 0i64 {
+                    h.push_str("<img class=\"shot-annot\" loading=\"lazy\" data-img=\"${sl.annot_img_idx}\" data-full=\"${html_escape(sl.annot_full)}\" alt=\"${html_escape(sl.caption)}\">")
+                } else {
+                    h.push_str("<img class=\"shot-annot\" loading=\"lazy\" src=\"${html_escape(sl.annot_src)}\" data-full=\"${html_escape(sl.annot_full)}\" alt=\"${html_escape(sl.caption)}\">")
+                }
+                if sl.clean_img_idx >= 0i64 {
+                    h.push_str("<img class=\"shot-clean hidden\" loading=\"lazy\" data-img=\"${sl.clean_img_idx}\" data-full=\"${html_escape(sl.clean_full)}\" alt=\"Clean ${html_escape(sl.page_path)}\">")
+                } else if !sl.clean_src.is_empty() {
                     h.push_str("<img class=\"shot-clean hidden\" loading=\"lazy\" src=\"${html_escape(sl.clean_src)}\" data-full=\"${html_escape(sl.clean_full)}\" alt=\"Clean ${html_escape(sl.page_path)}\">")
                 }
                 h.push_str("<div class=\"shot-cap\"><span>${html_escape(sl.vp_disp)}</span><span>${s_idx + 1u64}/${slides.len()}</span></div></div>")
@@ -946,47 +991,85 @@ pub fn generate_offline_html_report_opts(
 
     h.push_str("</div>\n")
 
-    // Full-screen interactive screenshot lightbox
+    // Full-screen interactive screenshot lightbox with zoom & pan controls
     h.push_str("<div class=\"lb hidden\" id=\"lightbox\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Screenshot viewer\" onclick=\"if(event.target===this)closeLightbox()\">\n")
     h.push_str("<div class=\"lb-head\"><div class=\"lb-meta\"><span class=\"lb-counter\" id=\"lb-counter\">1 / 1</span><span class=\"lb-caption\" id=\"lb-caption\"></span></div>")
-    h.push_str("<div class=\"lb-controls\"><div id=\"lb-vp-bar\" style=\"display:inline-flex;gap:4px\"></div>")
+    h.push_str("<div class=\"lb-controls\">")
+    h.push_str("<div class=\"lb-zoom-bar\" id=\"lb-zoom-bar\"><button class=\"lb-btn\" id=\"lb-zoom-out\" onclick=\"stepLightboxZoom(-1)\" aria-label=\"Zoom out\">−</button><button class=\"lb-btn active\" data-zoom=\"fit\" onclick=\"setLightboxZoom('fit')\">Fit</button><button class=\"lb-btn\" data-zoom=\"100\" onclick=\"setLightboxZoom(100)\">100%</button><button class=\"lb-btn\" data-zoom=\"150\" onclick=\"setLightboxZoom(150)\">150%</button><button class=\"lb-btn\" data-zoom=\"200\" onclick=\"setLightboxZoom(200)\">200%</button><button class=\"lb-btn\" data-zoom=\"300\" onclick=\"setLightboxZoom(300)\">300%</button><button class=\"lb-btn\" id=\"lb-zoom-in\" onclick=\"stepLightboxZoom(1)\" aria-label=\"Zoom in\">+</button></div>")
+    h.push_str("<div id=\"lb-vp-bar\" style=\"display:inline-flex;gap:4px\"></div>")
     h.push_str("<button class=\"lb-btn\" id=\"lb-mode-btn\" onclick=\"toggleLightboxMode()\">Annotated</button>")
     h.push_str("<button class=\"lb-btn\" onclick=\"closeLightbox()\" aria-label=\"Close\">Esc ×</button></div></div>\n")
     h.push_str("<button class=\"lb-nav lb-prev\" id=\"lb-prev\" onclick=\"stepLightbox(-1)\" aria-label=\"Previous\">←</button>\n")
-    h.push_str("<div class=\"lb-stage\" onclick=\"if(event.target===this)closeLightbox()\"><img id=\"lb-img\" src=\"\" alt=\"Screenshot\"></div>\n")
+    h.push_str("<div class=\"lb-stage\" id=\"lb-stage\" onclick=\"if(event.target===this)closeLightbox()\"><img id=\"lb-img\" class=\"zoom-fit\" src=\"\" alt=\"Screenshot\" draggable=\"false\"></div>\n")
     h.push_str("<button class=\"lb-nav lb-next\" id=\"lb-next\" onclick=\"stepLightbox(1)\" aria-label=\"Next\">→</button>\n")
-    h.push_str("<div class=\"lb-hint\">← / → navigate · Space toggle Clean / Annotated · Esc close</div>\n</div>\n")
+    h.push_str("<div class=\"lb-hint\">← / → navigate · Space toggle Clean / Annotated · Click or Ctrl/Cmd+Scroll zoom (Fit / 100%–300%) · Drag to pan · Esc close</div>\n</div>\n")
 
     // Pure inline vanilla JS (ZERO external scripts / CDNs!)
-    h.push_str("<script>\nconst SLIDES=[")
+    // Build JS tail first so we know exact shell byte count before emitting IMGS[] under the hard 850 KB cap!
+    let tail = std.bytes.Bytes.with_capacity(8192u64)
+    tail.push_str("const SLIDES=[")
     let si_j: u64 = 0u64
     while si_j < slides.len() {
         let sl = slides[si_j]
-        if si_j > 0u64 { h.push_byte(44u8) }
-        h.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annot\":${json_quote(sl.annot_src)},\"annotFull\":${json_quote(sl.annot_full)},\"clean\":${json_quote(sl.clean_src)},\"cleanFull\":${json_quote(sl.clean_full)},\"caption\":${json_quote(sl.caption)}}")
+        if si_j > 0u64 { tail.push_byte(44u8) }
+        tail.push_str("{\"pageIdx\":${sl.page_idx},\"page\":${json_quote(sl.page_path)},\"vp\":${json_quote(sl.vp)},\"vpDisp\":${json_quote(sl.vp_disp)},\"vpShort\":${json_quote(sl.vp_short)},\"annotImg\":${sl.annot_img_idx},\"annot\":${json_quote(sl.annot_src)},\"annotFull\":${json_quote(sl.annot_full)},\"cleanImg\":${sl.clean_img_idx},\"clean\":${json_quote(sl.clean_src)},\"cleanFull\":${json_quote(sl.clean_full)},\"caption\":${json_quote(sl.caption)}}")
         si_j = si_j + 1u64
     }
+    tail.push_str("];\n")
+    tail.push_str("let curSev='all',curVp='all',curShotMode='annotated',lbIdx=-1,lbMode='annotated',lbZoom='fit';\n")
+    tail.push_str("const ZOOM_LEVELS=['fit',100,150,200,300];\n")
+    tail.push_str("const lbDrag={active:false,moved:false,sx:0,sy:0,sl:0,st:0};\n")
+    tail.push_str("function canUpgradeFull(){return location.protocol==='file:'||location.protocol==='http:'||location.protocol==='https:';}\n")
+    tail.push_str("function imgFromPool(idx,fb){if(typeof idx==='number'&&idx>=0&&idx<IMGS.length&&IMGS[idx])return IMGS[idx];return fb||'';}\n")
+    tail.push_str("function hydrateImgs(){for(const img of document.querySelectorAll('img[data-img]')){const idx=Number(img.dataset.img);const src=imgFromPool(idx,img.dataset.full||'');if(src)img.src=src;}}\n")
+    tail.push_str("function upgradeImg(el,fullUrl,guard){if(!el||!fullUrl||fullUrl.startsWith('data:')||!canUpgradeFull())return;const p=new Image();p.onload=()=>{if(p.naturalWidth>0&&(!guard||guard())){el.src=fullUrl;if(el.id==='lb-img')applyLightboxZoom();}};p.onerror=()=>{};p.src=fullUrl;}\n")
+    tail.push_str("function upgradeAllThumbs(){if(!canUpgradeFull())return;for(const img of document.querySelectorAll('img[data-full]')){upgradeImg(img,img.dataset.full,null);}}\n")
+    tail.push_str("function toggleTheme(){const r=document.documentElement;const next=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=next;const b=document.getElementById('theme-btn');if(b)b.textContent=next==='dark'?'Light mode':'Dark mode';}\n")
+    tail.push_str("function sevLabel(s){return s==='critical'?'Critical':s==='high'?'High':s==='medium'?'Medium':s==='low'?'Low':s;}\n")
+    tail.push_str("function applyFilters(){const filtered=(curSev!=='all'||curVp!=='all');let visCards=0;const cards=document.querySelectorAll('.page-card');for(const card of cards){let visRows=0;for(const tr of card.querySelectorAll('.bug-row')){const s=tr.dataset.sev;const vps=(tr.dataset.vps||'').split(',');const okS=(curSev==='all'||s===curSev);const okV=(curVp==='all'||vps.includes(curVp));const show=(okS&&okV);tr.classList.toggle('hidden',!show);if(show)visRows++;}const showCard=(!filtered||visRows>0);card.classList.toggle('hidden',!showCard);if(showCard)visCards++;}const emp=document.getElementById('filter-empty');if(emp){if(filtered&&visCards===0){const n=emp.dataset.totalPages||cards.length;const sTxt=curSev==='all'?'matching':sevLabel(curSev);const vTxt=curVp==='all'?'':' at '+curVp;emp.textContent='No '+sTxt+' issues found'+vTxt+' across '+n+' page'+(String(n)==='1'?'':'s')+'.';emp.classList.remove('hidden');}else{emp.classList.add('hidden');}}}\n")
+    tail.push_str("function filterSev(s,btn){curSev=s;for(const b of document.querySelectorAll('#sev-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
+    tail.push_str("function filterVp(v,btn){curVp=v;for(const b of document.querySelectorAll('#vp-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
+    tail.push_str("function setShotMode(m){curShotMode=m;const showClean=(m==='clean');const ma=document.getElementById('mode-annot');const mc=document.getElementById('mode-clean');if(ma)ma.classList.toggle('active',!showClean);if(mc)mc.classList.toggle('active',showClean);for(const i of document.querySelectorAll('.shot-annot'))i.classList.toggle('hidden',showClean);for(const i of document.querySelectorAll('.shot-clean'))i.classList.toggle('hidden',!showClean);}\n")
+    tail.push_str("function copyFix(btn){const txt=btn.dataset.copy||'';const done=()=>{const prev=btn.textContent;btn.textContent='Copied!';setTimeout(()=>{btn.textContent=prev;},1400);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done).catch(()=>{fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n")
+    tail.push_str("function fallbackCopy(txt){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);}catch(_){}}\n")
+    tail.push_str("function applyLightboxZoom(){const st=document.getElementById('lb-stage');const img=document.getElementById('lb-img');if(!st||!img)return;for(const b of document.querySelectorAll('#lb-zoom-bar button[data-zoom]')){b.classList.toggle('active',String(lbZoom)===b.dataset.zoom);}if(lbZoom==='fit'){st.classList.remove('is-zoomed','is-dragging');img.classList.add('zoom-fit');img.style.width='';}else{img.classList.remove('zoom-fit');st.classList.add('is-zoomed');const baseW=Math.max(img.naturalWidth||0,Math.min(window.innerWidth*0.92,1280));img.style.width=Math.round(baseW*(Number(lbZoom)/100))+'px';}}\n")
+    tail.push_str("function setLightboxZoom(z){lbZoom=z;applyLightboxZoom();}\n")
+    tail.push_str("function stepLightboxZoom(d){let i=ZOOM_LEVELS.indexOf(lbZoom);if(i<0)i=0;const ni=Math.max(0,Math.min(ZOOM_LEVELS.length-1,i+d));setLightboxZoom(ZOOM_LEVELS[ni]);}\n")
+    tail.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const myIdx=lbIdx,myMode=lbMode;const s=SLIDES[lbIdx];document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const cleanSrc=imgFromPool(s.cleanImg,s.clean||s.cleanFull);const annotSrc=imgFromPool(s.annotImg,s.annot||s.annotFull);const useClean=(lbMode==='clean'&&!!cleanSrc);const lbImg=document.getElementById('lb-img');lbImg.onload=()=>applyLightboxZoom();lbImg.src=useClean?cleanSrc:annotSrc;applyLightboxZoom();upgradeImg(lbImg,useClean?s.cleanFull:s.annotFull,()=>lbIdx===myIdx&&lbMode===myMode);const mb=document.getElementById('lb-mode-btn');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);const vbar=document.getElementById('lb-vp-bar');vbar.innerHTML='';for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx){const b=document.createElement('button');b.className='lb-btn'+(i===lbIdx?' active':'');b.textContent=SLIDES[i].vpShort;b.onclick=()=>openLightbox(i,lbMode);vbar.appendChild(b);}}}\n")
+    tail.push_str("function openLightbox(idx,mode){if(idx<0||idx>=SLIDES.length)return;lbIdx=idx;lbMode=mode||'annotated';lbZoom='fit';renderLightbox();document.getElementById('lightbox').classList.remove('hidden');}\n")
+    tail.push_str("function closeLightbox(){lbIdx=-1;lbDrag.active=false;document.getElementById('lightbox').classList.add('hidden');}\n")
+    tail.push_str("function stepLightbox(d){if(lbIdx<0||SLIDES.length===0)return;lbIdx=(lbIdx+d+SLIDES.length)%SLIDES.length;lbZoom='fit';renderLightbox();}\n")
+    tail.push_str("function toggleLightboxMode(){if(lbIdx<0)return;lbMode=(lbMode==='clean')?'annotated':'clean';renderLightbox();}\n")
+    tail.push_str("const lbStage=document.getElementById('lb-stage');const lbImgEl=document.getElementById('lb-img');\n")
+    tail.push_str("if(lbImgEl){lbImgEl.addEventListener('click',function(e){e.stopPropagation();if(lbDrag.moved){lbDrag.moved=false;return;}setLightboxZoom(lbZoom==='fit'?200:'fit');});}\n")
+    tail.push_str("if(lbStage){lbStage.addEventListener('wheel',function(e){if(lbIdx<0)return;if(e.ctrlKey||e.metaKey){e.preventDefault();stepLightboxZoom(e.deltaY<0?1:-1);}},{passive:false});lbStage.addEventListener('mousedown',function(e){if(lbZoom==='fit'||e.button!==0)return;lbDrag.active=true;lbDrag.moved=false;lbDrag.sx=e.clientX;lbDrag.sy=e.clientY;lbDrag.sl=lbStage.scrollLeft;lbDrag.st=lbStage.scrollTop;lbStage.classList.add('is-dragging');});window.addEventListener('mousemove',function(e){if(!lbDrag.active)return;const dx=e.clientX-lbDrag.sx,dy=e.clientY-lbDrag.sy;if(Math.abs(dx)>4||Math.abs(dy)>4)lbDrag.moved=true;lbStage.scrollLeft=lbDrag.sl-dx;lbStage.scrollTop=lbDrag.st-dy;});window.addEventListener('mouseup',function(){if(!lbDrag.active)return;lbDrag.active=false;lbStage.classList.remove('is-dragging');});}\n")
+    tail.push_str("document.addEventListener('keydown',function(e){if(lbIdx<0)return;if(e.key==='Escape'){closeLightbox();}else if(e.key==='ArrowLeft'){e.preventDefault();stepLightbox(-1);}else if(e.key==='ArrowRight'){e.preventDefault();stepLightbox(1);}else if(e.key===' '){e.preventDefault();toggleLightboxMode();}else if(e.key==='+'||e.key==='='){e.preventDefault();stepLightboxZoom(1);}else if(e.key==='-'){e.preventDefault();stepLightboxZoom(-1);}else if(e.key==='0'){e.preventDefault();setLightboxZoom('fit');}});\n")
+    tail.push_str("hydrateImgs();if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',upgradeAllThumbs);}else{upgradeAllThumbs();}\n")
+    tail.push_str("</script>\n</body>\n</html>\n")
+
+    // Emit deduplicated IMGS[] table with strict hard <850 KB cap (840,000 B ceiling when !portable_html)
+    h.push_str("<script>\nconst IMGS=[")
+    let shell_total = h.len() + tail.len() + 16u64
+    let hard_cap: u64 = 840000u64
+    let cur_total = shell_total
+    let im_i: u64 = 0u64
+    while im_i < img_pool.len() {
+        if im_i > 0u64 {
+            h.push_byte(44u8)
+            cur_total = cur_total + 1u64
+        }
+        let q_uri = json_quote(img_pool[im_i])
+        if portable_html || cur_total + q_uri.len() <= hard_cap {
+            h.push_str(q_uri)
+            cur_total = cur_total + q_uri.len()
+        } else {
+            h.push_str("\"\"")
+            cur_total = cur_total + 2u64
+        }
+        im_i = im_i + 1u64
+    }
     h.push_str("];\n")
-    h.push_str("let curSev='all',curVp='all',curShotMode='annotated',lbIdx=-1,lbMode='annotated';\n")
-    h.push_str("function canUpgradeFull(){return location.protocol==='file:'||location.protocol==='http:'||location.protocol==='https:';}\n")
-    h.push_str("function upgradeImg(el,fullUrl,guard){if(!el||!fullUrl||fullUrl.startsWith('data:')||!canUpgradeFull())return;const p=new Image();p.onload=()=>{if(p.naturalWidth>0&&(!guard||guard())){el.src=fullUrl;}};p.onerror=()=>{};p.src=fullUrl;}\n")
-    h.push_str("function upgradeAllThumbs(){if(!canUpgradeFull())return;for(const img of document.querySelectorAll('img[data-full]')){upgradeImg(img,img.dataset.full,null);}}\n")
-    h.push_str("function toggleTheme(){const r=document.documentElement;const next=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=next;const b=document.getElementById('theme-btn');if(b)b.textContent=next==='dark'?'Light mode':'Dark mode';}\n")
-    h.push_str("function sevLabel(s){return s==='critical'?'Critical':s==='high'?'High':s==='medium'?'Medium':s==='low'?'Low':s;}\n")
-    h.push_str("function applyFilters(){const filtered=(curSev!=='all'||curVp!=='all');let visCards=0;const cards=document.querySelectorAll('.page-card');for(const card of cards){let visRows=0;for(const tr of card.querySelectorAll('.bug-row')){const s=tr.dataset.sev;const vps=(tr.dataset.vps||'').split(',');const okS=(curSev==='all'||s===curSev);const okV=(curVp==='all'||vps.includes(curVp));const show=(okS&&okV);tr.classList.toggle('hidden',!show);if(show)visRows++;}const showCard=(!filtered||visRows>0);card.classList.toggle('hidden',!showCard);if(showCard)visCards++;}const emp=document.getElementById('filter-empty');if(emp){if(filtered&&visCards===0){const n=emp.dataset.totalPages||cards.length;const sTxt=curSev==='all'?'matching':sevLabel(curSev);const vTxt=curVp==='all'?'':' at '+curVp;emp.textContent='No '+sTxt+' issues found'+vTxt+' across '+n+' page'+(String(n)==='1'?'':'s')+'.';emp.classList.remove('hidden');}else{emp.classList.add('hidden');}}}\n")
-    h.push_str("function filterSev(s,btn){curSev=s;for(const b of document.querySelectorAll('#sev-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
-    h.push_str("function filterVp(v,btn){curVp=v;for(const b of document.querySelectorAll('#vp-filters .fbtn'))b.classList.remove('active');btn.classList.add('active');applyFilters();}\n")
-    h.push_str("function setShotMode(m){curShotMode=m;const showClean=(m==='clean');const ma=document.getElementById('mode-annot');const mc=document.getElementById('mode-clean');if(ma)ma.classList.toggle('active',!showClean);if(mc)mc.classList.toggle('active',showClean);for(const i of document.querySelectorAll('.shot-annot'))i.classList.toggle('hidden',showClean);for(const i of document.querySelectorAll('.shot-clean'))i.classList.toggle('hidden',!showClean);}\n")
-    h.push_str("function copyFix(btn){const txt=btn.dataset.copy||'';const done=()=>{const prev=btn.textContent;btn.textContent='Copied!';setTimeout(()=>{btn.textContent=prev;},1400);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done).catch(()=>{fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n")
-    h.push_str("function fallbackCopy(txt){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);}catch(_){}}\n")
-    h.push_str("function renderLightbox(){if(lbIdx<0||lbIdx>=SLIDES.length)return;const myIdx=lbIdx,myMode=lbMode;const s=SLIDES[lbIdx];document.getElementById('lb-counter').textContent=(lbIdx+1)+' / '+SLIDES.length;document.getElementById('lb-caption').textContent=s.caption;const useClean=(lbMode==='clean'&&s.clean);const lbImg=document.getElementById('lb-img');lbImg.src=useClean?s.clean:s.annot;upgradeImg(lbImg,useClean?s.cleanFull:s.annotFull,()=>lbIdx===myIdx&&lbMode===myMode);const mb=document.getElementById('lb-mode-btn');mb.textContent=useClean?'Clean (Space)':'Annotated (Space)';mb.classList.toggle('active',useClean);const vbar=document.getElementById('lb-vp-bar');vbar.innerHTML='';for(let i=0;i<SLIDES.length;i++){if(SLIDES[i].pageIdx===s.pageIdx){const b=document.createElement('button');b.className='lb-btn'+(i===lbIdx?' active':'');b.textContent=SLIDES[i].vpShort;b.onclick=()=>openLightbox(i,lbMode);vbar.appendChild(b);}}}\n")
-    h.push_str("function openLightbox(idx,mode){if(idx<0||idx>=SLIDES.length)return;lbIdx=idx;lbMode=mode||'annotated';renderLightbox();document.getElementById('lightbox').classList.remove('hidden');}\n")
-    h.push_str("function closeLightbox(){lbIdx=-1;document.getElementById('lightbox').classList.add('hidden');}\n")
-    h.push_str("function stepLightbox(d){if(lbIdx<0||SLIDES.length===0)return;lbIdx=(lbIdx+d+SLIDES.length)%SLIDES.length;renderLightbox();}\n")
-    h.push_str("function toggleLightboxMode(){if(lbIdx<0)return;lbMode=(lbMode==='clean')?'annotated':'clean';renderLightbox();}\n")
-    h.push_str("document.addEventListener('keydown',function(e){if(lbIdx<0)return;if(e.key==='Escape'){closeLightbox();}else if(e.key==='ArrowLeft'){e.preventDefault();stepLightbox(-1);}else if(e.key==='ArrowRight'){e.preventDefault();stepLightbox(1);}else if(e.key===' '){e.preventDefault();toggleLightboxMode();}});\n")
-    h.push_str("if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',upgradeAllThumbs);}else{upgradeAllThumbs();}\n")
-    h.push_str("</script>\n</body>\n</html>\n")
+    h.push_str(std.text.from_utf8_lossy(tail.view_of()))
 
     let content = std.text.from_utf8_lossy(h.view_of())
     try {

@@ -281,7 +281,7 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
             pa.once = true
         } else if a == "--full-page" {
             pa.full_page = true
-        } else if a == "--full" {
+        } else if a == "--full" || a == "--full-map" {
             pa.full_map = true
         } else if a == "--full-bugs" {
             pa.include_raw_bugs = true
@@ -320,10 +320,9 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
             pa.viewports = raw[i].clone()
         } else if a == "--ref" && i + 1u64 < n {
             i = i + 1u64
-            let r: u64 = try {
-                std.num.parse_u64(raw[i])?
-            } catch {
-                _ => fail berr("invalid_ref", "invalid --ref value: ${raw[i]}")
+            let r: u64 = match parse_ref_id_str(raw[i]) {
+                .Some(v) => v,
+                .None => fail berr("invalid_ref", "invalid --ref value: ${raw[i]}"),
             }
             pa.by_ref = true
             pa.ref_id = r

@@ -195,18 +195,31 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
   const vh = window.innerHeight || 0;
   const rawBytes = document.documentElement ? document.documentElement.outerHTML.length : 0;
   function cssPath(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      const idSel = '#' + CSS.escape(el.id);
+      if (document.querySelectorAll(idSel).length === 1) return idSel;
+    }
     const tid = el.getAttribute && el.getAttribute('data-testid');
-    if (tid) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    if (tid) {
+      const tSel = '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+      if (document.querySelectorAll(tSel).length === 1) return tSel;
+    }
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 4) {
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
       let tag = cur.tagName.toLowerCase();
-      if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+      if (cur.id) {
+        const idSel = '#' + CSS.escape(cur.id);
+        if (document.querySelectorAll(idSel).length === 1) {
+          parts.unshift(idSel);
+          break;
+        }
+      }
       let nth = 1;
       let sib = cur.previousElementSibling;
-      while (sib) { if (sib.tagName === cur.tagName) nth++; sib = sib.previousElementSibling; }
-      parts.unshift(tag + ':nth-of-type(' + nth + ')');
+      while (sib) { nth++; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-child(' + nth + ')');
       cur = cur.parentElement;
     }
     return parts.join('>');
@@ -282,9 +295,12 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     }
     return 'main';
   }
+  for (const old of document.querySelectorAll('[data-bview-ref]')) {
+    old.removeAttribute('data-bview-ref');
+  }
   const sel = 'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="alert"],h1,h2,h3,[data-error],[aria-invalid="true"]';
   const nodes = document.querySelectorAll(sel);
-  const items = [];
+  const entries = [];
   for (const el of nodes) {
     if (isHidden(el)) continue;
     const r = el.getBoundingClientRect();
@@ -294,23 +310,31 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
     const href = (tag === 'a' || role === 'link') ? (el.getAttribute('href') || '').trim().slice(0, 140) : '';
     const lbls = getLabels(el);
-    items.push({
-      tag: tag,
-      role: role,
-      label: lbls.label,
-      aria_description: lbls.ariaDesc,
-      href: href,
-      region: getRegion(el, r),
-      selector: cssPath(el),
-      input_type: itype,
-      x: Math.round(r.left * 10) / 10,
-      y: Math.round(r.top * 10) / 10,
-      w: Math.round(r.width * 10) / 10,
-      h: Math.round(r.height * 10) / 10,
-      disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'
+    entries.push({
+      el: el,
+      data: {
+        tag: tag,
+        role: role,
+        label: lbls.label,
+        aria_description: lbls.ariaDesc,
+        href: href,
+        region: getRegion(el, r),
+        selector: cssPath(el),
+        input_type: itype,
+        x: Math.round(r.left * 10) / 10,
+        y: Math.round(r.top * 10) / 10,
+        w: Math.round(r.width * 10) / 10,
+        h: Math.round(r.height * 10) / 10,
+        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'
+      }
     });
   }
-  items.sort((a, b) => (Math.abs(a.y - b.y) > 4 ? a.y - b.y : a.x - b.x));
+  entries.sort((a, b) => (Math.abs(a.data.y - b.data.y) > 4 ? a.data.y - b.data.y : a.data.x - b.data.x));
+  const items = [];
+  for (let i = 0; i < entries.length; i++) {
+    entries[i].el.setAttribute('data-bview-ref', 'e' + (i + 1));
+    items.push(entries[i].data);
+  }
   return JSON.stringify({ url: location.href, raw_dom_bytes: rawBytes, items: items });
 })()"#
 
@@ -740,8 +764,64 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return false;
   }
   const bodyBgColor = document.body ? getComputedStyle(document.body).backgroundColor : 'rgba(0, 0, 0, 0)';
+  function isVerticalListContainer(p, refRect) {
+    if (!p || p.nodeType !== 1 || p === document.body || p === document.documentElement) return false;
+    const pTag = p.tagName.toLowerCase();
+    const pRole = (p.getAttribute('role') || '').toLowerCase();
+    const pcs = getComputedStyle(p);
+    const isVertStack = ((pcs.display === 'flex' || pcs.display === 'inline-flex') && (pcs.flexDirection === 'column' || pcs.flexDirection === 'column-reverse'))
+      || pcs.display === 'block' || pcs.display === 'grid' || pcs.display === 'table-row-group'
+      || pTag === 'ul' || pTag === 'ol' || pTag === 'tbody' || pTag === 'table';
+    if (!isVertStack) return false;
+    const isSemanticList = pTag === 'ul' || pTag === 'ol' || pTag === 'tbody' || pTag === 'table'
+      || pRole === 'list' || pRole === 'listbox' || pRole === 'menu' || pRole === 'rowgroup' || pRole === 'table' || pRole === 'feed';
+    let sameWidthStacked = 0;
+    const wTol = Math.max(16, refRect.width * 0.05);
+    for (const sib of p.children) {
+      if (isHidden(sib)) continue;
+      const sr = sib.getBoundingClientRect();
+      if (sr.width <= 0 || sr.height <= 0) continue;
+      if (Math.abs(sr.left - refRect.left) <= 8 && Math.abs(sr.width - refRect.width) <= wTol) {
+        sameWidthStacked++;
+      }
+    }
+    return (isSemanticList && sameWidthStacked >= 2) || sameWidthStacked >= 3;
+  }
+  function getListRowContainer(el) {
+    if (!el || el.nodeType !== 1) return null;
+    const sem = el.closest('li, tr, [role="row"], [role="listitem"], article');
+    if (sem && sem.parentElement) {
+      const sr = sem.getBoundingClientRect();
+      if (sr.width > 0 && sr.height > 0 && isVerticalListContainer(sem.parentElement, sr)) {
+        return sem;
+      }
+    }
+    let cur = el;
+    for (let d = 0; d < 3 && cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement; d++) {
+      const cr = cur.getBoundingClientRect();
+      if (cur.parentElement && cr.width > 0 && cr.height > 0 && isVerticalListContainer(cur.parentElement, cr)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
   function isVerticalDividerListRow(el) {
     if (!el || el.nodeType !== 1) return false;
+    const rowC = getListRowContainer(el);
+    if (rowC) {
+      // Exempt the row container itself AND interactive elements inside semantic/stacked vertical list rows!
+      if (rowC === el) return true;
+      const rr = rowC.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      const rowTag = rowC.tagName.toLowerCase();
+      if (rowTag === 'li' || rowTag === 'tr' || (rowC.getAttribute('role') || '').toLowerCase() === 'row' || (rowC.getAttribute('role') || '').toLowerCase() === 'listitem') {
+        return true;
+      }
+      if (er.width > 0 && rr.width > 0 && Math.abs(er.left - rr.left) <= 24 && Math.abs(er.width - rr.width) <= Math.max(32, rr.width * 0.25)) {
+        return true;
+      }
+    }
     const p = el.parentElement;
     if (!p || p.nodeType !== 1 || p === document.body || p === document.documentElement) return false;
     const pTag = p.tagName.toLowerCase();
@@ -767,7 +847,7 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       if (sib === el || isHidden(sib)) continue;
       const sr = sib.getBoundingClientRect();
       if (sr.width <= 0 || sr.height <= 0) continue;
-      if (Math.abs(sr.width - r.width) <= Math.max(8, r.width * 0.05) && Math.abs(sr.left - r.left) <= 8) {
+      if (Math.abs(sr.width - r.width) <= Math.max(16, r.width * 0.05) && Math.abs(sr.left - r.left) <= 8) {
         if (sib.tagName.toLowerCase() === elTag || isListLikeParent) {
           sameWidthStacked++;
           const g1 = Math.abs(sr.top - r.bottom);
@@ -1175,9 +1255,17 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   for (const btn of candidateActionBtns) {
     if (cardTouchPairs.length >= 40) break;
     const br = btn.r;
+    const btnRow = getListRowContainer(btn.el);
     for (const card of candidateCards) {
       if (card.el.contains(btn.el) || btn.el.contains(card.el)) continue;
+      // Exempt consecutive/sibling rows in a vertical list/table/feed!
+      const cardRow = getListRowContainer(card.el);
+      if (btnRow && cardRow && btnRow !== cardRow && btnRow.parentElement === cardRow.parentElement) continue;
       const cr = card.r;
+      // Exempt two vertically stacked similar-width list rows even if wrapped differently
+      if (Math.abs(br.left - cr.left) <= 8 && Math.abs(br.width - cr.width) <= 16) {
+        if (btnRow || cardRow) continue;
+      }
       const ovX = Math.min(br.right, cr.right) - Math.max(br.left, cr.left);
       const ovY = Math.min(br.bottom, cr.bottom) - Math.max(br.top, cr.top);
       let touchGap = null;
@@ -1206,6 +1294,93 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         });
         break;
       }
+    }
+  }
+
+  // Deep nested badge/caption scan for DUPLICATE_ITEM_LABEL (catches e.g. 3x <span class="badge">Untagged</span> inside real product/thumbnail card grids!)
+  const placeholderWords = new Set(['untagged', 'untitled', 'no label', 'unknown', 'placeholder', 'no image', 'unnamed', 'no title', 'no photo', 'no preview', 'no thumbnail']);
+  function getOwnTrimmedText(el) {
+    let raw = '';
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && n.textContent) raw += ' ' + n.textContent;
+    }
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  function hasThumbOrMediaBox(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const imgs = el.querySelectorAll('img, picture, video, canvas, svg');
+    for (const im of imgs) {
+      if (isHidden(im)) continue;
+      const ir = im.getBoundingClientRect();
+      if (ir.width >= 32 && ir.height >= 32) return true;
+    }
+    const boxes = el.querySelectorAll('[class*="thumb"], [class*="media"], [class*="preview"], [class*="image"], [class*="photo"]');
+    for (const bx of boxes) {
+      if (isHidden(bx)) continue;
+      const br = bx.getBoundingClientRect();
+      if (br.width >= 32 && br.height >= 32) return true;
+    }
+    return false;
+  }
+  function findMediaCardAncestor(el) {
+    let cur = el;
+    for (let d = 0; d < 5 && cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement; d++) {
+      const cr = cur.getBoundingClientRect();
+      if (cr.width >= 48 && cr.height >= 40 && cr.width < vw * 0.85 && cr.height < vh * 0.85 && hasThumbOrMediaBox(cur)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  const badgeBuckets = new Map();
+  const badgeNodes = document.querySelectorAll('span, div, p, figcaption, small, label, button');
+  for (const bel of badgeNodes) {
+    if (isHidden(bel)) continue;
+    const br = bel.getBoundingClientRect();
+    const bcs = getComputedStyle(bel);
+    if (br.width <= 0 || br.height <= 0 || isSrOnly(bel, bcs, br) || isScrolledOutOfAncestorClip(bel, br)) continue;
+    const own = getOwnTrimmedText(bel);
+    if (own.length < 2 || own.length > 24) continue;
+    const low = own.toLowerCase();
+    const isPhWord = placeholderWords.has(low);
+    const bTag = bel.tagName.toLowerCase();
+    // Skip non-placeholder action/overlay buttons inside cards (e.g. "Compare", "Drag", "Zoom") unless the button itself is a media tile!
+    if (bTag === 'button' && !isPhWord && (!hasThumbOrMediaBox(bel) || isMediaOverlayControl(bel, bcs, br, true))) continue;
+    const card = findMediaCardAncestor(bel);
+    if (!isPhWord && !card) continue;
+    let groupRoot = card ? card.parentElement : bel.parentElement;
+    // Walk up if card is inside a 1-child wrapper column so all sibling grid cards share one groupRoot!
+    let walk = groupRoot;
+    for (let up = 0; up < 3 && walk && walk !== document.body && walk !== document.documentElement; up++) {
+      if (walk.children.length >= 3) { groupRoot = walk; break; }
+      walk = walk.parentElement;
+    }
+    if (!groupRoot) groupRoot = document.body;
+    const bKey = cssPath(groupRoot) + '||' + low;
+    let bucket = badgeBuckets.get(bKey);
+    if (!bucket) {
+      bucket = { container: cssPath(groupRoot), seenCards: new Set(), items: [] };
+      badgeBuckets.set(bKey, bucket);
+    }
+    const cardKey = card || bel;
+    if (!bucket.seenCards.has(cardKey)) {
+      bucket.seenCards.add(cardKey);
+      const mr = card ? card.getBoundingClientRect() : br;
+      bucket.items.push({
+        selector: cssPath(card || bel),
+        label: own,
+        is_card_or_thumb: !!card || isPhWord,
+        x: Math.round(mr.left * 10) / 10,
+        y: Math.round(mr.top * 10) / 10,
+        w: Math.round(mr.width * 10) / 10,
+        h: Math.round(mr.height * 10) / 10
+      });
+    }
+  }
+  for (const [, bk] of badgeBuckets) {
+    if (bk.items.length >= 3 && itemLabelGroups.length < 160) {
+      itemLabelGroups.push({ container_selector: bk.container, items: bk.items });
     }
   }
 
@@ -1992,6 +2167,7 @@ fn classify_duplicate_item_labels(
     viewport_name: str,
     mut bugs: Vec<Bug>,
 ) {
+    let emitted: Map<str, bool> = Map.new()
     for grp in groups {
         let by_label: Map<str, Vec<ItemLabelEntry>> = Map.new()
         for it in grp.items {
@@ -2013,21 +2189,28 @@ fn classify_duplicate_item_labels(
                         if !d.is_card_or_thumb { break false }
                     } else { true }
                     let should_flag = is_placeholder_item_label(lk)
-                        || (all_media_tiles && lk.len() <= 40u64 && !is_generic_action_word(lk))
+                        || (all_media_tiles && lk.len() <= 24u64 && !is_generic_action_word(lk))
                     if should_flag {
                         let first = dups[0]
-                        bugs.push(Bug {
-                            kind: "DUPLICATE_ITEM_LABEL",
-                            severity: "medium",
-                            viewport: viewport_name.clone(),
-                            selector: first.selector.clone(),
-                            label: redact_text(first.label),
-                            detail: "${dups.len()} sibling cards/thumbnails share identical label '${redact_text(first.label)}' in ${grp.container_selector}",
-                            x: first.x,
-                            y: first.y,
-                            w: first.w,
-                            h: first.h,
-                        })
+                        let dedup_key = "${ascii_lower(grp.container_selector)}|${lk}"
+                        let sel_dedup_key = "${ascii_lower(first.selector)}|${lk}"
+                        if !emitted.contains(dedup_key) && !emitted.contains(sel_dedup_key) {
+                            emitted.insert(dedup_key, true)
+                            emitted.insert(sel_dedup_key, true)
+                            let safe_lbl = redact_text(first.label)
+                            bugs.push(Bug {
+                                kind: "DUPLICATE_ITEM_LABEL",
+                                severity: "medium",
+                                viewport: viewport_name.clone(),
+                                selector: first.selector.clone(),
+                                label: "${dups.len()}× \"${safe_lbl}\"",
+                                detail: "${dups.len()}× \"${safe_lbl}\" — ${dups.len()} sibling cards/thumbnails share identical label '${safe_lbl}' in ${grp.container_selector}",
+                                x: first.x,
+                                y: first.y,
+                                w: first.w,
+                                h: first.h,
+                            })
+                        }
                     }
                 }
             }

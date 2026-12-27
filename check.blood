@@ -396,7 +396,7 @@ const CHECK_PAGE_READY_JS: str = r#"(() => {
     const r = el.getBoundingClientRect();
     return JSON.stringify({ ready: false, reason: 'loading_indicator', selector: cssPath(el), x: r.left, y: r.top, w: r.width, h: r.height });
   }
-  const loadingRe = /^\s*(loading(\.{2,3}|…)?|please\s+wait(\.{2,3}|…)?)\s*$/i;
+  const loadingRe = /^\s*(loading(\s+[a-z0-9_-]+){0,2}(\.{2,3}|…)?|please\s+wait(\.{2,3}|…)?)\s*$/i;
   const textNodes = document.querySelectorAll('div, span, p, main, section, h1, h2, h3, [role="status"]');
   for (const el of textNodes) {
     if (!isVis(el)) continue;
@@ -831,19 +831,39 @@ pub fn session_navigate(
     session_navigate_settled(mut client, mut sess, url, timeout_ms, DEFAULT_SETTLE_MS)?
 }
 
-pub fn session_map_opts(
+priv fn session_map_opts_settled(
     mut client: CdpClient,
     mut sess: BrowserSession,
     include_elements: bool,
+    settle_ms: u64,
+    run_settle: bool,
 ) -> MapReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let t = std.time.Timer.start()
+    if run_settle && settle_ms > 0u64 {
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
+        sess.last_settle_ready = sr.ready
+        sess.last_settle_reason = sr.reason
+        sess.last_settle_capped = sr.capped
+        sess.last_settle_ms_used = sr.elapsed_ms
+        if !sr.network_error.is_empty() {
+            sess.last_network_error = sr.network_error
+        }
+        sess.last_stuck_selector = sr.stuck_selector
+        sess.last_stuck_x = sr.stuck_x
+        sess.last_stuck_y = sr.stuck_y
+        sess.last_stuck_w = sr.stuck_w
+        sess.last_stuck_h = sr.stuck_h
+    }
     let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_MAP_JS, 8000u64)?
     let elapsed = t.elapsed_ms()
     let (report, full_elements) = build_map_report_opts(raw_json, sess.session_id, sess.viewport.name, elapsed, include_elements)?
-    let map_ready = sess.last_network_error.is_empty() && sess.last_settle_ready
+    let map_ready = sess.last_network_error.is_empty() && sess.last_settle_ready && !sess.last_settle_capped
     report.ready = map_ready
+    report.settle_capped = sess.last_settle_capped
     report.status = if !sess.last_network_error.is_empty() {
         "network_error"
+    } else if sess.last_settle_capped {
+        "SETTLE_CAPPED"
     } else if !map_ready {
         "not_ready"
     } else {
@@ -852,6 +872,14 @@ pub fn session_map_opts(
     sess.refs = move full_elements
     sess.last_used_ms = now_ms()
     report
+}
+
+pub fn session_map_opts(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    include_elements: bool,
+) -> MapReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    session_map_opts_settled(mut client, mut sess, include_elements, 0u64, false)?
 }
 
 pub fn session_map(
@@ -1922,6 +1950,23 @@ pub fn is_readonly_click_blocked(info: ClickInspectInfo) -> bool {
     !is_nav && (is_submit || is_destructive_action_label(info.label))
 }
 
+priv fn build_resolve_target_js(
+    by_ref: bool,
+    ref_id: u64,
+    fallback_sel: str,
+    want_tag: str,
+    cx: f64,
+    cy: f64,
+    has_bbox: bool,
+) -> str {
+    if !by_ref {
+        return "function __bvResolve() { return document.querySelector(${json_quote(fallback_sel)}); }"
+    }
+    let ref_attr_sel = "[data-bview-ref=\"e${ref_id}\"]"
+    let hb = if has_bbox { "true" } else { "false" }
+    "function __bvResolve() { const a = document.querySelectorAll(${json_quote(ref_attr_sel)}); if (a.length === 1) return a[0]; const fb = ${json_quote(fallback_sel)}; if (fb) { const b = document.querySelectorAll(fb); if (b.length === 1) return b[0]; } if (${hb}) { const hit = document.elementFromPoint(${cx}, ${cy}); if (hit) { const wt = ${json_quote(want_tag)}; return (wt && hit.closest ? hit.closest(wt) : null) || hit; } } return null; }"
+}
+
 pub fn session_click_opts(
     mut client: CdpClient,
     mut sess: BrowserSession,
@@ -1931,17 +1976,31 @@ pub fn session_click_opts(
     let ref_id = opts.ref_id
     let by_ref = opts.by_ref
     let read_only_override = opts.read_only_override
+    let fallback_sel = ""
+    let want_tag = ""
+    let cx = 0.0
+    let cy = 0.0
+    let has_bbox = false
     let target_sel = if by_ref {
         match resolve_ref(sess, ref_id) {
-            .Some(el) => el.selector,
+            .Some(el) => {
+                fallback_sel = el.selector.clone()
+                want_tag = el.tag.clone()
+                cx = el.x + el.w / 2.0
+                cy = el.y + el.h / 2.0
+                has_bbox = el.w > 0.0 && el.h > 0.0
+                "[data-bview-ref=\"e${ref_id}\"]"
+            },
             .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
         }
     } else {
+        fallback_sel = selector.clone()
         selector.clone()
     }
+    let resolve_fn = build_resolve_target_js(by_ref, ref_id, fallback_sel, want_tag, cx, cy, has_bbox)
 
     if sess.read_only || read_only_override {
-        let inspect_js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const visLbl = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim(); const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl,visible_label:visLbl}); })()"
+        let inspect_js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const visLbl = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim(); const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl,visible_label:visLbl}); })()"
         let raw_info = session_eval_raw(mut client, sess.cdp_session_id, inspect_js, 5000u64)?
         let info: ClickInspectInfo = match try { std.json.decode<ClickInspectInfo>(raw_info)? } {
             .Ok(i) => move i,
@@ -1959,7 +2018,7 @@ pub fn session_click_opts(
         }
     }
 
-    let js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); el.click(); return 'OK'; })()"
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); el.click(); return 'OK'; })()"
     let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
     if out != "OK" {
         fail berr("not_found", "element not found for click: $target_sel")
@@ -1992,15 +2051,29 @@ pub fn session_fill(
     by_ref: bool,
     value: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let fallback_sel = ""
+    let want_tag = ""
+    let cx = 0.0
+    let cy = 0.0
+    let has_bbox = false
     let target_sel = if by_ref {
         match resolve_ref(sess, ref_id) {
-            .Some(el) => el.selector,
+            .Some(el) => {
+                fallback_sel = el.selector.clone()
+                want_tag = el.tag.clone()
+                cx = el.x + el.w / 2.0
+                cy = el.y + el.h / 2.0
+                has_bbox = el.w > 0.0 && el.h > 0.0
+                "[data-bview-ref=\"e${ref_id}\"]"
+            },
             .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
         }
     } else {
+        fallback_sel = selector.clone()
         selector.clone()
     }
-    let js = "(() => { const el = document.querySelector(${json_quote(target_sel)}); if (!el) return 'NOT_FOUND'; el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return 'OK'; })()"
+    let resolve_fn = build_resolve_target_js(by_ref, ref_id, fallback_sel, want_tag, cx, cy, has_bbox)
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return 'NOT_FOUND'; el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return 'OK'; })()"
     let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
     if out != "OK" {
         fail berr("not_found", "element not found for fill: $target_sel")
@@ -2310,6 +2383,38 @@ pub fn png_file_to_thumb_jpeg_data_uri_cdp(
         .Ok(uri) if uri.starts_with("data:image/jpeg;base64,") => uri,
         _ => if fallback_png { "data:image/png;base64,${png_b64}" } else { "" },
     }
+}
+
+// Adaptive JPEG encoder that fits within `max_bytes` by stepping down resolution/quality only if needed.
+pub fn encode_jpeg_within_budget_cdp(
+    mut client: CdpClient,
+    cdp_sid: str,
+    png_path: str,
+    start_w: u64,
+    start_q: u64,
+    max_bytes: u64,
+    fallback_png: bool,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let uri = png_file_to_thumb_jpeg_data_uri_cdp(mut client, cdp_sid, png_path, start_w, start_q, fallback_png)
+    if uri.is_empty() || fallback_png || max_bytes == 0u64 || uri.len() <= max_bytes {
+        return uri
+    }
+    let w2 = if start_w > 840u64 { 840u64 } else { start_w }
+    let q2 = if start_q > 52u64 { 52u64 } else { start_q }
+    let u2 = png_file_to_thumb_jpeg_data_uri_cdp(mut client, cdp_sid, png_path, w2, q2, false)
+    if !u2.is_empty() && u2.len() <= max_bytes {
+        return u2
+    }
+    let w3 = if w2 > 680u64 { 680u64 } else { w2 }
+    let u3 = png_file_to_thumb_jpeg_data_uri_cdp(mut client, cdp_sid, png_path, w3, 42u64, false)
+    if !u3.is_empty() && u3.len() <= max_bytes {
+        return u3
+    }
+    let u4 = png_file_to_thumb_jpeg_data_uri_cdp(mut client, cdp_sid, png_path, 520u64, 34u64, false)
+    if !u4.is_empty() && u4.len() <= max_bytes {
+        return u4
+    }
+    ""
 }
 
 // Convert a PNG file to a compact quality-75 JPEG data URI using Chrome's native encoder via CDP

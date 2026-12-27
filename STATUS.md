@@ -1,7 +1,7 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 (Sandbox-Ready Embedded-Thumbnail Human HTML Report + Final Field Hardening) + 32/32 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 (Lightbox Zoom + Hard `<850 KB` Sharp Report + Bulletproof Ref Clicks + Final 6 Field Fixes) + 34/34 Adversarial Torture Suite
 
 ## Completed Capabilities
 
@@ -71,11 +71,23 @@
   - `bview discover` rejects HTTP method names (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) so `"/GET"` is never emitted, and resolves `APIRouter(prefix=...)`, `Blueprint(..., url_prefix=...)`, `app.include_router(..., prefix=...)`, and custom `@*_route` `/api` prefixes across Python files.
   - `bview_login` / `bview login` accepts `url` directly without requiring an existing `session_id` (auto-opens session, navigates, runs blind 1Password login, and returns `session_id` + `logged_in: true`).
 
+### Slice 5.3 — Lightbox Zoom, Hard `<850 KB` Sharp Report, Bulletproof Ref Clicks & Final 6 Field Fixes
+- [x] **Full-Size Zoomable Lightbox & Deduplicated Hard `< 850 KB` Sharp Report (`report.blood`, `audit.blood`, `check.blood`, `daemon.blood`):**
+  - Default `"Fit"` view scales cleanly to `width: min(92vw, 1360px); max-height: calc(100vh - 128px); object-fit: contain;` (never a tiny thumbnail in the middle), with lightbox top-bar zoom controls (`−`, `Fit`, `100%`, `150%`, `200%`, `300%`, `+`), click-image `Fit ↔ 200%` toggle, Ctrl/Cmd + scroll wheel zoom, and click-and-drag panning when zoomed in.
+  - Auto-captures screenshots (`annotate: "auto"`) whenever `html_report` is enabled (no 0-screenshot HTML reports!), deduplicates embedded data URIs via a single `IMGS[]` table, and enforces a hard `820 KB` budget (`< 850 KB` ceiling): measured **`351,190 B` (`343.0 KB`)** for 16 pages × 4 viewports (`64` full-HD sibling PNG pairs on disk + `16` crisp embedded JPEGs!).
+- [x] **Final 6 Agent Field Fixes:**
+  - **Bulletproof `ref` clicks & fills:** `bview_map` stamps every mapped DOM element with a unique `data-bview-ref="eN"` attribute and stores full unique `:nth-child` CSS paths + exact bounding-box centers `(cx, cy)`. `bview_click` / `bview_fill` resolve `[data-bview-ref="eN"]` first with `querySelectorAll().length === 1` verification (accepting integer `N` or `"eN"`), never clicking row 1 instead of row N.
+  - **Token-gated route exemption for `auth_lost`:** `/invite`, `/accept-invite`, `/reset-password`, `/forgot-password`, `/verify`, `/activate`, `/logout`, `/login`, and `/signin` record `status: "redirected"` without aborting signed-in audits; non-exempt redirects only abort on the first non-exempt route or 2 consecutive non-exempt redirects.
+  - **Azure Functions `host.json` `/api` prefix & template-literal rejection:** `bview discover` parses `host.json` `extensions.http.routePrefix` (defaulting to `"/api"`) for Python Azure Functions routes (`@app.route(route=...)`, `@ui_route(...)`) and rejects JS/TS template interpolation artifacts (`${...}`, `$:`, `$`, `}`).
+  - **Zero-FP stacked vertical list rows:** Exempts consecutive/sibling rows inside semantic lists (`<li>`, `<tr>`, `[role="row"]`, `[role="listitem"]`) and stacked `>= 3` similar-width `<div>` vertical list rows even when the 1px divider lives on the parent wrapper, while keeping standalone action buttons touching adjacent cards caught.
+  - **Deep nested `"Untagged"` / placeholder card caption scan:** Scans visible badge/caption elements (`span`, `div`, `p`, `figcaption`, `small`, `label`, `button` media tiles) for placeholder words (`untagged`, `untitled`, `no label`, `unknown`, `placeholder`, `no image`, `unnamed`) and identical short captions (`2–24` chars) inside `>= 3` media/thumbnail cards, grouping into one `DUPLICATE_ITEM_LABEL` finding (`3× "Untagged"`).
+  - **Settle-aware `bview_map`:** Runs `wait_for_page_settle` honoring `settle_ms` before snapshotting already-open sessions and honestly reports `ready: false`, `settle_capped: true`, `status: "SETTLE_CAPPED"` when capped.
+
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
 - `blood test`: PASS (`15/15` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.4 MB` native binary)
-- `./bview torture-check --all`: PASS (`32/32` real headless Chrome checks in `81,359 ms`, `0` leftover Chrome processes)
+- `blood build --release -o ./bview`: PASS (`4.5 MB` / `4,694,642 B` native binary)
+- `./bview torture-check --all`: PASS (`34/34` real headless Chrome checks in `103,833 ms`, `0` leftover Chrome processes)
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

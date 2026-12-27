@@ -101,6 +101,35 @@ fn is_discover_code_file(name: str) -> bool {
         || low.ends_with(".svelte")
         || low.ends_with(".py")
         || low == "function.json"
+        || low == "host.json"
+}
+
+fn parse_azure_host_json_prefix(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let cur = std.json.Cursor.new(b.view_of())
+    if cur_opt_field(cur, "extensions") is .Some(ext) {
+        if cur_opt_field(ext, "http") is .Some(http) {
+            if cur_opt_field(http, "routePrefix") is .Some(rp_cur) {
+                if cur_kind(rp_cur) is .Str {
+                    let raw = (cur_as_str(rp_cur) ?? "").trim()
+                    let s = raw.clone()
+                    while s.starts_with("/") {
+                        s = str_slice_copy(s, 1u64, s.len())
+                    }
+                    while s.ends_with("/") && !s.is_empty() {
+                        s = str_slice_copy(s, 0u64, s.len() - 1u64)
+                    }
+                    if s.is_empty() {
+                        return ""
+                    }
+                    return "/${s}"
+                }
+            }
+        }
+    }
+    // Per Azure Functions spec, omitted extensions.http.routePrefix defaults to "api"
+    "/api"
 }
 
 fn vec_push_unique(mut v: Vec<str>, item: str) {
@@ -130,6 +159,10 @@ fn is_http_method_token(s: str) -> bool {
 fn normalize_route_path(raw: str) -> str {
     let s = raw.trim()
     if s.is_empty() {
+        return ""
+    }
+    // Reject JS/TS template interpolation artifacts ($:, ${, }, $)
+    if s.contains(r#"$"#) || s.contains(r#"${"#) || s.contains(r#"$:"#) || s.contains("}") {
         return ""
     }
     // Reject HTTP method names (never emit "/GET", "/POST", etc. as bogus routes!)
@@ -305,6 +338,9 @@ fn normalize_fastapi_param(route: str) -> str {
 }
 
 fn add_ui_route(mut ui_static: Vec<str>, mut ui_param: Vec<str>, raw_route: str) {
+    if raw_route.contains(r#"$"#) || raw_route.contains(r#"${"#) || raw_route.contains(r#"$:"#) {
+        return
+    }
     let norm = normalize_route_path(normalize_fastapi_param(raw_route))
     if norm.is_empty() {
         return
@@ -320,6 +356,9 @@ fn add_ui_route(mut ui_static: Vec<str>, mut ui_param: Vec<str>, raw_route: str)
 }
 
 fn add_api_route(mut api_get: Vec<str>, mut api_mut: Vec<str>, method_upper: str, raw_route: str) {
+    if raw_route.contains(r#"$"#) || raw_route.contains(r#"${"#) || raw_route.contains(r#"$:"#) {
+        return
+    }
     let norm = normalize_route_path(normalize_fastapi_param(raw_route))
     if norm.is_empty() {
         return
@@ -667,6 +706,8 @@ fn scan_python_content_with_prefixes(
     text: str,
     app_router_prefixes: Map<str, str>,
     app_decorator_prefixes: Map<str, str>,
+    azure_route_prefix: str,
+    is_azure_project: bool,
     mut frameworks: Vec<str>,
     mut api_get: Vec<str>,
     mut api_mut: Vec<str>,
@@ -834,29 +875,23 @@ fn scan_python_content_with_prefixes(
                 extract_route_quoted_after(dec_full, open_pos + 1u64, 64u64)
             }
             if route_opt is .Some((val, _)) {
-                let is_azure_v2 = dec_name.ends_with(".route") && has_kw_route.is_some()
-                let dec_prefix = if !obj_prefix.is_empty() {
-                    obj_prefix.clone()
-                } else {
-                    match app_decorator_prefixes.lookup(dec_name) {
-                        .Some(dp) => dp,
-                        .None => if dec_name.ends_with("_route") && !default_prefix.is_empty() {
-                            default_prefix.clone()
-                        } else {
-                            ""
-                        },
-                    }
-                }
-                let route_full = if val.starts_with("/") {
-                    if !dec_prefix.is_empty() {
-                        join_route_prefix(dec_prefix, val)
-                    } else {
-                        val.clone()
-                    }
-                } else if is_azure_v2 {
-                    if val.starts_with("api/") { "/${val}" } else { "/api/${val}" }
-                } else if !dec_prefix.is_empty() {
-                    join_route_prefix(dec_prefix, "/${val}")
+                let is_azure_v2 = (dec_name.ends_with(".route") && has_kw_route.is_some())
+                    || is_azure_project
+                    || text.contains("azure.functions")
+                    || text.contains("FunctionApp")
+                let dp_opt = app_decorator_prefixes.lookup(dec_name)
+                let route_full = if !obj_prefix.is_empty() {
+                    join_route_prefix(obj_prefix, val)
+                } else if dp_opt is .Some(dp) {
+                    join_route_prefix(dp, val)
+                } else if dec_name.ends_with("_route") && !default_prefix.is_empty() {
+                    join_route_prefix(default_prefix, val)
+                } else if is_azure_v2 && !azure_route_prefix.is_empty() {
+                    join_route_prefix(azure_route_prefix, val)
+                } else if !is_azure_project && dec_name.ends_with(".route") && has_kw_route.is_some() {
+                    join_route_prefix("/api", val)
+                } else if val.starts_with("/") {
+                    val.clone()
                 } else {
                     "/${val}"
                 }
@@ -1052,6 +1087,9 @@ struct DiscoverWalkState {
     py_files: Vec<(str, str)>,
     router_prefixes: Map<str, str>,
     decorator_prefixes: Map<str, str>,
+    has_azure_host_json: bool,
+    azure_route_prefix: str,
+    has_azure_py_signal: bool,
 }
 
 fn walk_discover_dir(
@@ -1099,9 +1137,16 @@ fn walk_discover_dir(
             }
             let text_opt: Option<str> = try { std.sys.Fs.read_text(full_path)? }
             let .Some(text) = text_opt else { continue }
-            if low_name == "function.json" {
+            if low_name == "host.json" {
+                st.has_azure_host_json = true
+                st.azure_route_prefix = parse_azure_host_json_prefix(text)
+                vec_push_unique(mut st.frameworks, "azure-functions")
+            } else if low_name == "function.json" {
                 scan_azure_function_json(text, mut st.frameworks, mut st.api_get, mut st.api_mut)
             } else if low_name.ends_with(".py") {
+                if text.contains("azure.functions") || text.contains("FunctionApp") || text.contains("func.Blueprint") {
+                    st.has_azure_py_signal = true
+                }
                 collect_python_app_prefixes(text, mut st.router_prefixes, mut st.decorator_prefixes)
                 st.py_files.push((rel_path.clone(), text))
             } else {
@@ -1228,16 +1273,30 @@ pub fn discover_codebase_routes_with_crawl(
         py_files: Vec.new(),
         router_prefixes: Map.new(),
         decorator_prefixes: Map.new(),
+        has_azure_host_json: false,
+        azure_route_prefix: "",
+        has_azure_py_signal: false,
     }
     walk_discover_dir(dir, "", 0u64, mut st)
 
-    // Pass 2 for Python files: scan decorators with all discovered app/router/blueprint/decorator prefixes!
+    let is_azure_project = st.has_azure_host_json || st.has_azure_py_signal
+    let eff_azure_prefix = if st.has_azure_host_json {
+        st.azure_route_prefix.clone()
+    } else if st.has_azure_py_signal {
+        "/api"
+    } else {
+        ""
+    }
+
+    // Pass 2 for Python files: scan decorators with all discovered app/router/blueprint/decorator + Azure Functions prefixes!
     for pf in st.py_files {
         scan_python_content_with_prefixes(
             pf.0,
             pf.1,
             st.router_prefixes,
             st.decorator_prefixes,
+            eff_azure_prefix,
+            is_azure_project,
             mut st.frameworks,
             mut st.api_get,
             mut st.api_mut,

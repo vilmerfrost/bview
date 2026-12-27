@@ -337,14 +337,17 @@ fn handle_daemon_request(
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
+        let navigated = false
         if !req.url.is_empty() {
             let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
             if nav_res is .Err(e) {
                 sessions.insert(sess.session_id.clone(), move sess)
                 return (daemon_err(e.code, e.message), false)
             }
+            navigated = true
         }
-        let map_res = try { session_map_opts(mut client, mut sess, req.include_elements)? }
+        // Always honor settle_ms before snapshotting when mapping an already-open session!
+        let map_res = try { session_map_opts_settled(mut client, mut sess, req.include_elements, req.settle_ms, !navigated)? }
         let out = match move map_res {
             .Ok(rep) => daemon_ok(std.json.encode(rep)),
             .Err(e) => daemon_err(e.code, e.message),
@@ -357,6 +360,27 @@ fn handle_daemon_request(
         if !req.url.is_empty() {
             if try { parse_http_url(req.url)? } is .Err(e) {
                 return (daemon_err("invalid_url", e.message), false)
+            }
+        }
+        // When html_report is requested on check without explicit annotate, auto-capture screenshots into a sibling/run dir!
+        let eff_check_annot = req.annotate_path.clone()
+        let eff_check_html = req.html_report_path.clone()
+        let check_html_low = ascii_lower(eff_check_html.trim())
+        let check_html_on = !req.disable_html_report && !check_html_low.is_empty()
+            && check_html_low != "false" && check_html_low != "0" && check_html_low != "none" && check_html_low != "off"
+        if check_html_on {
+            if check_html_low == "__auto__" || check_html_low == "true" || check_html_low == "1" || check_html_low == "auto" {
+                if try { make_audit_run_dir()? } is .Ok((_, rdir)) {
+                    eff_check_html = std.path.join(rdir, "report.html")
+                }
+            }
+            if eff_check_annot.trim().is_empty() && !eff_check_html.trim().is_empty() {
+                let hdir = match try { std.path.parent(eff_check_html)? } {
+                    .Ok(p) if !p.is_empty() => p,
+                    _ => ".",
+                }
+                let slug = if !req.url.is_empty() { route_slug(req.url) } else { "page" }
+                eff_check_annot = std.path.join(hdir, "${slug}.png")
             }
         }
         // Case A: Stateless multi-viewport URL check (no explicit session_id) runs in parallel isolated contexts!
@@ -372,7 +396,7 @@ fn handle_daemon_request(
             let final_chk_res: Result<CheckReport, BviewError> = .Err(berr("check_failed", "check did not execute"))
             let ri: u64 = 0u64
             while ri < eff_runs {
-                let r_annot = if ri + 1u64 == eff_runs { req.annotate_path.clone() } else { "" }
+                let r_annot = if ri + 1u64 == eff_runs { eff_check_annot.clone() } else { "" }
                 let cur_res = try {
                     run_check_multi_viewport_opts(
                         st.ws_url,
@@ -409,7 +433,7 @@ fn handle_daemon_request(
                     if load_samples.len() > 1u64 {
                         rep.run_timings = .Some(compute_run_timing_stats(load_samples, ready_samples))
                     }
-                    maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
+                    maybe_write_check_html_report(mut rep, eff_check_html, req.disable_html_report)
                     compact_check_report(mut rep, req.include_raw_bugs)
                     (daemon_ok(std.json.encode(rep)), false)
                 },
@@ -467,7 +491,7 @@ fn handle_daemon_request(
                         timeout_ms: timeout,
                         settle_ms: req.settle_ms,
                         warn_ms: req.warn_ms,
-                        annotate_path: req.annotate_path.clone(),
+                        annotate_path: eff_check_annot.clone(),
                         full_page: req.full_page,
                         detect_placeholders: req.detect_placeholders,
                         flag_ellipsis: req.flag_ellipsis,
@@ -481,7 +505,7 @@ fn handle_daemon_request(
                     if b_load_samples.len() > 1u64 {
                         rep.run_timings = .Some(compute_run_timing_stats(b_load_samples, b_ready_samples))
                     }
-                    maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
+                    maybe_write_check_html_report(mut rep, eff_check_html, req.disable_html_report)
                     compact_check_report(mut rep, req.include_raw_bugs)
                     daemon_ok(std.json.encode(rep))
                 },
@@ -535,7 +559,7 @@ fn handle_daemon_request(
                 CheckOpts {
                     settle_ms: req.settle_ms,
                     warn_ms: req.warn_ms,
-                    annotate_path: req.annotate_path.clone(),
+                    annotate_path: eff_check_annot.clone(),
                     full_page: req.full_page,
                     run_settle: !navigated,
                     detect_placeholders: req.detect_placeholders,
@@ -549,7 +573,7 @@ fn handle_daemon_request(
                 if load_samples.len() > 1u64 {
                     rep.run_timings = .Some(compute_run_timing_stats(load_samples, ready_samples))
                 }
-                maybe_write_check_html_report(mut rep, req.html_report_path, req.disable_html_report)
+                maybe_write_check_html_report(mut rep, eff_check_html, req.disable_html_report)
                 compact_check_report(mut rep, req.include_raw_bugs)
                 daemon_ok(std.json.encode(rep))
             },
