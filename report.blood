@@ -1105,10 +1105,10 @@ pub fn generate_offline_html_report_opts(
     tail.push_str("hydrateImgs();if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',upgradeAllThumbs);}else{upgradeAllThumbs();}\n")
     tail.push_str("</script>\n</body>\n</html>\n")
 
-    // Emit deduplicated IMGS[] table with strict hard 880 KB cap (every page's primary WebP is budgeted to fit!)
+    // Emit deduplicated IMGS[] table with strict hard 950 KB cap (<1 MB preview limit; every page's primary WebP is budgeted to fit!)
     h.push_str("<script>\nconst IMGS=[")
     let shell_total = h.len() + tail.len() + 16u64
-    let hard_cap: u64 = 880000u64
+    let hard_cap: u64 = 950000u64
     let cur_total = shell_total
     let im_i: u64 = 0u64
     while im_i < img_pool.len() {

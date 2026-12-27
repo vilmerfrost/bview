@@ -1446,14 +1446,14 @@ pub fn run_site_audit(
             }
         }
         if total_slides > 0u64 && pages_with_shots > 0u64 {
-            // Conservative shell estimate so report.blood's 880 KB hard cap NEVER drops the last page's WebP!
-            let shell_est: u64 = 38000u64 + snaps.len() * 1800u64 + est_groups * 1100u64 + total_slides * 280u64
+            // Conservative shell estimate so report.blood's 950 KB hard cap NEVER drops the last page's WebP!
+            let shell_est: u64 = 55000u64 + snaps.len() * 2800u64 + est_groups * 2400u64 + total_slides * 550u64
             let hard_total_cap: u64 = if eff_opts.portable_html {
                 4000000u64
             } else if pages_with_shots <= 2u64 && total_slides <= 4u64 {
                 140000u64
             } else {
-                860000u64
+                900000u64
             }
             let img_budget: u64 = if hard_total_cap > shell_est {
                 hard_total_cap - shell_est
