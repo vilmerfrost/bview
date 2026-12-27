@@ -1,4 +1,32 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Use `/Users/vilmerfrost/.blood/toolchains/0.0.25/blood` (Blood `0.0.25`) for `check`, `lint`, `test`, and `build`.
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check`, `blood lint`, and `blood test` after edits.
+# AGENTS.md — `bview`
+
+## Rule #1 — ALWAYS Run `blood guide` First
+Before writing or editing Blood code, run:
+- `blood guide` (core syntax, 5 laws, workflow)
+- `blood guide std` (typed stdlib signatures)
+- `blood guide packages`, `blood guide ffi`, `blood guide list` (all 16 compiler topics)
+
+Never guess Rust, Zig, or Go syntax.
+
+## Engineering Skill
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+
+## Blood `0.0.25` Hard Laws
+- Use Blood `0.0.25` (`blood` on `PATH`).
+- Keep functions `<= 450` lines and trim unused `needs { ... }` effect rows (prevents cold `--release` OOM).
+- Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
+- Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
+
+## Dogfood Local `bloodtools` (Already on `PATH`)
+- `bbrain index --db /tmp/bview.bbrain.db --repo . --json` then `bbrain query --db /tmp/bview.bbrain.db "<symbol or concept>" --json` for `< 5 ms` navigation
+- `bcomp run -- blood test` to compress verbose test/build output before reading it
+- `bsynth scan --repo . --json` for `< 100 ms` race/lock/crash hazard checks before commit
+- `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
+- `bview check <url> --viewports desktop,iphone15 --a11y --json` to dogfood visual + WCAG 2.1 A11y checks on HTML reports and web outputs
+- `bloodtools doctor` to verify toolchain and installed suite health
+
+## Repo-Specific Notes (`bview`)
+- Run `./bview torture-check --all --json` (`36/36` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
+- Keep headless Chrome invisible (`--headless=new`), isolated per `BrowserContext`, and preserve `BVIEW_OFF=1` exit `78`.
+- Keep portable HTML reports `< 950 KB` with inline WebP data URIs (no relative local image paths) and `flex-shrink: 0` on zoomed lightbox images.
+- Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
