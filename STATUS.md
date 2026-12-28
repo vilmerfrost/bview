@@ -1,7 +1,7 @@
 # bview Status
 
 **Current Version:** `0.1.0` (Blood `0.0.25`)  
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + 36/36 Adversarial Torture Suite
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + 37/37 Adversarial Torture Suite
 
 ## Completed Capabilities
 
@@ -98,11 +98,18 @@
 - [x] **`::before` / `::after` Pseudo-Element Background Contrast (`a11y.blood`):**
   - When computing an element's effective background color, if the element itself has transparent background (`alpha === 0`), inspects `::after` and `::before` pseudo-elements positioned behind text (`z-index < 0`), eliminating `1.0:1` `LOW_CONTRAST` false alarms on ink-stamp `<mark>` elements with colored `::before` backgrounds (`#E51732`).
 
+### Wave 2C — Self-Healing Action Failures & Zero-Image Visual Baselines
+- [x] **Recovery JSON (`recovery.blood`):** failed `click`, `fill` and `check` return `error_code`, `current_url`, `auth_redirected` and the top 3 live `suggested_refs` over CLI `--json` and MCP. Recovery keeps existing ref numbers.
+- [x] **No silent wrong clicks (`check.blood`):** the path and position fallback of a ref now needs the same tag and label. Before, a stale ref could click whatever had moved into the old position and report success.
+- [x] **Correct timeouts (`cdp.blood`):** a CDP call that runs out of time reports `cdp_timeout`. Before, it reported `cdp_closed`.
+- [x] **Visual baselines (`visual.blood`):** `--save-baseline DIR`, `--baseline DIR`, `--diff-only` and `--diff-threshold PCT` on `check` and `audit`.
+- [x] **Smaller functions:** the CLI, daemon and audit dispatchers (about 780 lines each) are split below 450 lines.
+
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`17/17` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.5 MB` / `4,727,698 B` native binary)
-- `./bview torture-check --all`: PASS (`36/36` real headless Chrome checks in `111,356 ms`, `0` leftover Chrome processes)
+- `blood test`: PASS (`22/22` unit tests passing)
+- `blood build --release -o ./bview`: PASS (`4.7 MB` / `4,976,034 B` native binary)
+- `./bview torture-check --all`: PASS (`37/37` real headless Chrome checks in `113,811 ms`, `0` leftover Chrome processes)
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

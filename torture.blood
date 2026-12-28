@@ -1,7 +1,7 @@
 namespace bview
 
 // Adversarial Torture Suite (`bview torture-check --all`)
-// Pure-Blood loopback HTTP fixture server + 6 real headless Chrome verification checks.
+// Pure-Blood loopback HTTP fixture server + 37 real headless Chrome verification checks.
 
 @derive(std.Json)
 pub struct TortureCaseResult {
@@ -532,7 +532,9 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
     let parts = first_line.split(" ")
     let target = if parts.len() >= 2u64 { parts[1].clone() } else { "/" }
 
-    if target.starts_with("/isolation") {
+    if target.starts_with("/w2c-") {
+        send_http_response(conn, w2c_fixture(target, req_str))
+    } else if target.starts_with("/isolation") {
         let agent = "0"
         if try { target.find("agent=")? } is .Ok(pos) {
             agent = str_slice_copy(target, pos + 6u64, target.len())
@@ -699,7 +701,7 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
         } else {
             send_http_response(conn, FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /login\r\n", body: "" })
         }
-    } else if target == "/login" {
+    } else if target == "/login" || target.starts_with("/login?") {
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><head><title>Sign In</title></head><body><h1>Sign In</h1><form><input type='email' name='email'><input type='password' id='login-pw' name='password'><button type='submit'>Sign in</button></form></body></html>" })
     } else if target.starts_with("/s51-slow-page") {
         std.time.sleep(std.time.millis(350i64))
@@ -5778,6 +5780,265 @@ fn check_36_slice54_below_fold_untagged_category_and_before_bg(
     TortureCaseResult { name: "slice54_below_fold_untagged_category_and_before_bg", passed, elapsed_ms: elapsed, detail }
 }
 
+const W2C_APP_HTML: str = r##"<!doctype html><html><head><meta charset="utf-8"><title>W2C App</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}button,a{display:inline-block;margin:0 10px 10px 0;padding:10px 16px}#cover{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5)}#dlg{position:absolute;left:300px;top:240px;padding:20px;background:#fff}</style></head><body>
+<h1>Workspace settings</h1>
+<div id="bar"><button type="button">Cancel</button><button type="button">Save changes</button><button type="button">Export list</button></div>
+<a href="/w2c-guarded">Quarterly numbers</a>
+<button id="slow" type="button" onclick="const t=Date.now();while(Date.now()-t<1200);">Recalculate</button>
+<input id="mail" type="text" placeholder="Contact email">
+<div id="cover"><div id="dlg" role="dialog"><p>We use cookies.</p><button type="button" onclick="document.getElementById('cover').style.display='none'">Accept cookies</button></div></div>
+</body></html>"##
+
+// Same URL, different pixels: the `w2c` cookie picks which single element changed
+fn w2c_visual_html(req_str: str) -> str {
+    let css = "left:200px;top:300px;background:#2563eb"
+    let label = "Buy now"
+    let extra = ""
+    if req_str.contains("w2c=color") {
+        css = "left:200px;top:300px;background:#dc2626"
+    } else if req_str.contains("w2c=move") {
+        css = "left:420px;top:360px;background:#2563eb"
+    } else if req_str.contains("w2c=text") {
+        label = "Sold out"
+    } else if req_str.contains("w2c=noise") {
+        extra = "<canvas id='n' width='1440' height='900' style='position:absolute;left:0;top:0'></canvas><script>const c=document.getElementById('n').getContext('2d'),d=c.createImageData(1440,900);let s=7;for(let i=0;i<d.data.length;i++){s=(s*1103515245+12345)&0x7fffffff;d.data[i]=(i&3)===3?255:(s>>16)&255}c.putImageData(d,0,0)</script>"
+    }
+    "<!doctype html><html><head><meta charset='utf-8'><title>W2C Visual</title><style>body{margin:0;padding:40px;font-family:sans-serif;background:#fff;color:#111}#cta{position:absolute;width:120px;height:40px;border:0;color:#fff;${css}}</style></head><body><h1>Release dashboard</h1><p>Stable copy that never changes.</p><button id='cta' type='button'>${label}</button>${extra}</body></html>"
+}
+
+fn w2c_fixture(target: str, req_str: str) -> FixtureResp {
+    if target == "/w2c-guarded" {
+        return FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /login?next=/w2c-guarded&code=w2csecretcode\r\n", body: "" }
+    }
+    if target == "/w2c-forbidden" {
+        return FixtureResp { status: "403 Forbidden", content_type: "text/html; charset=utf-8", extra_headers: "", body: "<!doctype html><html><body><h1>Forbidden</h1></body></html>" }
+    }
+    if target == "/w2c-visual" {
+        // This policy blocks data: images, so the diff encoder must not depend on the audited page
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "Content-Security-Policy: img-src 'self'\r\nCache-Control: no-store\r\n", body: w2c_visual_html(req_str) }
+    }
+    FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: W2C_APP_HTML }
+}
+
+fn w2c_ref_for(map_json: str, label: str) -> u64 {
+    if try { std.json.decode<MapReport>(map_json.trim())? } is .Ok(mr) {
+        for el in mr.elements {
+            if el.label == label {
+                return el.ref_id
+            }
+        }
+    }
+    0u64
+}
+
+fn w2c_decode_recovery(raw: str) -> RecoveryReport {
+    match try { std.json.decode<RecoveryReport>(raw.trim())? } {
+        .Ok(r) => move r,
+        .Err(_) => RecoveryReport { ok: true, status: "", error_code: "undecodable", code: "", error: raw.clone(), current_url: "", auth_redirected: false, suggested_refs: Vec.new() },
+    }
+}
+
+fn w2c_mcp_call(state_dir: str, tool: str, args_json: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
+    let resp = handle_mcp_line(line, state_dir) ?? ""
+    let text = match try { std.json.Cursor.new(resp).field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()? } {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    (text, resp.contains("\"isError\":true"))
+}
+
+struct W2cEnv {
+    bin: str,
+    state_dir: str,
+    runs_dir: str,
+    base_url: str,
+    env_list: Vec<str>,
+}
+
+fn w2c_cli(w: W2cEnv, args: Vec<str>) -> (u8, str) needs { std.sys.Process } {
+    let full = args.clone()
+    full.push("--state-dir")
+    full.push(w.state_dir.clone())
+    full.push("--json")
+    let (code, out, _) = run_bview_cli(w.bin, full, w.env_list)
+    (code, out.trim())
+}
+
+// Part A: every failed action explains itself, and its first suggestion works on the next call
+fn w2c_recovery_part(w: W2cEnv) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let app = "${w.base_url}/w2c-app"
+    let _ = w2c_cli(w, ["open", app.clone(), "--session", "rec", "--settle-ms", "200"])
+    let (_, map_out) = w2c_cli(w, ["map", "--session", "rec", "--full", "--settle-ms", "200"])
+    let save_ref = w2c_ref_for(map_out, "Save changes")
+    let mail_ref = w2c_ref_for(map_out, "Contact email")
+
+    // The framework re-renders the bar: another control now sits where "Save changes" was
+    let _ = w2c_cli(w, ["eval", "document.getElementById('bar').innerHTML='<button type=button>Delete workspace</button><button type=button>Archive logs</button><button type=button>Export list</button><button type=button onclick=\"document.title=1\">Save all changes</button>';1", "--session", "rec"])
+    let (s_code, s_out) = w2c_cli(w, ["click", "@e${save_ref}", "--session", "rec"])
+    let stale = w2c_decode_recovery(s_out)
+    let stale_ok = save_ref > 0u64 && s_code == 1u8 && !stale.ok && stale.error_code == "STALE_REF" && stale.current_url == app && !stale.auth_redirected
+        && stale.suggested_refs.len() == 3u64 && stale.suggested_refs[0].name == "Save all changes" && stale.suggested_refs[0].role == "button"
+        && !s_out.contains("Delete workspace")
+    let best = if stale.suggested_refs.is_empty() { "@e0" } else { stale.suggested_refs[0].r#ref.clone() }
+
+    // MCP returns the same recovery context. Refs the agent already holds keep their target.
+    let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_click", "{\"session_id\":\"rec\",\"ref\":\"@e${save_ref}\"}")
+    let mrec = w2c_decode_recovery(m_out)
+    let mcp_ok = m_err && mrec.error_code == "STALE_REF" && !mrec.suggested_refs.is_empty() && mrec.suggested_refs[0].r#ref == best
+    let (r_code, _) = w2c_cli(w, ["click", best.clone(), "--session", "rec"])
+    let (_, title) = w2c_cli(w, ["eval", "document.title", "--session", "rec"])
+    let (h_code, _) = w2c_cli(w, ["fill", "@e${mail_ref}", "qa@example.com", "--session", "rec"])
+    let (_, mail_val) = w2c_cli(w, ["eval", "document.getElementById('mail').value", "--session", "rec"])
+    let retry_ok = r_code == 0u8 && title.contains("\"1\"") && h_code == 0u8 && mail_val.contains("qa@example.com")
+
+    let (f_out, f_err) = w2c_mcp_call(w.state_dir, "bview_fill", "{\"session_id\":\"rec\",\"selector\":\"#contactEmail\",\"value\":\"x\"}")
+    let frec = w2c_decode_recovery(f_out)
+    let fill_ok = f_err && frec.error_code == "ELEMENT_NOT_FOUND" && frec.suggested_refs.len() == 1u64 && frec.suggested_refs[0].r#ref == "@e${mail_ref}"
+
+    let _ = w2c_cli(w, ["eval", "document.getElementById('cover').style.display='block';1", "--session", "rec"])
+    let (_, o_out) = w2c_cli(w, ["click", "#slow", "--session", "rec"])
+    let orec = w2c_decode_recovery(o_out)
+    let obscured_ok = orec.error_code == "OBSCURED_ELEMENT" && orec.suggested_refs.len() == 1u64 && orec.suggested_refs[0].name == "Accept cookies"
+    let _ = w2c_cli(w, ["click", if orec.suggested_refs.is_empty() { "#none" } else { orec.suggested_refs[0].r#ref.clone() }, "--session", "rec"])
+    let (_, t_out) = w2c_cli(w, ["click", "#slow", "--session", "rec", "--timeout-ms", "300"])
+    let timeout_ok = w2c_decode_recovery(t_out).error_code == "ACTION_TIMEOUT"
+
+    // An action that lands on a sign-in page fails, and the URL never leaks its auth code
+    let (g_code, g_out) = w2c_cli(w, ["click", "a[href='/w2c-guarded']", "--session", "rec"])
+    let grec = w2c_decode_recovery(g_out)
+    let click_auth_ok = g_code == 1u8 && grec.error_code == "AUTH_REDIRECT" && grec.auth_redirected && grec.current_url == "${w.base_url}/login" && grec.suggested_refs.len() == 3u64 && !g_out.contains("w2csecretcode")
+    let (c_out, c_err) = w2c_mcp_call(w.state_dir, "bview_check", "{\"session_id\":\"rec\",\"url\":\"${w.base_url}/w2c-guarded\",\"settle_ms\":200}")
+    let crec = w2c_decode_recovery(c_out)
+    let (n_code, n_out) = w2c_cli(w, ["check", "${w.base_url}/w2c-forbidden", "--viewports", "desktop", "--settle-ms", "200"])
+    let nrec = w2c_decode_recovery(n_out)
+    let (l_code, _) = w2c_cli(w, ["check", "${w.base_url}/login", "--viewports", "desktop", "--settle-ms", "200"])
+    let check_auth_ok = c_err && crec.error_code == "AUTH_REDIRECT" && crec.auth_redirected && crec.suggested_refs.len() == 3u64
+        && n_code == 1u8 && nrec.error_code == "AUTH_REDIRECT" && l_code == 0u8
+
+    let ok = stale_ok && mcp_ok && retry_ok && fill_ok && obscured_ok && timeout_ok && click_auth_ok && check_auth_ok
+    (ok, "stale=${stale_ok}(@e${save_ref}->${best}) mcp=${mcp_ok} retry=${retry_ok} fill=${fill_ok} obscured=${obscured_ok} timeout=${timeout_ok} click_auth=${click_auth_ok} check_auth=${check_auth_ok}")
+}
+
+// (WebP files, any other image or leftover crop) below a directory
+fn w2c_count_images(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let webp: u64 = 0u64
+    let other: u64 = 0u64
+    let entries = match try { std.sys.Fs.list(dir)? } {
+        .Ok(v) => move v,
+        .Err(_) => return (0u64, 0u64),
+    }
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if dir_exists(p) {
+            let (a, b) = w2c_count_images(p)
+            webp = webp + a
+            other = other + b
+        } else if e.name.ends_with(".webp") {
+            webp = webp + 1u64
+        } else if e.name.ends_with(".png") || e.name.ends_with(".jpg") || e.name.ends_with(".crop") {
+            other = other + 1u64
+        }
+    }
+    (webp, other)
+}
+
+fn w2c_is_webp(path: str, want_len: u64) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.read(path)? } {
+        .Ok(b) => b.len() == want_len && b.len() > 12u64 && b.slice(0u64, 4u64) == std.bytes.of_str("RIFF") && b.slice(8u64, 12u64) == std.bytes.of_str("WEBP"),
+        .Err(_) => false,
+    }
+}
+
+fn w2c_box_covers(outer: DiffBox, x: u64, y: u64, w: u64, h: u64) -> bool {
+    outer.x <= x && outer.y <= y && outer.x + outer.w >= x + w && outer.y + outer.h >= y + h
+}
+
+// Part B: clean baseline = 0 image bytes in < 2 KB; one changed element = one small WebP crop
+fn w2c_visual_part(w: W2cEnv, base_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let url = "${w.base_url}/w2c-visual"
+    let _ = w2c_cli(w, ["open", url.clone(), "--session", "vis", "--settle-ms", "200"])
+    let (save_code, save_out) = w2c_cli(w, ["check", url.clone(), "--session", "vis", "--save-baseline", base_dir.clone(), "--diff-only", "--settle-ms", "200"])
+    let (clean_code, clean_out) = w2c_cli(w, ["check", url.clone(), "--session", "vis", "--baseline", base_dir.clone(), "--diff-only", "--settle-ms", "200"])
+    let (aud_code, aud_out) = w2c_cli(w, ["audit", url.clone(), "--session", "vis", "--viewports", "desktop", "--baseline", base_dir.clone(), "--diff-only", "--settle-ms", "200"])
+    let no_image = !clean_out.contains("data:image") && !clean_out.contains("base64") && !aud_out.contains("data:image") && w2c_count_images(w.runs_dir) == (0u64, 0u64)
+    let clean_ok = save_code == 0u8 && save_out.contains("\"saved\":1") && clean_code == 0u8 && aud_code == 0u8 && no_image
+        && clean_out.len() < 2048u64 && aud_out.len() < 2048u64
+        && clean_out.contains("\"baseline_status\":\"clean\"") && clean_out.contains("\"images_emitted\":0") && clean_out.contains("\"diff_pct\":0.0")
+        && aud_out.contains("\"baseline_status\":\"clean\"") && aud_out.contains("\"images_emitted\":0")
+
+    let dbg = std.bytes.Bytes.new()
+    let all_ok = clean_ok
+    let want_files: u64 = 0u64
+    let kinds: Vec<str> = ["color", "move", "text", "noise"]
+    for kind in kinds {
+        let _ = w2c_cli(w, ["eval", "document.cookie='w2c=${kind};path=/';1", "--session", "vis"])
+        // The last kind goes through `audit`, so both commands prove the one-image rule
+        let args: Vec<str> = if kind == "noise" {
+            ["audit", url.clone(), "--session", "vis", "--viewports", "desktop", "--baseline", base_dir.clone(), "--diff-only", "--settle-ms", "200"]
+        } else {
+            ["check", url.clone(), "--session", "vis", "--baseline", base_dir.clone(), "--diff-only", "--settle-ms", "200"]
+        }
+        let (code, out) = w2c_cli(w, args)
+        want_files = want_files + 1u64
+        let ok = false
+        if try { std.json.decode<VisualDiffReport>(out)? } is .Ok(v) {
+            let bx = v.diff_bbox ?? DiffBox { x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+            let box_ok = if kind == "color" {
+                bx == DiffBox { x: 200u64, y: 300u64, w: 120u64, h: 40u64 }
+            } else if kind == "move" {
+                w2c_box_covers(bx, 200u64, 300u64, 120u64, 40u64) && w2c_box_covers(bx, 420u64, 360u64, 120u64, 40u64) && bx.w == 340u64 && bx.h == 100u64
+            } else if kind == "text" {
+                bx.w > 8u64 && bx.h > 4u64 && w2c_box_covers(DiffBox { x: 200u64, y: 300u64, w: 120u64, h: 40u64 }, bx.x, bx.y, bx.w, bx.h)
+            } else {
+                bx.w > 1400u64 && bx.h > 860u64
+            }
+            let (webps, others) = w2c_count_images(w.runs_dir)
+            ok = code == 1u8 && !v.ok && v.baseline_status == "regressed" && v.images_emitted == 1u64 && v.diff_pct > 0.0 && box_ok
+                && v.diff_image_bytes > 0u64 && v.diff_image_bytes <= MAX_DIFF_WEBP_BYTES && w2c_is_webp(v.diff_image_path, v.diff_image_bytes)
+                && webps == want_files && others == 0u64 && !out.contains("data:image")
+            dbg.push_str(" ${kind}=${v.diff_pct}%/${bx.x},${bx.y},${bx.w}x${bx.h}/${v.diff_image_bytes}B")
+        }
+        if !ok {
+            all_ok = false
+            dbg.push_str(" [${kind} FAILED: ${str_slice_copy(out, 0u64, 400u64)}]")
+        }
+    }
+    (all_ok, "clean=${clean_ok}(check ${clean_out.len()}B, audit ${aud_out.len()}B, 0 images)${std.text.from_utf8_lossy(dbg.view_of())}")
+}
+
+// Check 37: self-healing action failures (CLI + MCP) and zero-image visual baselines with one cropped WebP
+fn check_37_w2c_recovery_hints_and_visual_baseline(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let name = "w2c_recovery_hints_and_visual_baseline"
+    let tmp_res = try { make_isolated_profile_dir("bview-w2c-c37")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    let runs_dir = std.path.join(tmp_dir, "runs")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    env_list.push("BVIEW_RUNS_DIR=${runs_dir}")
+    let w = W2cEnv { bin: self_bin, state_dir: state_dir.clone(), runs_dir, base_url: base_url.clone(), env_list: move env_list }
+    let (rec_ok, rec_dbg) = w2c_recovery_part(w)
+    let (vis_ok, vis_dbg) = w2c_visual_part(w, std.path.join(tmp_dir, "baseline"))
+    TortureCaseResult { name, passed: rec_ok && vis_ok, elapsed_ms: t.elapsed_ms(), detail: "${rec_dbg} | ${vis_dbg}" }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -5853,6 +6114,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_34_slice53_sharp_budget_lightbox_discover_and_untagged(ws_url, base_url))
         cases.push(check_35_slice54_webp_all_pages_zoom_and_redirect(ws_url, base_url))
         cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
+        cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -5869,7 +6131,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 36u64,
+        ok: passed == total && total == 37u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

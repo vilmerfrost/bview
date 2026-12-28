@@ -6,7 +6,7 @@ All numbers below were measured directly on Apple Silicon macOS with the Blood `
 
 | Metric | Measured Value | Target |
 |---|---|---|
-| Release binary size (`./bview`) | `4.5 MB` (`4,727,698 B`) | Pure Blood, zero Node / Playwright / ImageMagick / Python |
+| Release binary size (`./bview`) | `4.7 MB` (`4,976,034 B`) | Pure Blood, zero Node / Playwright / ImageMagick / Python |
 | Razor-sharp WebP `report.html` (17 pages × 2 viewports, guaranteed `17/17` WebP slots + `/`→`/overview` redirect) | **`263,190 B`** (`257.0 KB`) | `< 880 KB` hard cap (all `17/17` pages embedded as crisp `1280 px` `q=82` WebP, `300%` zoom `1312→3840 px`) |
 | Sharp WebP zoomable `report.html` (16 pages × 4 viewports, `html_report: true`, NO explicit `annotate`) | **`273,537 B`** (`267.1 KB`) | `< 850 KB` / `< 880 KB` hard cap (`64` full-HD sibling PNG pairs + `16` crisp `1280 px` `q=82` WebPs + zoom/pan lightbox) |
 | Compact sandbox-ready `report.html` (2 pages × 2 viewports, WITH embedded `1280 px` WebPs) | **`74,640 B`–`87,041 B`** (`72.9–85.0 KB`) | `< 150 KB` (deduplicated `IMGS[]` WebP + opportunistic HD PNG upgrade + working `150–300%` zoom/pan lightbox) |
@@ -35,7 +35,7 @@ Fixture: realistic bloated modern SPA (`> 40 KB` nested wrapper `<div>`s, utilit
 
 ## Adversarial Torture Suite (`./bview torture-check --all`)
 
-Total end-to-end suite time: **`111,356 ms`** (**`36/36 PASS`**, `0` leftover Chrome processes):
+Total end-to-end suite time: **`113,811 ms`** (**`37/37 PASS`**, `0` leftover Chrome processes):
 
 | # | Check | Time | Result | Verified Outcome |
 |---|---|---:|---|---|
@@ -75,6 +75,7 @@ Total end-to-end suite time: **`111,356 ms`** (**`36/36 PASS`**, `0` leftover Ch
 | 34 | `slice53_sharp_budget_lightbox_discover_and_untagged` | `11,907 ms` | PASS | 16-page × 4-viewport MCP `bview_audit` with `html_report: true` (NO explicit `annotate`) auto-captured `64` PNG pairs and embedded crisp WebPs in **`273,537 B`** (`< 850 KB`) with lightbox zoom (`Fit`/`100%`/`150%`/`200%`/`300%`/`−`/`+`); Azure Functions `host.json` + `@ui_route("ui/budget")` emitted `/api/ui/budget` & rejected `/products/$:sku` template interpolations; 10 stacked `<li>` rows with parent 1px border gave `0` `TOUCHING_CONTROLS` while `3×` nested `<span class="badge">Untagged</span>` cards were caught as `DUPLICATE_ITEM_LABEL` |
 | 35 | `slice54_webp_all_pages_zoom_and_redirect` | `8,244 ms` | PASS | 17-page × 2-viewport MCP `bview_audit` embedded valid `data:image/webp;base64,` for **ALL `17/17` pages** (including page 17 `/products/97000050758` at `9,311 B`) in **`263,190 B`** (`< 900 KB`, `0` JPEGs); live Chrome lightbox `300%` zoom enlarged `#lb-img` from `1312 px → 3840 px` (`flex-shrink: 0`, `scrollOk=true`); redirected `/` → `/overview` matched exact issue counts across summary table & detail card (`tableCount=3`, `cardMetaCount=3`, `cardRows=3`, `cardNoIssues=false`) |
 | 36 | `slice54_below_fold_untagged_category_and_before_bg` | `342 ms` | PASS | Caught below-fold `3× "Untagged"` thumbnail cards at `y >= 1800 px` on both `1280×800` & `1440×900` (`u1280=true`, `u1440=true`, `belowFold=true`); `3` sibling cards with distinct `<h3>` titles (`bssh`/`bmerge`/`broute`) sharing a `"Remote & Fleet"` category badge gave `0` `DUPLICATE_ITEM_LABEL` false alarms (`catFP=false`); `<mark>` with `::before { background: #E51732; z-index: -1 }` gave `0` `LOW_CONTRAST` false alarms (`lowContrast=0`) |
+| 37 | `w2c_recovery_hints_and_visual_baseline` | `6,338 ms` | PASS | Stale-ref click, sign-in redirect, covered element and timeout return recovery JSON with live `suggested_refs` (CLI + MCP); clean baseline = `0` images (`410 B` check, `501 B` audit); colour, move and text changes = exact box + one WebP (`1,384–1,760 B`); full-page noise stays `42,216 B` (`<= 60 KB`) |
 
 ## Reproduce Locally
 

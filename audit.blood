@@ -73,6 +73,8 @@ pub struct AuditReport {
     pub annotated_files: Vec<str> = [],
     @std.Json(omit_empty)
     pub clean_files: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub visual_diff: Option<VisualDiffReport> = .None,
     pub elapsed_ms: u64,
 }
 
@@ -103,6 +105,10 @@ pub struct AuditRunMeta {
     pub portable_html: bool = false,
     pub read_only: bool = false,
     pub require_auth: bool = false,
+    pub visual_baseline_dir: str = "",
+    pub save_baseline_dir: str = "",
+    pub diff_only: bool = false,
+    pub diff_threshold_pct: f64 = -1.0,
 }
 
 @derive(std.Json)
@@ -117,6 +123,7 @@ pub struct AuditPageSnapshot {
     pub annotated_files: Vec<str>,
     pub clean_files: Vec<str>,
     pub ignored_count: u64 = 0u64,
+    pub visual_items: Vec<VisualItem> = [],
 }
 
 @derive(std.Json)
@@ -181,6 +188,10 @@ pub struct AuditOptions {
     pub require_auth: bool = false,
     pub state_dir: str = "",
     pub daemon_pid: u32 = 0u32,
+    pub visual_baseline_dir: str = "",
+    pub save_baseline_dir: str = "",
+    pub diff_only: bool = false,
+    pub diff_threshold_pct: f64 = -1.0,
 }
 
 pub fn make_audit_run_dir() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { BviewError } {
@@ -846,21 +857,23 @@ pub fn cancel_audit_job(job_id_or_dir: str) -> AuditCancelReport needs { std.sys
     }
 }
 
-pub fn run_site_audit(
-    _ws_url: str,
-    mut client: CdpClient,
-    mut sessions: Map<str, BrowserSession>,
+// Resolved run identity, URLs and effective options for a fresh or resumed audit
+struct PreparedAudit {
+    run_id: str,
+    run_dir: str,
+    urls: Vec<str>,
+    vp_csv: str,
     opts: AuditOptions,
-) -> AuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let timer = std.time.Timer.start()
-    let started_ms = now_ms()
+}
+
+fn prepare_audit_run(opts: AuditOptions) -> PreparedAudit needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { BviewError } {
     let is_resume = !opts.resume_dir.trim().is_empty()
 
     let run_id = ""
     let run_dir = ""
     let urls: Vec<str> = Vec.new()
     let vp_csv = opts.viewports_csv.clone()
-    let eff_opts = opts
+    let eff_opts = opts.clone()
 
     if is_resume {
         run_dir = eff_opts.resume_dir.trim()
@@ -904,6 +917,14 @@ pub fn run_site_audit(
         eff_opts.portable_html = eff_opts.portable_html || meta.portable_html
         eff_opts.read_only = eff_opts.read_only || meta.read_only
         eff_opts.require_auth = eff_opts.require_auth || meta.require_auth
+        if eff_opts.visual_baseline_dir.is_empty() && eff_opts.save_baseline_dir.is_empty() {
+            eff_opts.visual_baseline_dir = meta.visual_baseline_dir.clone()
+            eff_opts.save_baseline_dir = meta.save_baseline_dir.clone()
+        }
+        eff_opts.diff_only = eff_opts.diff_only || meta.diff_only
+        if eff_opts.diff_threshold_pct < 0.0 {
+            eff_opts.diff_threshold_pct = meta.diff_threshold_pct
+        }
         eff_opts.settle_ms = meta.settle_ms
         eff_opts.warn_ms = meta.warn_ms
         eff_opts.timeout_ms = meta.timeout_ms
@@ -943,9 +964,311 @@ pub fn run_site_audit(
             portable_html: eff_opts.portable_html,
             read_only: eff_opts.read_only,
             require_auth: eff_opts.require_auth,
+            visual_baseline_dir: eff_opts.visual_baseline_dir.clone(),
+            save_baseline_dir: eff_opts.save_baseline_dir.clone(),
+            diff_only: eff_opts.diff_only,
+            diff_threshold_pct: eff_opts.diff_threshold_pct,
         }
         write_json_0600_atomic(std.path.join(run_dir, "meta.json"), std.json.encode(meta))
     }
+    PreparedAudit { run_id, run_dir, urls, vp_csv, opts: eff_opts }
+}
+
+@derive(Copy)
+struct PageTimings {
+    load_ms: u64,
+    ready_ms: u64,
+    settle_ms: u64,
+}
+
+// Snapshot for a page that never reached the visual check: a failed navigation, a tolerated
+// login redirect (`redirected`, counts as completed) or a lost login (`auth_lost`).
+fn unchecked_page_snapshot(index: u64, url: str, status: str, network_error: str, t: PageTimings, bugs: Vec<Bug>) -> AuditPageSnapshot {
+    let is_ok = status == "redirected"
+    let clean_url = clean_network_url(url)
+    AuditPageSnapshot {
+        index,
+        url: clean_url.clone(),
+        completed: is_ok,
+        failed: !is_ok,
+        page_result: AuditPageResult {
+            url: clean_url,
+            ok: is_ok,
+            ready: is_ok,
+            status: status.clone(),
+            network_error: network_error.clone(),
+            bug_count: bugs.len(),
+            unique_bug_count: bugs.len(),
+            page_load_ms: t.load_ms,
+            content_ready_ms: t.ready_ms,
+            settle_ms_used: t.settle_ms,
+        },
+        bugs: bugs.clone(),
+        slow_requests: Vec.new(),
+        annotated_files: Vec.new(),
+        clean_files: Vec.new(),
+        ignored_count: 0u64,
+    }
+}
+
+// Turn one page's multi-viewport check into a persisted snapshot (ignore rules applied)
+fn checked_page_snapshot(
+    index: u64,
+    u: str,
+    rep: CheckReport,
+    ignore_pats: Vec<str>,
+    load_samples: Vec<u64>,
+    ready_samples: Vec<u64>,
+) -> AuditPageSnapshot {
+    let req_page_path = url_path_only(u)
+    let page_kept_bugs: Vec<Bug> = Vec.new()
+    let page_ignored: u64 = 0u64
+    for b in rep.bugs {
+        if bug_is_ignored(b, ignore_pats) {
+            page_ignored = page_ignored + 1u64
+        } else {
+            // Key every page bug to the audited route path so redirected pages (e.g. / -> /overview)
+            // always match their own summary row & detail card without colliding with other routes!
+            let stamped = b.clone()
+            stamped.page = req_page_path.clone()
+            page_kept_bugs.push(move stamped)
+        }
+    }
+    let compact_vrs: Vec<ViewportCheckResult> = Vec.new()
+    for vr in rep.viewport_results {
+        let cv = vr.clone()
+        cv.annotated_path = ""
+        cv.clean_path = ""
+        compact_vrs.push(move cv)
+    }
+    let page_sum = summarize_bugs(page_kept_bugs)
+    let page_grouped = group_bugs(page_kept_bugs)
+    let page_ready = rep.ready && !rep.settle_capped
+    let page_status = compute_check_status_full(page_ready, rep.settle_capped, rep.network_error, page_sum)
+    let fin_clean = clean_network_url(rep.url)
+    let fin_redirect_url = if !fin_clean.is_empty() && url_path_only(fin_clean) != req_page_path {
+        fin_clean
+    } else {
+        ""
+    }
+    let pr = AuditPageResult {
+        url: clean_network_url(u),
+        final_url: fin_redirect_url,
+        ok: page_status == "pass",
+        ready: page_ready,
+        status: page_status,
+        network_error: rep.network_error.clone(),
+        bug_count: page_kept_bugs.len(),
+        unique_bug_count: page_grouped.len(),
+        page_load_ms: rep.page_load_ms,
+        content_ready_ms: rep.content_ready_ms,
+        settle_ms_used: rep.settle_ms_used,
+        settle_capped: rep.settle_capped,
+        slowest_request_ms: rep.slowest_request_ms,
+        slow_requests: rep.slow_requests.clone(),
+        run_timings: if load_samples.len() > 1u64 { .Some(compute_run_timing_stats(load_samples, ready_samples)) } else { rep.run_timings.clone() },
+        viewport_results: move compact_vrs,
+        annotated_files: Vec.new(),
+        clean_files: Vec.new(),
+    }
+    AuditPageSnapshot {
+        index,
+        url: clean_network_url(u),
+        completed: rep.network_error.is_empty(),
+        failed: !rep.network_error.is_empty(),
+        page_result: move pr,
+        bugs: move page_kept_bugs,
+        slow_requests: rep.slow_requests.clone(),
+        annotated_files: rep.annotated_files.clone(),
+        clean_files: rep.clean_files.clone(),
+        ignored_count: page_ignored,
+        visual_items: rep.visual_items.clone(),
+    }
+}
+
+// Generate razor-sharp WebP thumbnails (1280px q=82 when within budget) via Chrome CDP:
+// - Guaranteed equal per-page budget (`budget_bytes / page_count`, hard cap 880 KB total HTML) so EVERY audited page
+//   (including page 17/17!) ALWAYS gets its own crisp embedded `data:image/webp;base64,...` screenshot.
+// - Keeps ALL full-HD sibling PNGs on disk wired via data-full="./slug-vp.png".
+fn build_audit_thumb_uris(
+    mut client: CdpClient,
+    cdp_sid: str,
+    snaps: Vec<AuditPageSnapshot>,
+    portable_html: bool,
+) -> Map<str, str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let thumb_uris: Map<str, str> = Map.new()
+    let total_slides: u64 = 0u64
+    let pages_with_shots: u64 = 0u64
+    let est_groups: u64 = 0u64
+    for sn in snaps {
+        est_groups = est_groups + sn.page_result.unique_bug_count
+        if !sn.annotated_files.is_empty() {
+            pages_with_shots = pages_with_shots + 1u64
+            total_slides = total_slides + sn.annotated_files.len()
+        }
+    }
+    if total_slides > 0u64 && pages_with_shots > 0u64 {
+        // Conservative shell estimate so report.blood's 950 KB hard cap NEVER drops the last page's WebP!
+        let shell_est: u64 = 55000u64 + snaps.len() * 2800u64 + est_groups * 2400u64 + total_slides * 550u64
+        let hard_total_cap: u64 = if portable_html {
+            4000000u64
+        } else if pages_with_shots <= 2u64 && total_slides <= 4u64 {
+            140000u64
+        } else {
+            900000u64
+        }
+        let img_budget: u64 = if hard_total_cap > shell_est {
+            hard_total_cap - shell_est
+        } else {
+            pages_with_shots * 6000u64
+        }
+        let start_w: u64 = 1280u64
+        let start_q: u64 = 82u64
+        let used_bytes: u64 = 0u64
+
+        // Priority Pass 1: Guaranteed equal per-page slot for ONE sharp WebP per page (prefer 1440x900 / desktop, else first).
+        // Earlier pages NEVER exhaust the budget for later pages (every page 1..N is guaranteed its own WebP!).
+        let pages_done_img: u64 = 0u64
+        for sn in snaps {
+            if sn.annotated_files.is_empty() {
+                continue
+            }
+            let pri_idx: u64 = 0u64
+            let fi: u64 = 0u64
+            while fi < sn.annotated_files.len() {
+                let alow = ascii_lower(sn.annotated_files[fi])
+                if alow.contains("-1440x900.") || alow.contains("-desktop.") {
+                    pri_idx = fi
+                    break
+                }
+                fi = fi + 1u64
+            }
+            let rem_pages = if pages_with_shots > pages_done_img { pages_with_shots - pages_done_img } else { 1u64 }
+            let rem_budget = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
+            let this_page_cap: u64 = if portable_html {
+                500000u64
+            } else {
+                let share = rem_budget / rem_pages
+                if share > 32u64 { share - 16u64 } else { 4000u64 }
+            }
+            let ap = sn.annotated_files[pri_idx]
+            if !thumb_uris.contains(ap) {
+                let uri = encode_webp_within_budget_cdp(
+                    mut client,
+                    cdp_sid,
+                    ap,
+                    start_w,
+                    start_q,
+                    this_page_cap,
+                    portable_html,
+                )
+                if !uri.is_empty() {
+                    used_bytes = used_bytes + uri.len()
+                    thumb_uris.insert(ap.clone(), uri)
+                }
+            }
+            pages_done_img = pages_done_img + 1u64
+        }
+
+        // Priority Pass 2: On small reports (<=4 pages) or portable_html, use remaining headroom for clean & extra viewports!
+        if portable_html || (pages_with_shots <= 4u64 && used_bytes + 16000u64 < img_budget) {
+            for sn in snaps {
+                if sn.annotated_files.is_empty() || sn.clean_files.is_empty() {
+                    continue
+                }
+                let pri_idx: u64 = 0u64
+                let fi: u64 = 0u64
+                while fi < sn.annotated_files.len() {
+                    let alow = ascii_lower(sn.annotated_files[fi])
+                    if alow.contains("-1440x900.") || alow.contains("-desktop.") {
+                        pri_idx = fi
+                        break
+                    }
+                    fi = fi + 1u64
+                }
+                if pri_idx < sn.clean_files.len() {
+                    let cp = sn.clean_files[pri_idx]
+                    let rem_b = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
+                    if !thumb_uris.contains(cp) && (portable_html || rem_b >= 12000u64) {
+                        let uri = encode_webp_within_budget_cdp(mut client, cdp_sid, cp, start_w, start_q, rem_b, portable_html)
+                        if !uri.is_empty() && (portable_html || used_bytes + uri.len() <= img_budget) {
+                            used_bytes = used_bytes + uri.len()
+                            thumb_uris.insert(cp.clone(), uri)
+                        }
+                    }
+                }
+            }
+            if portable_html {
+                for sn in snaps {
+                    for ap in sn.annotated_files {
+                        if !thumb_uris.contains(ap) && used_bytes < img_budget {
+                            let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, cdp_sid, ap, start_w, start_q, true)
+                            if !uri.is_empty() {
+                                used_bytes = used_bytes + uri.len()
+                                thumb_uris.insert(ap.clone(), uri)
+                            }
+                        }
+                    }
+                    for cp in sn.clean_files {
+                        if !thumb_uris.contains(cp) && used_bytes < img_budget {
+                            let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, cdp_sid, cp, start_w, start_q, true)
+                            if !uri.is_empty() {
+                                used_bytes = used_bytes + uri.len()
+                                thumb_uris.insert(cp.clone(), uri)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    thumb_uris
+}
+
+struct AuditProgress {
+    state_dir: str,
+    daemon_pid: u32,
+    run_id: str,
+    run_dir: str,
+    started_ms: u64,
+    total_pages: u64,
+    vp_names: Vec<str>,
+    has_baseline: bool,
+    baseline_sigs: Map<str, bool>,
+    include_raw_bugs: bool,
+}
+
+// Rewrite the partial report.json and live progress after each page, so completed pages are never lost
+fn persist_audit_progress(
+    ap: AuditProgress,
+    snaps: Vec<AuditPageSnapshot>,
+    preview: Vec<AuditPageResult>,
+    elapsed_ms: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let partial_rep = build_audit_report_from_snapshots(
+        ap.run_id, ap.run_dir, ap.vp_names, snaps, ap.has_baseline, ap.baseline_sigs, ap.include_raw_bugs, elapsed_ms, "",
+    )
+    write_json_0600_atomic(std.path.join(ap.run_dir, "report.json"), std.json.encode(partial_rep))
+    update_job_and_busy_progress(
+        ap.state_dir, ap.daemon_pid, ap.run_id, ap.run_dir, ap.started_ms, snaps.len(), ap.total_pages, "running", "", preview, .None,
+    )
+}
+
+pub fn run_site_audit(
+    _ws_url: str,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+    opts: AuditOptions,
+) -> AuditReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    let started_ms = now_ms()
+    let is_resume = !opts.resume_dir.trim().is_empty()
+    let prep = prepare_audit_run(opts)?
+    let run_id = prep.run_id.clone()
+    let run_dir = prep.run_dir.clone()
+    let urls = prep.urls.clone()
+    let vp_csv = prep.vp_csv.clone()
+    let eff_opts = prep.opts.clone()
 
     // Sanitize html_report_path upfront so boolean strings "true"/"false" NEVER become literal filenames,
     // and auto-capture screenshots (`annotate = "auto"`) whenever html_report is enabled!
@@ -956,6 +1279,16 @@ pub fn run_site_audit(
     } else if low_html_opt == "false" || low_html_opt == "0" || low_html_opt == "none" || low_html_opt == "off" {
         clean_html_opt = ""
         eff_opts.disable_html_report = true
+    }
+    if eff_opts.diff_only {
+        eff_opts.disable_html_report = true
+        eff_opts.annotate_path = ""
+    }
+    let visual = VisualOpts {
+        baseline_dir: eff_opts.visual_baseline_dir.clone(),
+        save_dir: eff_opts.save_baseline_dir.clone(),
+        threshold_pct: eff_opts.diff_threshold_pct,
+        crop_dir: run_dir.clone(),
     }
     if !eff_opts.disable_html_report && eff_opts.annotate_path.trim().is_empty() {
         eff_opts.annotate_path = "auto"
@@ -1002,6 +1335,18 @@ pub fn run_site_audit(
     let completed_pages_preview: Vec<AuditPageResult> = Vec.new()
     let seen_slugs: Map<str, u64> = Map.new()
     let total_pages = urls.len()
+    let ap = AuditProgress {
+        state_dir: eff_opts.state_dir.clone(),
+        daemon_pid: eff_opts.daemon_pid,
+        run_id: run_id.clone(),
+        run_dir: run_dir.clone(),
+        started_ms,
+        total_pages,
+        vp_names: vp_names.clone(),
+        has_baseline,
+        baseline_sigs: baseline_sigs.clone(),
+        include_raw_bugs: eff_opts.include_raw_bugs,
+    }
 
     update_job_and_busy_progress(
         eff_opts.state_dir,
@@ -1033,7 +1378,7 @@ pub fn run_site_audit(
         // On `--resume`, reuse previously completed non-failed pages without re-navigating!
         if is_resume {
             if load_page_snapshot(run_dir, p_idx) is .Some(prev_snap) {
-                if prev_snap.completed && !prev_snap.failed && prev_snap.page_result.network_error.is_empty() {
+                if prev_snap.completed && !prev_snap.failed && prev_snap.page_result.network_error.is_empty() && visual_snapshot_reusable(prev_snap.visual_items, visual) {
                     seen_slugs.insert(slug, prev_sc + 1u64)
                     completed_pages_preview.push(prev_snap.page_result.clone())
                     snaps.push(move prev_snap)
@@ -1075,50 +1420,15 @@ pub fn run_site_audit(
                 w: 0.0,
                 h: 0.0,
             }
-            let pr = AuditPageResult {
-                url: clean_network_url(u),
-                ok: false,
-                ready: false,
-                status: "network_error",
-                network_error: e.code.clone(),
-                bug_count: 1u64,
-                unique_bug_count: 1u64,
-                page_load_ms: 0u64,
-                content_ready_ms: 0u64,
-                settle_ms_used: 0u64,
-                settle_capped: false,
-                slowest_request_ms: 0u64,
-                slow_requests: Vec.new(),
-                run_timings: .None,
-                viewport_results: Vec.new(),
-                annotated_files: Vec.new(),
-                clean_files: Vec.new(),
-            }
-            let fsnap = AuditPageSnapshot {
-                index: p_idx,
-                url: clean_network_url(u),
-                completed: false,
-                failed: true,
-                page_result: pr.clone(),
-                bugs: [fail_bug],
-                slow_requests: Vec.new(),
-                annotated_files: Vec.new(),
-                clean_files: Vec.new(),
-                ignored_count: 0u64,
-            }
+            let fsnap = unchecked_page_snapshot(p_idx, u, "network_error", e.code, PageTimings { load_ms: 0u64, ready_ms: 0u64, settle_ms: 0u64 }, [fail_bug])
             save_page_snapshot(run_dir, fsnap)
-            completed_pages_preview.push(pr)
+            completed_pages_preview.push(fsnap.page_result.clone())
             snaps.push(move fsnap)
             p_idx = p_idx + 1u64
-            let partial_rep = build_audit_report_from_snapshots(
-                run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
-            )
-            write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
-            update_job_and_busy_progress(
-                eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
-            )
+            persist_audit_progress(ap, snaps, completed_pages_preview, timer.elapsed_ms())
             continue
         }
+        let nav_t = PageTimings { load_ms: sess.last_page_load_ms, ready_ms: sess.last_content_ready_ms, settle_ms: sess.last_settle_ms_used }
 
         // Login-redirect tripwire:
         // 1. Exempt token-gated/onboarding routes (/invite, /reset-password, /verify, /logout, /login, etc.) -> status="redirected", NEVER abort!
@@ -1132,48 +1442,12 @@ pub fn run_site_audit(
             let redir_login = is_login_route_path(fin_path)
             if is_exempt {
                 if !is_login_route_path(req_path) && (redir_login || (!fin_path.is_empty() && fin_path != req_path)) {
-                    let pr = AuditPageResult {
-                        url: clean_network_url(u),
-                        ok: true,
-                        ready: true,
-                        status: "redirected",
-                        network_error: "",
-                        bug_count: 0u64,
-                        unique_bug_count: 0u64,
-                        page_load_ms: sess.last_page_load_ms,
-                        content_ready_ms: sess.last_content_ready_ms,
-                        settle_ms_used: sess.last_settle_ms_used,
-                        settle_capped: false,
-                        slowest_request_ms: 0u64,
-                        slow_requests: Vec.new(),
-                        run_timings: .None,
-                        viewport_results: Vec.new(),
-                        annotated_files: Vec.new(),
-                        clean_files: Vec.new(),
-                    }
-                    let rsnap = AuditPageSnapshot {
-                        index: p_idx,
-                        url: clean_network_url(u),
-                        completed: true,
-                        failed: false,
-                        page_result: pr.clone(),
-                        bugs: Vec.new(),
-                        slow_requests: Vec.new(),
-                        annotated_files: Vec.new(),
-                        clean_files: Vec.new(),
-                        ignored_count: 0u64,
-                    }
+                    let rsnap = unchecked_page_snapshot(p_idx, u, "redirected", "", nav_t, Vec.new())
                     save_page_snapshot(run_dir, rsnap)
-                    completed_pages_preview.push(pr)
+                    completed_pages_preview.push(rsnap.page_result.clone())
                     snaps.push(move rsnap)
                     p_idx = p_idx + 1u64
-                    let partial_rep = build_audit_report_from_snapshots(
-                        run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
-                    )
-                    write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
-                    update_job_and_busy_progress(
-                        eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
-                    )
+                    persist_audit_progress(ap, snaps, completed_pages_preview, timer.elapsed_ms())
                     continue
                 }
             } else {
@@ -1197,86 +1471,20 @@ pub fn run_site_audit(
                             w: 0.0,
                             h: 0.0,
                         }
-                        let pr = AuditPageResult {
-                            url: clean_network_url(u),
-                            ok: false,
-                            ready: false,
-                            status: "auth_lost",
-                            network_error: "",
-                            bug_count: 1u64,
-                            unique_bug_count: 1u64,
-                            page_load_ms: sess.last_page_load_ms,
-                            content_ready_ms: sess.last_content_ready_ms,
-                            settle_ms_used: sess.last_settle_ms_used,
-                            settle_capped: false,
-                            slowest_request_ms: 0u64,
-                            slow_requests: Vec.new(),
-                            run_timings: .None,
-                            viewport_results: Vec.new(),
-                            annotated_files: Vec.new(),
-                            clean_files: Vec.new(),
-                        }
-                        let asnap = AuditPageSnapshot {
-                            index: p_idx,
-                            url: clean_network_url(u),
-                            completed: false,
-                            failed: true,
-                            page_result: pr.clone(),
-                            bugs: [al_bug],
-                            slow_requests: Vec.new(),
-                            annotated_files: Vec.new(),
-                            clean_files: Vec.new(),
-                            ignored_count: 0u64,
-                        }
+                        let asnap = unchecked_page_snapshot(p_idx, u, "auth_lost", "", nav_t, [al_bug])
                         save_page_snapshot(run_dir, asnap)
-                        completed_pages_preview.push(pr)
+                        completed_pages_preview.push(asnap.page_result.clone())
                         snaps.push(move asnap)
                         p_idx = p_idx + 1u64
                         break
                     } else {
                         // Single isolated non-exempt redirect after earlier authenticated pages passed -> mark redirected & continue!
-                        let pr = AuditPageResult {
-                            url: clean_network_url(u),
-                            ok: true,
-                            ready: true,
-                            status: "redirected",
-                            network_error: "",
-                            bug_count: 0u64,
-                            unique_bug_count: 0u64,
-                            page_load_ms: sess.last_page_load_ms,
-                            content_ready_ms: sess.last_content_ready_ms,
-                            settle_ms_used: sess.last_settle_ms_used,
-                            settle_capped: false,
-                            slowest_request_ms: 0u64,
-                            slow_requests: Vec.new(),
-                            run_timings: .None,
-                            viewport_results: Vec.new(),
-                            annotated_files: Vec.new(),
-                            clean_files: Vec.new(),
-                        }
-                        let rsnap = AuditPageSnapshot {
-                            index: p_idx,
-                            url: clean_network_url(u),
-                            completed: true,
-                            failed: false,
-                            page_result: pr.clone(),
-                            bugs: Vec.new(),
-                            slow_requests: Vec.new(),
-                            annotated_files: Vec.new(),
-                            clean_files: Vec.new(),
-                            ignored_count: 0u64,
-                        }
+                        let rsnap = unchecked_page_snapshot(p_idx, u, "redirected", "", nav_t, Vec.new())
                         save_page_snapshot(run_dir, rsnap)
-                        completed_pages_preview.push(pr)
+                        completed_pages_preview.push(rsnap.page_result.clone())
                         snaps.push(move rsnap)
                         p_idx = p_idx + 1u64
-                        let partial_rep = build_audit_report_from_snapshots(
-                            run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
-                        )
-                        write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
-                        update_job_and_busy_progress(
-                            eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
-                        )
+                        persist_audit_progress(ap, snaps, completed_pages_preview, timer.elapsed_ms())
                         continue
                     }
                 } else {
@@ -1315,6 +1523,8 @@ pub fn run_site_audit(
             }
         }
 
+        let page_visual = visual.clone()
+        page_visual.page_url = u.clone()
         let chk_res = try {
             session_check_multi_viewport_existing(
                 mut client,
@@ -1332,6 +1542,7 @@ pub fn run_site_audit(
                     steps_json: "",
                     always_vp_suffix: true,
                     save_jpeg_clean: false,
+                    visual: page_visual,
                 },
             )?
         }
@@ -1351,215 +1562,19 @@ pub fn run_site_audit(
             },
         }
 
-        let req_page_path = url_path_only(u)
-        let page_kept_bugs: Vec<Bug> = Vec.new()
-        let page_ignored: u64 = 0u64
-        for b in rep.bugs {
-            if bug_is_ignored(b, ignore_pats) {
-                page_ignored = page_ignored + 1u64
-            } else {
-                // Key every page bug to the audited route path so redirected pages (e.g. / -> /overview)
-                // always match their own summary row & detail card without colliding with other routes!
-                let stamped = b.clone()
-                stamped.page = req_page_path.clone()
-                page_kept_bugs.push(move stamped)
-            }
-        }
-        let compact_vrs: Vec<ViewportCheckResult> = Vec.new()
-        for vr in rep.viewport_results {
-            let cv = vr.clone()
-            cv.annotated_path = ""
-            cv.clean_path = ""
-            compact_vrs.push(move cv)
-        }
-        let page_sum = summarize_bugs(page_kept_bugs)
-        let page_grouped = group_bugs(page_kept_bugs)
-        let page_ready = rep.ready && !rep.settle_capped
-        let page_status = compute_check_status_full(page_ready, rep.settle_capped, rep.network_error, page_sum)
-        let fin_clean = clean_network_url(rep.url)
-        let fin_redirect_url = if !fin_clean.is_empty() && url_path_only(fin_clean) != req_page_path {
-            fin_clean
-        } else {
-            ""
-        }
-        let pr = AuditPageResult {
-            url: clean_network_url(u),
-            final_url: fin_redirect_url,
-            ok: page_status == "pass",
-            ready: page_ready,
-            status: page_status,
-            network_error: rep.network_error.clone(),
-            bug_count: page_kept_bugs.len(),
-            unique_bug_count: page_grouped.len(),
-            page_load_ms: rep.page_load_ms,
-            content_ready_ms: rep.content_ready_ms,
-            settle_ms_used: rep.settle_ms_used,
-            settle_capped: rep.settle_capped,
-            slowest_request_ms: rep.slowest_request_ms,
-            slow_requests: rep.slow_requests.clone(),
-            run_timings: if load_samples.len() > 1u64 { .Some(compute_run_timing_stats(load_samples, ready_samples)) } else { rep.run_timings.clone() },
-            viewport_results: move compact_vrs,
-            annotated_files: Vec.new(),
-            clean_files: Vec.new(),
-        }
-        let snap = AuditPageSnapshot {
-            index: p_idx,
-            url: clean_network_url(u),
-            completed: rep.network_error.is_empty(),
-            failed: !rep.network_error.is_empty(),
-            page_result: pr.clone(),
-            bugs: move page_kept_bugs,
-            slow_requests: rep.slow_requests.clone(),
-            annotated_files: rep.annotated_files.clone(),
-            clean_files: rep.clean_files.clone(),
-            ignored_count: page_ignored,
-        }
         // Persist page-by-page immediately so zero completed pages are ever lost!
+        let snap = checked_page_snapshot(p_idx, u, rep, ignore_pats, load_samples, ready_samples)
         save_page_snapshot(run_dir, snap)
-        completed_pages_preview.push(pr)
+        completed_pages_preview.push(snap.page_result.clone())
         snaps.push(move snap)
         p_idx = p_idx + 1u64
-
-        let partial_rep = build_audit_report_from_snapshots(
-            run_id, run_dir, vp_names, snaps, has_baseline, baseline_sigs, eff_opts.include_raw_bugs, timer.elapsed_ms(), "",
-        )
-        write_json_0600_atomic(std.path.join(run_dir, "report.json"), std.json.encode(partial_rep))
-        update_job_and_busy_progress(
-            eff_opts.state_dir, eff_opts.daemon_pid, run_id, run_dir, started_ms, p_idx, total_pages, "running", "", completed_pages_preview, .None,
-        )
+        persist_audit_progress(ap, snaps, completed_pages_preview, timer.elapsed_ms())
     }
 
-    // Generate razor-sharp WebP thumbnails (1280px q=82 when within budget) via Chrome CDP before closing sess:
-    // - Guaranteed equal per-page budget (`budget_bytes / page_count`, hard cap 880 KB total HTML) so EVERY audited page
-    //   (including page 17/17!) ALWAYS gets its own crisp embedded `data:image/webp;base64,...` screenshot.
-    // - Keeps ALL full-HD sibling PNGs on disk wired via data-full="./slug-vp.png".
-    let thumb_uris: Map<str, str> = Map.new()
-    if !eff_opts.disable_html_report {
-        let total_slides: u64 = 0u64
-        let pages_with_shots: u64 = 0u64
-        let est_groups: u64 = 0u64
-        for sn in snaps {
-            est_groups = est_groups + sn.page_result.unique_bug_count
-            if !sn.annotated_files.is_empty() {
-                pages_with_shots = pages_with_shots + 1u64
-                total_slides = total_slides + sn.annotated_files.len()
-            }
-        }
-        if total_slides > 0u64 && pages_with_shots > 0u64 {
-            // Conservative shell estimate so report.blood's 950 KB hard cap NEVER drops the last page's WebP!
-            let shell_est: u64 = 55000u64 + snaps.len() * 2800u64 + est_groups * 2400u64 + total_slides * 550u64
-            let hard_total_cap: u64 = if eff_opts.portable_html {
-                4000000u64
-            } else if pages_with_shots <= 2u64 && total_slides <= 4u64 {
-                140000u64
-            } else {
-                900000u64
-            }
-            let img_budget: u64 = if hard_total_cap > shell_est {
-                hard_total_cap - shell_est
-            } else {
-                pages_with_shots * 6000u64
-            }
-            let start_w: u64 = 1280u64
-            let start_q: u64 = 82u64
-            let used_bytes: u64 = 0u64
-
-            // Priority Pass 1: Guaranteed equal per-page slot for ONE sharp WebP per page (prefer 1440x900 / desktop, else first).
-            // Earlier pages NEVER exhaust the budget for later pages (every page 1..N is guaranteed its own WebP!).
-            let pages_done_img: u64 = 0u64
-            for sn in snaps {
-                if sn.annotated_files.is_empty() {
-                    continue
-                }
-                let pri_idx: u64 = 0u64
-                let fi: u64 = 0u64
-                while fi < sn.annotated_files.len() {
-                    let alow = ascii_lower(sn.annotated_files[fi])
-                    if alow.contains("-1440x900.") || alow.contains("-desktop.") {
-                        pri_idx = fi
-                        break
-                    }
-                    fi = fi + 1u64
-                }
-                let rem_pages = if pages_with_shots > pages_done_img { pages_with_shots - pages_done_img } else { 1u64 }
-                let rem_budget = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
-                let this_page_cap: u64 = if eff_opts.portable_html {
-                    500000u64
-                } else {
-                    let share = rem_budget / rem_pages
-                    if share > 32u64 { share - 16u64 } else { 4000u64 }
-                }
-                let ap = sn.annotated_files[pri_idx]
-                if !thumb_uris.contains(ap) {
-                    let uri = encode_webp_within_budget_cdp(
-                        mut client,
-                        sess.cdp_session_id,
-                        ap,
-                        start_w,
-                        start_q,
-                        this_page_cap,
-                        eff_opts.portable_html,
-                    )
-                    if !uri.is_empty() {
-                        used_bytes = used_bytes + uri.len()
-                        thumb_uris.insert(ap.clone(), uri)
-                    }
-                }
-                pages_done_img = pages_done_img + 1u64
-            }
-
-            // Priority Pass 2: On small reports (<=4 pages) or portable_html, use remaining headroom for clean & extra viewports!
-            if eff_opts.portable_html || (pages_with_shots <= 4u64 && used_bytes + 16000u64 < img_budget) {
-                for sn in snaps {
-                    if sn.annotated_files.is_empty() || sn.clean_files.is_empty() {
-                        continue
-                    }
-                    let pri_idx: u64 = 0u64
-                    let fi: u64 = 0u64
-                    while fi < sn.annotated_files.len() {
-                        let alow = ascii_lower(sn.annotated_files[fi])
-                        if alow.contains("-1440x900.") || alow.contains("-desktop.") {
-                            pri_idx = fi
-                            break
-                        }
-                        fi = fi + 1u64
-                    }
-                    if pri_idx < sn.clean_files.len() {
-                        let cp = sn.clean_files[pri_idx]
-                        let rem_b = if img_budget > used_bytes { img_budget - used_bytes } else { 0u64 }
-                        if !thumb_uris.contains(cp) && (eff_opts.portable_html || rem_b >= 12000u64) {
-                            let uri = encode_webp_within_budget_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, rem_b, eff_opts.portable_html)
-                            if !uri.is_empty() && (eff_opts.portable_html || used_bytes + uri.len() <= img_budget) {
-                                used_bytes = used_bytes + uri.len()
-                                thumb_uris.insert(cp.clone(), uri)
-                            }
-                        }
-                    }
-                }
-                if eff_opts.portable_html {
-                    for sn in snaps {
-                        for ap in sn.annotated_files {
-                            if !thumb_uris.contains(ap) && used_bytes < img_budget {
-                                let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, sess.cdp_session_id, ap, start_w, start_q, true)
-                                if !uri.is_empty() {
-                                    used_bytes = used_bytes + uri.len()
-                                    thumb_uris.insert(ap.clone(), uri)
-                                }
-                            }
-                        }
-                        for cp in sn.clean_files {
-                            if !thumb_uris.contains(cp) && used_bytes < img_budget {
-                                let uri = png_file_to_thumb_webp_data_uri_cdp(mut client, sess.cdp_session_id, cp, start_w, start_q, true)
-                                if !uri.is_empty() {
-                                    used_bytes = used_bytes + uri.len()
-                                    thumb_uris.insert(cp.clone(), uri)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let thumb_uris: Map<str, str> = if eff_opts.disable_html_report {
+        Map.new()
+    } else {
+        build_audit_thumb_uris(mut client, sess.cdp_session_id, snaps, eff_opts.portable_html)
     }
 
     sess.read_only = orig_ro
@@ -1591,6 +1606,20 @@ pub fn run_site_audit(
         timer.elapsed_ms(),
         final_html_path,
     )
+    if visual.enabled() {
+        let items: Vec<VisualItem> = Vec.new()
+        for sn in snaps {
+            for it in sn.visual_items {
+                items.push(it.clone())
+            }
+        }
+        let vis = finalize_visual(mut client, visual, items, final_rep.status, final_rep.unique_bug_count)
+        vis.pages_checked = snaps.len()
+        vis.run_dir = run_dir.clone()
+        vis.elapsed_ms = timer.elapsed_ms()
+        apply_visual_status(mut final_rep.ok, mut final_rep.status, vis)
+        final_rep.visual_diff = .Some(move vis)
+    }
     // Auto-generate compact HTML report in run_dir (and at --html-report if specified); NEVER return a ghost path!
     if !eff_opts.disable_html_report {
         let run_html = std.path.join(run_dir, "report.html")
@@ -1639,7 +1668,7 @@ pub fn start_async_audit_job(
     let started_ms = now_ms()
     let init_html = opts.html_report_path.trim()
     let init_low = ascii_lower(init_html)
-    let eff_disable_html = opts.disable_html_report || init_low == "false" || init_low == "0" || init_low == "none" || init_low == "off"
+    let eff_disable_html = opts.disable_html_report || opts.diff_only || init_low == "false" || init_low == "0" || init_low == "none" || init_low == "off"
     let eff_html_path = if eff_disable_html || init_low == "true" || init_low == "1" || init_low == "auto" || init_html == "__auto__" { "" } else { init_html }
     let eff_annotate = if !eff_disable_html && opts.annotate_path.trim().is_empty() { "auto" } else { opts.annotate_path.clone() }
     let meta = AuditRunMeta {
@@ -1668,6 +1697,10 @@ pub fn start_async_audit_job(
         portable_html: opts.portable_html,
         read_only: opts.read_only,
         require_auth: opts.require_auth || !opts.session_id.is_empty() || !browser_context_id.is_empty(),
+        visual_baseline_dir: opts.visual_baseline_dir.clone(),
+        save_baseline_dir: opts.save_baseline_dir.clone(),
+        diff_only: opts.diff_only,
+        diff_threshold_pct: opts.diff_threshold_pct,
     }
     write_json_0600_atomic(std.path.join(run_dir, "meta.json"), std.json.encode(meta))
 
@@ -1770,6 +1803,10 @@ pub fn run_audit_job_worker(run_dir: str, state_dir: str) -> u8 needs { std.sys.
         portable_html: meta.portable_html,
         read_only: meta.read_only,
         require_auth: meta.require_auth,
+        visual_baseline_dir: meta.visual_baseline_dir.clone(),
+        save_baseline_dir: meta.save_baseline_dir.clone(),
+        diff_only: meta.diff_only,
+        diff_threshold_pct: meta.diff_threshold_pct,
         state_dir: "",
         daemon_pid: 0u32,
     }

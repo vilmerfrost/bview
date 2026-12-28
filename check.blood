@@ -13,6 +13,9 @@ pub struct BrowserSession {
     pub viewport: ViewportSpec,
     pub last_used_ms: u64,
     pub refs: Vec<MapElement>,
+    pub prev_refs: Vec<MapElement> = [],
+    pub last_seen_url: str = "",
+    pub last_target_selector: str = "",
     pub blind_locked: bool,
     pub logged_in: bool,
     pub login_grant: str,
@@ -607,7 +610,7 @@ pub fn session_navigate_settled(
         }
         let load_ms = load_timer.elapsed_ms()
         sess.url = url.clone()
-        sess.refs.clear()
+        retire_refs(mut sess)
         sess.last_page_load_ms = load_ms
         sess.last_content_ready_ms = load_ms
         sess.last_settle_ms_used = 0u64
@@ -633,7 +636,7 @@ pub fn session_navigate_settled(
     let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
     let content_ready_ms = load_timer.elapsed_ms()
     sess.url = url.clone()
-    sess.refs.clear()
+    retire_refs(mut sess)
     sess.last_page_load_ms = page_load_ms
     sess.last_content_ready_ms = content_ready_ms
     sess.last_settle_ms_used = sr.elapsed_ms
@@ -654,6 +657,7 @@ pub fn session_navigate_settled(
         }
         if json_get_str_field(mraw, "url") is .Some(fu) {
             if !fu.is_empty() {
+                sess.last_seen_url = fu.clone()
                 sess.last_final_url = clean_network_url(fu)
             }
         }
@@ -676,10 +680,11 @@ pub fn session_hover(
     mut sess: BrowserSession,
     selector: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    sess.last_target_selector = selector.clone()
     let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); const r = el.getBoundingClientRect(); el.dispatchEvent(new MouseEvent('mouseover', {bubbles:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:false,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2}); })()"
     let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
     if out == "NOT_FOUND" {
-        fail berr("not_found", "element not found for hover: $selector")
+        fail berr("ELEMENT_NOT_FOUND", "element not found for hover: $selector")
     }
     let mb = std.bytes.Bytes.with_capacity(out.len())
     mb.push_str(out)
@@ -869,7 +874,9 @@ priv fn session_map_opts_settled(
     } else {
         "pass"
     }
+    retire_refs(mut sess)
     sess.refs = move full_elements
+    sess.last_seen_url = json_get_str_field(raw_json, "url") ?? sess.last_seen_url.clone()
     sess.last_used_ms = now_ms()
     report
 }
@@ -924,6 +931,7 @@ pub struct CheckOpts {
     pub is_resize_sweep: bool = false,
     pub emit_slow_page: bool = true,
     pub save_jpeg_clean: bool = false,
+    pub visual: VisualOpts = VisualOpts {},
 }
 
 pub fn write_raw_bugs_sidecar(
@@ -977,7 +985,11 @@ pub struct ClickOpts {
     pub ref_id: u64,
     pub by_ref: bool,
     pub read_only_override: bool,
+    pub timeout_ms: u64 = ACTION_EVAL_MS,
 }
+
+// Upper bound for one click/fill script. `--timeout-ms` can only lower it.
+pub const ACTION_EVAL_MS: u64 = 5000u64
 
 pub fn session_check_opts(
     mut client: CdpClient,
@@ -1006,6 +1018,12 @@ pub fn session_check_opts(
         sess.last_stuck_h = sr.stuck_h
     } else {
         client.drain_events(40u64)?
+    }
+
+    // Capture before any probe can move focus or scroll position
+    let visual_items: Vec<VisualItem> = Vec.new()
+    if opts.visual.enabled() {
+        visual_items.push(visual_capture(mut client, mut sess, opts.visual, full_page)?)
     }
 
     let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_GEOM_JS, 8000u64)?
@@ -1258,6 +1276,8 @@ pub fn session_check_opts(
         annotated_path: eff_annot,
         annotated_files: move annot_files,
         clean_files: move clean_files,
+        http_status: main_document_status(client, sess, sess.last_seen_url),
+        visual_items: move visual_items,
     }
     let encoded_len = std.json.encode(report).len()
     let saved_pct: f64 = if raw_dom_bytes > 0u64 && encoded_len < raw_dom_bytes {
@@ -1337,6 +1357,7 @@ pub struct MultiCheckOpts {
     pub steps_json: str = "",
     pub always_vp_suffix: bool = false,
     pub save_jpeg_clean: bool = false,
+    pub visual: VisualOpts = VisualOpts {},
 }
 
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
@@ -1361,6 +1382,8 @@ pub fn session_check_multi_viewport_existing(
     let all_bugs: Vec<Bug> = Vec.new()
     let vp_names: Vec<str> = Vec.new()
     let vp_results: Vec<ViewportCheckResult> = Vec.new()
+    let visual_items: Vec<VisualItem> = Vec.new()
+    let http_status: i64 = 0i64
     let annot_files: Vec<str> = Vec.new()
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
@@ -1416,6 +1439,7 @@ pub fn session_check_multi_viewport_existing(
             is_resize_sweep: true,
             emit_slow_page: emit_slow,
             save_jpeg_clean: opts.save_jpeg_clean,
+            visual: opts.visual.clone(),
         })?
         if emit_slow {
             for sri in rep.slow_requests {
@@ -1449,6 +1473,12 @@ pub fn session_check_multi_viewport_existing(
         }
         for vr in rep.viewport_results {
             vp_results.push(vr.clone())
+        }
+        for vi in rep.visual_items {
+            visual_items.push(vi.clone())
+        }
+        if http_status == 0i64 || is_auth_status(rep.http_status) {
+            http_status = rep.http_status
         }
         for af in rep.annotated_files {
             annot_files.push(af.clone())
@@ -1505,6 +1535,8 @@ pub fn session_check_multi_viewport_existing(
         annotated_path: first_annot,
         annotated_files: move annot_files,
         clean_files: move clean_files,
+        http_status,
+        visual_items: move visual_items,
     }
     let encoded_len = std.json.encode(merged).len()
     let saved_pct: f64 = if max_raw_bytes > 0u64 && encoded_len < max_raw_bytes {
@@ -1559,6 +1591,7 @@ priv fn check_single_viewport_isolated(
             detect_placeholders: opts.detect_placeholders,
             flag_ellipsis: opts.flag_ellipsis,
             a11y: opts.a11y,
+            visual: opts.visual.clone(),
         })?
     }
     session_close(mut client, sess)
@@ -1597,6 +1630,8 @@ pub fn run_check_multi_viewport_opts(
     let all_bugs: Vec<Bug> = Vec.new()
     let vp_names: Vec<str> = Vec.new()
     let vp_results: Vec<ViewportCheckResult> = Vec.new()
+    let visual_items: Vec<VisualItem> = Vec.new()
+    let http_status: i64 = 0i64
     let annot_files: Vec<str> = Vec.new()
     let clean_files: Vec<str> = Vec.new()
     let max_raw_bytes: u64 = 0u64
@@ -1630,6 +1665,12 @@ pub fn run_check_multi_viewport_opts(
         }
         for vr in rep.viewport_results {
             vp_results.push(vr.clone())
+        }
+        for vi in rep.visual_items {
+            visual_items.push(vi.clone())
+        }
+        if http_status == 0i64 || is_auth_status(rep.http_status) {
+            http_status = rep.http_status
         }
         for af in rep.annotated_files {
             annot_files.push(af.clone())
@@ -1700,6 +1741,8 @@ pub fn run_check_multi_viewport_opts(
         annotated_path: first_annot,
         annotated_files: move annot_files,
         clean_files: move clean_files,
+        http_status,
+        visual_items: move visual_items,
     }
     let encoded_len = std.json.encode(merged).len()
     let saved_pct: f64 = if max_raw_bytes > 0u64 && encoded_len < max_raw_bytes {
@@ -1764,8 +1807,8 @@ pub fn run_check_multi_viewport(
     run_check_multi_viewport_full(ws_url, url, viewports, timeout_ms, DEFAULT_SETTLE_MS, DEFAULT_WARN_MS, "", false)?
 }
 
-fn resolve_ref(sess: BrowserSession, ref_id: u64) -> Option<MapElement> {
-    for el in sess.refs {
+fn resolve_ref(refs: Vec<MapElement>, ref_id: u64) -> Option<MapElement> {
+    for el in refs {
         if el.ref_id == ref_id {
             return .Some(el.clone())
         }
@@ -1950,21 +1993,120 @@ pub fn is_readonly_click_blocked(info: ClickInspectInfo) -> bool {
     !is_nav && (is_submit || is_destructive_action_label(info.label))
 }
 
-priv fn build_resolve_target_js(
-    by_ref: bool,
-    ref_id: u64,
-    fallback_sel: str,
-    want_tag: str,
-    cx: f64,
-    cy: f64,
-    has_bbox: bool,
-) -> str {
-    if !by_ref {
-        return "function __bvResolve() { return document.querySelector(${json_quote(fallback_sel)}); }"
+// In-page helpers for click and fill. `__bvLabel` mirrors the label rule of `EXTRACT_MAP_JS`.
+const ACTION_HELPERS_JS: str = r#"
+  function __bvLabel(el) {
+    const n = s => (s || '').replace(/\s+/g, ' ').trim();
+    const tag = el.tagName.toLowerCase();
+    const at = k => el.getAttribute(k) || '';
+    const it = at('type').toLowerCase();
+    if (tag === 'input' && it === 'password') return (at('aria-label') || at('placeholder') || at('name') || 'password').trim().slice(0, 60);
+    let f = '';
+    if (el.id) { const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (l) f = n(l.innerText); }
+    let v = n(el.innerText || el.textContent).slice(0, 60) || f.slice(0, 60) || n(at('placeholder')).slice(0, 60) || n(at('aria-label')) || n(at('title'));
+    if (!v && tag === 'input') v = at('name');
+    return v.slice(0, 60);
+  }
+  function __bvCoverOf(el) {
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    if (r.width < 4 || r.height < 4 || cs.pointerEvents === 'none' || parseFloat(cs.opacity) === 0) return null;
+    let layer = null;
+    for (const [fx, fy] of [[.5, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]]) {
+      const hit = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+      const lab = hit.closest('label');
+      if (lab && (lab.control === el || lab.contains(el))) return null;
+      let top = null;
+      for (let c = hit; c && c !== document.body && !c.contains(el); c = c.parentElement) {
+        const p = getComputedStyle(c).position, role = c.getAttribute('role') || '';
+        if (p === 'fixed' || p === 'absolute' || p === 'sticky' || c.tagName === 'DIALOG' || role.endsWith('dialog')) top = c;
+      }
+      if (!top) return null;
+      const t = top.getBoundingClientRect();
+      if (t.width * t.height < 2 * r.width * r.height) return null;
+      layer = layer || top;
     }
-    let ref_attr_sel = "[data-bview-ref=\"e${ref_id}\"]"
-    let hb = if has_bbox { "true" } else { "false" }
-    "function __bvResolve() { const a = document.querySelectorAll(${json_quote(ref_attr_sel)}); if (a.length === 1) return a[0]; const fb = ${json_quote(fallback_sel)}; if (fb) { const b = document.querySelectorAll(fb); if (b.length === 1) return b[0]; } if (${hb}) { const hit = document.elementFromPoint(${cx}, ${cy}); if (hit) { const wt = ${json_quote(want_tag)}; return (wt && hit.closest ? hit.closest(wt) : null) || hit; } } return null; }"
+    return layer;
+  }
+  function __bvName(el) {
+    return el.tagName.toLowerCase() + (el.id ? '#' + el.id : (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : ''));
+  }
+  function __bvOut(s, x) { return JSON.stringify(Object.assign({ s: s, u: location.href, l: '', h: '', by: '' }, x || {})); }
+"#
+
+// Find the target element again. A ref whose stamp is gone may match by its old path or position,
+// but only when the tag and label still agree. Otherwise the ref is stale: acting on whatever now
+// sits in the old place would report success for the wrong element.
+priv fn build_resolve_target_js(by_ref: bool, ref_id: u64, fallback_sel: str, old: Option<MapElement>) -> str {
+    let resolve = if !by_ref {
+        "function __bvResolve() { return document.querySelector(${json_quote(fallback_sel)}); }"
+    } else {
+        let el = old ?? MapElement { ref_id, tag: "", role: "", label: "", selector: "", input_type: "", x: 0.0, y: 0.0, w: 0.0, h: 0.0, disabled: false }
+        let ref_attr_sel = "[data-bview-ref=\"e${ref_id}\"]"
+        let has_bbox = el.w > 0.0 && el.h > 0.0
+        let cx = el.x + el.w / 2.0
+        let cy = el.y + el.h / 2.0
+        // `#id` and `[data-testid]` identify the element itself, so its label may change ("Ready 0" -> "Ready 1")
+        let sel_is_stable = !fallback_sel.contains(">") && (fallback_sel.starts_with("#") || fallback_sel.starts_with("[data-testid="))
+        "function __bvResolve() { const a = document.querySelectorAll(${json_quote(ref_attr_sel)}); if (a.length === 1) return a[0]; const wt = ${json_quote(el.tag)}, wl = ${json_quote(el.label)}; const same = (e, lbl) => !!e && (!wt || e.tagName.toLowerCase() === wt) && (!lbl || __bvLabel(e) === wl); const fb = ${json_quote(fallback_sel)}; if (fb) { const b = document.querySelectorAll(fb); if (b.length === 1 && same(b[0], !${sel_is_stable})) return b[0]; } if (${has_bbox} && wl) { const hit = document.elementFromPoint(${cx}, ${cy}); const c = hit && wt && hit.closest ? hit.closest(wt) : hit; if (same(c, true)) return c; } return null; }"
+    }
+    "${ACTION_HELPERS_JS} ${resolve}"
+}
+
+// Resolve what a click/fill should act on: (display selector, in-page resolver JS)
+priv fn resolve_action_target(mut sess: BrowserSession, selector: str, ref_id: u64, by_ref: bool) -> (str, str) fails { BviewError } {
+    if !by_ref {
+        sess.last_target_selector = selector.clone()
+        return (selector.clone(), build_resolve_target_js(false, 0u64, selector, .None))
+    }
+    match resolve_ref(sess.refs, ref_id) {
+        .Some(el) => {
+            sess.last_target_selector = el.selector.clone()
+            ("[data-bview-ref=\"e${ref_id}\"]", build_resolve_target_js(true, ref_id, el.selector, .Some(el.clone())))
+        },
+        .None => {
+            if resolve_ref(sess.prev_refs, ref_id).is_some() {
+                fail berr("STALE_REF", "ref @e${ref_id} is stale: the page changed after it was mapped")
+            }
+            fail berr("REF_NOT_FOUND", "ref @e${ref_id} not found in session map (run bview map first)")
+        },
+    }
+}
+
+// Run a click/fill script and turn every in-page refusal into a specific error code
+priv fn run_action_js(
+    mut client: CdpClient,
+    sess: BrowserSession,
+    js: str,
+    action: str,
+    target_sel: str,
+    by_ref: bool,
+    timeout_ms: u64,
+) -> ActionOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let budget = if timeout_ms == 0u64 || timeout_ms > ACTION_EVAL_MS { ACTION_EVAL_MS } else { timeout_ms }
+    let raw = try { session_eval_raw(mut client, sess.cdp_session_id, js, budget)? } catch {
+        BviewError { code, message } => fail berr(if code == "cdp_timeout" { "ACTION_TIMEOUT" } else { code }, "${action} on ${target_sel}: ${message}")
+    }
+    let out = match try { std.json.decode<ActionOutcome>(raw)? } {
+        .Ok(o) => move o,
+        .Err(_) => ActionOutcome {},
+    }
+    if out.s == "OK" {
+        return out
+    }
+    if out.s == "DETACHED" {
+        fail berr("DETACHED_ELEMENT", "element left the page during ${action}: ${target_sel}")
+    }
+    if out.s == "OBSCURED" {
+        fail berr("OBSCURED_ELEMENT", "${target_sel} is covered by ${out.by}")
+    }
+    if out.s == "NOT_FILLABLE" {
+        fail berr("ELEMENT_NOT_FOUND", "element is not a text field for ${action}: ${target_sel}")
+    }
+    if by_ref {
+        fail berr("STALE_REF", "ref is stale for ${action}: ${target_sel} no longer exists on the page")
+    }
+    fail berr("ELEMENT_NOT_FOUND", "element not found for ${action}: ${target_sel}")
 }
 
 pub fn session_click_opts(
@@ -1972,34 +2114,9 @@ pub fn session_click_opts(
     mut sess: BrowserSession,
     opts: ClickOpts,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let selector = opts.selector
-    let ref_id = opts.ref_id
-    let by_ref = opts.by_ref
-    let read_only_override = opts.read_only_override
-    let fallback_sel = ""
-    let want_tag = ""
-    let cx = 0.0
-    let cy = 0.0
-    let has_bbox = false
-    let target_sel = if by_ref {
-        match resolve_ref(sess, ref_id) {
-            .Some(el) => {
-                fallback_sel = el.selector.clone()
-                want_tag = el.tag.clone()
-                cx = el.x + el.w / 2.0
-                cy = el.y + el.h / 2.0
-                has_bbox = el.w > 0.0 && el.h > 0.0
-                "[data-bview-ref=\"e${ref_id}\"]"
-            },
-            .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
-        }
-    } else {
-        fallback_sel = selector.clone()
-        selector.clone()
-    }
-    let resolve_fn = build_resolve_target_js(by_ref, ref_id, fallback_sel, want_tag, cx, cy, has_bbox)
+    let (target_sel, resolve_fn) = resolve_action_target(mut sess, opts.selector, opts.ref_id, opts.by_ref)?
 
-    if sess.read_only || read_only_override {
+    if sess.read_only || opts.read_only_override {
         let inspect_js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return JSON.stringify({found:false}); const tag = el.tagName.toLowerCase(); const role = (el.getAttribute('role') || '').toLowerCase(); const href = (el.getAttribute('href') || '').trim(); const hasAriaSel = el.hasAttribute('aria-selected'); const inNav = !!el.closest('nav, aside, [role=\"navigation\"], [role=\"tablist\"], [role=\"menu\"], [role=\"menubar\"], .sidebar, .sidenav'); const itype = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : ''; const visLbl = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').replace(/\\s+/g, ' ').trim(); const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || el.value || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')).replace(/\\s+/g, ' ').trim(); return JSON.stringify({found:true,tag:tag,role:role,href:href,has_aria_selected:hasAriaSel,in_nav:inNav,input_type:itype,label:lbl,visible_label:visLbl}); })()"
         let raw_info = session_eval_raw(mut client, sess.cdp_session_id, inspect_js, 5000u64)?
         let info: ClickInspectInfo = match try { std.json.decode<ClickInspectInfo>(raw_info)? } {
@@ -2007,7 +2124,7 @@ pub fn session_click_opts(
             .Err(_) => ClickInspectInfo { found: false },
         }
         if !info.found {
-            fail berr("not_found", "element not found for click: $target_sel")
+            fail berr(if opts.by_ref { "STALE_REF" } else { "ELEMENT_NOT_FOUND" }, "element not found for click: $target_sel")
         }
         if is_readonly_click_blocked(info) {
             let show_lbl = if !info.visible_label.is_empty() { info.visible_label } else { info.label }
@@ -2018,12 +2135,11 @@ pub fn session_click_opts(
         }
     }
 
-    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return 'NOT_FOUND'; el.scrollIntoView({block:'center',inline:'center'}); el.click(); return 'OK'; })()"
-    let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
-    if out != "OK" {
-        fail berr("not_found", "element not found for click: $target_sel")
-    }
+    let click_ms = now_ms()
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); el.scrollIntoView({block:'center',inline:'center'}); if (!el.isConnected) return __bvOut('DETACHED'); const cov = __bvCoverOf(el); if (cov) { window.__bvCover = cov; return __bvOut('OBSCURED', {by: __bvName(cov)}); } const lk = el.closest('a[href]'); const res = __bvOut('OK', {l: __bvLabel(el), h: lk ? lk.href : ''}); el.click(); return res; })()"
+    let out = run_action_js(mut client, sess, js, "click", target_sel, opts.by_ref, opts.timeout_ms)?
     client.drain_events(40u64)?
+    detect_click_auth_redirect(mut client, mut sess, out, click_ms)?
     sess.last_used_ms = now_ms()
     target_sel
 }
@@ -2043,6 +2159,20 @@ pub fn session_click(
     })?
 }
 
+pub fn session_fill_opts(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    opts: ClickOpts,
+    value: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let (target_sel, resolve_fn) = resolve_action_target(mut sess, opts.selector, opts.ref_id, opts.by_ref)?
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return __bvOut('NOT_FILLABLE'); el.focus(); if (!el.isConnected) return __bvOut('DETACHED'); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return __bvOut('OK'); })()"
+    let _ = run_action_js(mut client, sess, js, "fill", target_sel, opts.by_ref, opts.timeout_ms)?
+    client.drain_events(30u64)?
+    sess.last_used_ms = now_ms()
+    target_sel
+}
+
 pub fn session_fill(
     mut client: CdpClient,
     mut sess: BrowserSession,
@@ -2051,36 +2181,7 @@ pub fn session_fill(
     by_ref: bool,
     value: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let fallback_sel = ""
-    let want_tag = ""
-    let cx = 0.0
-    let cy = 0.0
-    let has_bbox = false
-    let target_sel = if by_ref {
-        match resolve_ref(sess, ref_id) {
-            .Some(el) => {
-                fallback_sel = el.selector.clone()
-                want_tag = el.tag.clone()
-                cx = el.x + el.w / 2.0
-                cy = el.y + el.h / 2.0
-                has_bbox = el.w > 0.0 && el.h > 0.0
-                "[data-bview-ref=\"e${ref_id}\"]"
-            },
-            .None => fail berr("ref_not_found", "ref ${ref_id} not found in session map (run bview map first)"),
-        }
-    } else {
-        fallback_sel = selector.clone()
-        selector.clone()
-    }
-    let resolve_fn = build_resolve_target_js(by_ref, ref_id, fallback_sel, want_tag, cx, cy, has_bbox)
-    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return 'NOT_FOUND'; el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return 'OK'; })()"
-    let out = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
-    if out != "OK" {
-        fail berr("not_found", "element not found for fill: $target_sel")
-    }
-    client.drain_events(30u64)?
-    sess.last_used_ms = now_ms()
-    target_sel
+    session_fill_opts(mut client, mut sess, ClickOpts { selector: selector.clone(), ref_id, by_ref, read_only_override: false }, value)?
 }
 
 pub fn session_type(

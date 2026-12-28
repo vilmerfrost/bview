@@ -12,8 +12,10 @@
 | `geometry.blood` | Compact interactive DOM extractor (`EXTRACT_MAP_JS`), raw geometry probe (`EXTRACT_GEOM_JS`), stable integer ref map builder, and pure-Blood deterministic bug classifier (`classify_geometry_bugs`) implementing exact 2D AABB overlap math and zero-FP exemptions. |
 | `check.blood` | Isolated session lifecycle (`Target.createBrowserContext`, `Target.createTarget`, `Target.attachToTarget(flatten=true)`, `Emulation.setDeviceMetricsOverride`), parallel multi-viewport runner (`std.tasks.par_map`), and interactive actions (`click`, `fill`, `type`, `press`, `wait`, `eval`, `screenshot`). |
 | `daemon.blood` | Lightweight detached background daemon (`bview __daemon`, ~2.8 MB RSS) owning one shared headless Chrome process, mapping logical `session_id`s to isolated CDP contexts, caching per-session `ref -> selector` tables, and auto-reaping idle contexts after TTL (`BVIEW_SESSION_TTL_SEC`, default `300s`). |
-| `mcp.blood` | Dedicated newline-delimited stdio JSON-RPC 2.0 MCP server (`bview mcp`) exposing 11 tools (`bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`). |
-| `torture.blood` | Built-in loopback HTTP/1.1 fixture server and 6-case real headless Chrome verification suite (`bview torture-check --all`). |
+| `mcp.blood` | Dedicated newline-delimited stdio JSON-RPC 2.0 MCP server (`bview mcp`) exposing 20 tools with a `tools/list` reply under 6 KB. |
+| `recovery.blood` | Recovery JSON for failed click, fill and check actions: error codes, sign-in detection, ref-preserving re-map and pure-Blood ranking of the top 3 `suggested_refs`. |
+| `visual.blood` | Visual baselines (`--save-baseline`, `--baseline DIR`, `--diff-only`): pure-Blood pixel verdict, exact bounding box, outline and crop. Chrome's WebP encoder writes the one image, in a blank tab so the page's Content-Security-Policy cannot block it. |
+| `torture.blood` | Built-in loopback HTTP/1.1 fixture server and 37-case real headless Chrome verification suite (`bview torture-check --all`). |
 | `main.blood` | CLI parser, human & `--json` output formatters, kill-switch fast-path (`exit 78`), and daemon auto-start dispatch. |
 
 ## Isolation & Concurrency Model

@@ -734,6 +734,27 @@ pub fn CdpClient.in_flight_count(client: CdpClient, sid: str) -> u64 {
     }
 }
 
+// In-flight (document, XHR/fetch) request counts that started at or after `since_ms`
+pub fn CdpClient.pending_since(client: CdpClient, sid: str, since_ms: u64) -> (u64, u64) {
+    let docs: u64 = 0u64
+    let apis: u64 = 0u64
+    if client.buckets.get_view(sid) is .Some(b) {
+        for rid in b.in_flight.keys_view() {
+            if (b.in_flight.lookup(rid) ?? 0u64) < since_ms {
+                continue
+            }
+            if b.pending.get_view(rid) is .Some(p) {
+                if p.resource_type == "Document" {
+                    docs = docs + 1u64
+                } else if p.resource_type == "XHR" || p.resource_type == "Fetch" {
+                    apis = apis + 1u64
+                }
+            }
+        }
+    }
+    (docs, apis)
+}
+
 pub fn CdpClient.last_net_activity_ms(client: CdpClient, sid: str) -> u64 {
     match client.buckets.get_view(sid) {
         .Some(b) => b.last_net_activity_ms,
@@ -1145,6 +1166,9 @@ pub fn CdpClient.call(
         let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
         let msg_opt = ws_recv_text(mut client.ws, rem_ms)?
         let .Some(msg) = msg_opt else {
+            if !client.ws.closed {
+                fail berr("cdp_timeout", "CDP call timed out: $method")
+            }
             fail berr("cdp_closed", "CDP WebSocket closed while waiting for $method")
         }
 

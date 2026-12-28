@@ -49,8 +49,8 @@ bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--cra
 bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [--settle-ms N] [--json]
 bview nav <url> [--session ID] [--read-only] [--settle-ms N] [--json]
 bview map [<url>] [--session ID] [--viewport ...] [--full] [--settle-ms N] [--json]
-bview check [<url>] [--session ID] [--viewports ...] [--steps JSON] [--runs N] [--a11y] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--json]
-bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline PATH] [--ignore PATH] [--json]
+bview check [<url>] [--session ID] [--viewports ...] [--steps JSON] [--runs N] [--a11y] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
+bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
 bview audit-status <job_id|run_dir> [--json]
 bview audit-cancel <job_id|run_dir> [--json]
 
@@ -72,8 +72,8 @@ bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]
 
 # Live background visual QA watcher & interactive actions
 bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]
-bview click <selector> | --ref <N> [--session ID] [--read-only] [--json]
-bview fill (<selector> | --ref <N>) <value> [--session ID] [--json]
+bview click <selector|@eN> | --ref <N> [--session ID] [--read-only] [--timeout-ms N] [--json]
+bview fill (<selector|@eN> | --ref <N>) <value> [--session ID] [--timeout-ms N] [--json]
 bview type <text> [--session ID] [--json]
 bview press <key> [--session ID] [--json]
 bview wait [<selector-or-ms>] [--text STR] [--gone-text STR] [--gone-selector CSS] [--url-contains STR] [--session ID] [--timeout-ms N] [--json]
@@ -84,23 +84,60 @@ bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--sett
 bview sessions [--json]
 bview close <session_id> [--json]
 
-# Dedicated stdio JSON-RPC 2.0 MCP server (20 tools, compact tools/list under 5.8 KB for a one-digit request ID) & adversarial self-test suite
+# Dedicated stdio JSON-RPC 2.0 MCP server (20 tools, compact tools/list under 6 KB for a one-digit request ID) & adversarial self-test suite
 bview mcp
 bview torture-check --all [--json]
 ```
 
+## Failed actions tell the agent how to recover
+
+A failed `click`, `fill` or `check` returns why it failed, where the page is now, and up to 3 live refs that best match the lost target. The CLI (`--json`) and MCP return the same JSON:
+
+```json
+{"ok":false,"status":"tool_error","error_code":"STALE_REF","code":"STALE_REF","error":"ref is stale for click: ...","current_url":"http://127.0.0.1:5173/settings","auth_redirected":false,"suggested_refs":[{"ref":"@e12","role":"button","name":"Save changes","text":"Save changes","score":80}]}
+```
+
+| `error_code` | Meaning |
+|---|---|
+| `STALE_REF` / `REF_NOT_FOUND` | The mapped element is gone / that ref was never mapped |
+| `ELEMENT_NOT_FOUND` | The CSS selector matches nothing usable |
+| `DETACHED_ELEMENT` / `OBSCURED_ELEMENT` | The element left the page during the action / a dialog or overlay covers it (click only) |
+| `ACTION_TIMEOUT` | The page did not answer in time (5 s at most; `--timeout-ms` can lower it for click and fill) |
+| `AUTH_REDIRECT` | The page moved to a sign-in URL (`/login`, `/signin`, `/auth`, `/oauth`, `/sso`) or answered HTTP 401/403 |
+
+- **Use a suggestion directly:** `bview click @e12`, or `"ref": "@e12"` over MCP. Refs you already hold keep their target, because recovery numbers new elements after the highest known ref.
+- **`score`** (0–100) rates role, label words and distance. A low score is only a nearby control, so read the name first. Unrelated irreversible controls (`Delete`, `Pay`, `Publish`...) are never suggested.
+- **A ref never falls through to a different element.** If the page re-rendered, the old position only counts when tag and label still match.
+- **Expected sign-ins are not errors:** clicking "Sign in", checking `/login` itself, or opening `/` while signed out.
+- A `check` without `--session` has no live refs, so its `suggested_refs` is empty.
+
+## Visual baselines without image tokens
+
+```sh
+bview audit /,/settings --base-url http://127.0.0.1:5173 --viewports desktop,iphone15 --save-baseline .bview/baseline
+bview audit /,/settings --base-url http://127.0.0.1:5173 --viewports desktop,iphone15 --baseline .bview/baseline --diff-only --json
+```
+
+- **Clean match:** a report under 2 KB with `"baseline_status":"clean"`, `"images_emitted":0` and `"diff_pct":0.0`. No image is embedded or written to disk.
+- **Regression:** `"baseline_status":"regressed"`, the exact `diff_bbox` in CSS px, `diff_pct`, and one WebP crop (at most 60 KB) at `diff_image_path`. Several regressions still give one image, of the worst one; `regressions[]` lists up to 5.
+- **Exit code:** `0` only when every compared page is clean and ready. A page without a saved baseline reports `baseline_missing` and fails.
+- **Threshold:** by default a page regresses above 0.5% changed pixels, or when one region has 64 or more changed pixels (a recoloured button is far below 0.5% of a screenshot). `--diff-threshold PCT` replaces both rules with a plain percentage. Channel differences up to 10 of 255 count as equal.
+- **Files:** one `0600` PNG per path + query, viewport and `--full-page` mode, with password fields masked. The host and port are not part of the name.
+- Without `--diff-only`, the normal report gains a `visual_diff` object. `audit --baseline report.json` keeps its older meaning: list only new bugs.
+- `--diff-only` cannot be combined with `--annotate`, `--html-report` or `--portable-html`.
+
 ## Measured numbers
 
-Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.5 MB` / `4,727,698 B` native binary):
+Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.7 MB` / `4,976,034 B` native binary):
 
 - **Razor-sharp WebP zoomable sandbox-ready `report.html` (hard `< 880 KB` cap, guaranteed per-page slot):** **`263,190 B` (`257.0 KB`)** for a **17-page × 2-viewport** audit (valid `data:image/webp;base64,` embedded for **ALL `17/17` pages** including page 17 `/products/97000050758`!), **`273,537 B` (`267.1 KB`)** for a **16-page × 4-viewport** audit (`64` full-HD sibling PNG pairs + `16` crisp `1280 px` `q=82` WebPs!), and **`74.6 KB`–`87.0 KB`** for 2-page × 2-viewport reports — with `flex-shrink: 0` working `150%`/`200%`/`300%` lightbox zoom (`1312 px → 3840 px` verified live in Chrome) + drag-to-pan, sandboxed preview notice (`"Full-HD PNGs & all viewports available when opened in browser"`), `page_index`-keyed redirect card matching (`/` → `/overview` table & card always agree), opportunistic full-HD sibling PNG upgrade (`data-full`), plain-English issue titles, collapsed `<details>` technical selectors, 1-click `"Copy fix for agent"`, wrapped viewport tags, empty-filter card hiding, and Light/Dark toggle
-- **Bulletproof `ref` clicks & settle-aware `bview map`:** `bview_map` stamps every mapped DOM element with a unique `data-bview-ref="eN"` attribute, stores full unique `:nth-child` paths + bounding-box centers (zero wrong-row clicks on identical-class rows!), and runs `wait_for_page_settle` honoring `settle_ms` before snapshotting (honestly reporting `ready: false, settle_capped: true` when capped)
+- **Bulletproof `ref` clicks & settle-aware `bview map`:** `bview_map` stamps every mapped DOM element with a unique `data-bview-ref="eN"` attribute, stores full unique `:nth-child` paths + bounding-box centers that only match again with the same tag and label (zero wrong-row clicks on identical-class rows!), and runs `wait_for_page_settle` honoring `settle_ms` before snapshotting (honestly reporting `ready: false, settle_capped: true` when capped)
 - **Instant codebase UI+API route discovery (`bview discover`):** **`0–2 ms`** (`< 5 ms`) across Vue Router + React Router + Next.js + FastAPI/Flask (`APIRouter`/`Blueprint`/`include_router` `/api` prefix resolution) + custom Python `@ui_route`/`@api_route` + Azure Functions (`host.json` `extensions.http.routePrefix`, defaulting to `"/api"`), rejecting bogus HTTP method routes (`"/GET"`) and JS/TS template interpolations (`${...}` / `$:`) while skipping `*.test.*`/`*.spec.*`/`test_*.py`
 - **Honest total JSON token/byte compression:** `69,273 B` SPA DOM → `835 B` region-grouped `bview map` JSON (`-98.79%`), `1,039 B` `bview check` JSON (`-98.50%`)
 - **50-user HTTP/1.1 Keep-Alive load test:** **`24,986–36,182 req/s`**, `p50=0.96–1.40 ms`, `p95=1.16–2.45 ms`, `p99=1.31–3.35 ms`, **`13.1 MB` RSS**; Keep-Alive reused `4` TCP connections for `618` requests across 2 URLs; distinct `active_req_per_sec` vs `wall_req_per_sec` on slow tails + 9 extended latency histogram buckets (`<=50ms`..`>10s`)
 - **Async auth audits, token-gated routes, cancellation & lifecycle cleanup:** `--async` preserves authenticated `session_id` via shared CDP browser context, exempts token-gated routes (`/invite`, `/reset-password`, `/verify`, `/logout`, etc.) as `status: "redirected"` without aborting, trips `status: "auth_lost"` on first non-exempt failure or 2 consecutive non-exempt login redirects, `bview audit-cancel` stops active jobs in `59 ms`, `bview_login` accepts `url` directly, and `bview doctor --cleanup` stops idle `0`-session daemons (`daemon=false, chrome_procs=0`) while skipping busy daemons (`skipped_busy: true`)
 - **Signal precision & expanded read-only guard:** `0` false alarms on `23.98 px` rounded targets, `>= 2 px` focus clearance, negative `z-index` `::before`/`::after` ink-stamp `<mark>` backgrounds, shared category badges (`"Remote & Fleet"`) on sibling cards with distinct `<h3>` titles, stacked vertical `<li>`/`<div>`/`<tr>` list rows with parent 1px borders, open `role="listbox"` dropdowns, uniform CSS grids, and bordered switch rows; catches live `.focus()` cut-off focus rings, standalone buttons touching adjacent cards at `1280 px+`, and below-fold (`y >= 1900 px`) `3×` nested `<span class="badge">Untagged</span>` or `<button>` thumbnail cards (`DUPLICATE_ITEM_LABEL`)
-- **Adversarial torture suite:** **`36/36 PASS`** (`111,356 ms`), `0` leftover Chrome processes
+- **Adversarial torture suite:** **`37/37 PASS`** (`113,811 ms`), `0` leftover Chrome processes
 
 See [DESIGN.md](DESIGN.md), [BENCHMARKS.md](BENCHMARKS.md), and [STATUS.md](STATUS.md) for architecture and full measurements.
 

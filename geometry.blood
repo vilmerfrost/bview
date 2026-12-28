@@ -18,6 +18,7 @@ pub struct RawMapItem {
     pub w: f64,
     pub h: f64,
     pub disabled: bool,
+    pub ref_id: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -189,7 +190,10 @@ pub struct GeomSnapshot {
 
 // Single fast JS probe for `bview map`: extracts ONLY visible interactive/semantic elements.
 // Never reads `.value` of `input[type=password]`.
+// `keepRefsUpTo = 0` renumbers the page from e1. Failure recovery sets it to the highest known ref:
+// elements then keep the ref they carry, and new elements continue after it.
 pub const EXTRACT_MAP_JS: str = r#"(() => {
+  const keepRefsUpTo = 0;
   const rawVw = window.innerWidth || 0;
   const scrW = (window.screen && window.screen.width > 0) ? window.screen.width : rawVw;
   const vw = (rawVw > 0 && scrW > 0) ? Math.min(rawVw, scrW) : (rawVw || scrW);
@@ -296,7 +300,10 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     }
     return 'main';
   }
+  const kept = new Map();
   for (const old of document.querySelectorAll('[data-bview-ref]')) {
+    const n = parseInt((old.getAttribute('data-bview-ref') || '').slice(1), 10) || 0;
+    if (n > 0 && n <= keepRefsUpTo && !kept.has(n)) { kept.set(n, old); continue; }
     old.removeAttribute('data-bview-ref');
   }
   const sel = 'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="switch"],[role="alert"],h1,h2,h3,[data-error],[aria-invalid="true"]';
@@ -332,9 +339,13 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
   }
   entries.sort((a, b) => (Math.abs(a.data.y - b.data.y) > 4 ? a.data.y - b.data.y : a.data.x - b.data.x));
   const items = [];
-  for (let i = 0; i < entries.length; i++) {
-    entries[i].el.setAttribute('data-bview-ref', 'e' + (i + 1));
-    items.push(entries[i].data);
+  let nextRef = keepRefsUpTo;
+  for (const en of entries) {
+    const has = en.el.getAttribute('data-bview-ref');
+    const id = has ? parseInt(has.slice(1), 10) : ++nextRef;
+    if (!has) en.el.setAttribute('data-bview-ref', 'e' + id);
+    en.data.ref_id = id;
+    items.push(en.data);
   }
   return JSON.stringify({ url: location.href, raw_dom_bytes: rawBytes, items: items });
 })()"#
@@ -1484,7 +1495,7 @@ pub fn build_map_report_opts(
         let clean_href = clean_network_url(it.href)
         let reg = if it.r#region.is_empty() { "main" } else { it.r#region.clone() }
         let elem = MapElement {
-            ref_id: ref_num,
+            ref_id: if it.ref_id > 0u64 { it.ref_id } else { ref_num },
             tag: it.tag.clone(),
             role: it.role.clone(),
             label: clean_label,

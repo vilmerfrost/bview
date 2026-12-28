@@ -1,0 +1,584 @@
+namespace bview
+
+// Visual baselines: `--save-baseline <dir>`, then `--baseline <dir> [--diff-only]`.
+// Clean match: zero image bytes. Regression: ONE cropped WebP (<= 60 KB) around the changed pixels.
+// PNG decode, pixel diff, bounding box and crop are pure Blood. Chrome's own encoder writes the
+// WebP, through the same CDP path as the HTML report thumbnails.
+
+// Per-channel delta that still counts as equal (anti-aliasing noise)
+pub const VISUAL_CHANNEL_TOLERANCE: u64 = 10u64
+// Default tolerated share of changed pixels, in percent
+pub const DEFAULT_DIFF_THRESHOLD_PCT: f64 = 0.5
+// With the default threshold, one region this dense is still a regression: a recoloured button
+// is far below 0.5% of a desktop screenshot.
+pub const LOCAL_CHANGE_PIXELS: u64 = 64u64
+pub const DIFF_CROP_PAD_CSS_PX: u64 = 20u64
+pub const MAX_DIFF_WEBP_BYTES: u64 = 60000u64
+
+pub struct VisualOpts {
+    pub baseline_dir: str = "",
+    pub save_dir: str = "",
+    pub threshold_pct: f64 = -1.0,
+    // Requested URL, which names the baseline file. Empty means the live page URL.
+    pub page_url: str = "",
+    // Where a diff image goes. Created only when a page regresses.
+    pub crop_dir: str = "",
+}
+
+pub fn VisualOpts.enabled(v: VisualOpts) -> bool {
+    !v.baseline_dir.is_empty() || !v.save_dir.is_empty()
+}
+
+@derive(std.Json, std.Eq, Copy)
+pub struct DiffBox {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+// One page x viewport comparison. `diff_bbox` is in CSS px, like every other bview coordinate.
+@derive(std.Json, std.Eq)
+pub struct VisualItem {
+    pub page: str,
+    pub viewport: str,
+    pub baseline_status: str,
+    pub diff_pct: f64 = 0.0,
+    @std.Json(omit_empty)
+    pub diff_bbox: Option<DiffBox> = .None,
+    @std.Json(omit_empty)
+    pub crop_path: str = "",
+}
+
+@derive(std.Json)
+pub struct VisualDiffReport {
+    pub ok: bool,
+    pub status: str,
+    pub baseline_status: str,
+    pub images_emitted: u64,
+    pub diff_pct: f64,
+    @std.Json(omit_empty)
+    pub diff_bbox: Option<DiffBox> = .None,
+    @std.Json(omit_empty)
+    pub diff_page: str = "",
+    @std.Json(omit_empty)
+    pub diff_viewport: str = "",
+    @std.Json(omit_empty)
+    pub diff_image_path: str = "",
+    pub diff_image_bytes: u64 = 0u64,
+    pub baseline_dir: str,
+    @std.Json(omit_empty)
+    pub url: str = "",
+    pub pages_checked: u64 = 1u64,
+    pub compared: u64 = 0u64,
+    pub clean: u64 = 0u64,
+    pub regressed: u64 = 0u64,
+    pub missing: u64 = 0u64,
+    pub saved: u64 = 0u64,
+    pub skipped: u64 = 0u64,
+    // Ordinary QA result of the same run, so a clean baseline never hides new bugs
+    pub check_status: str = "",
+    pub unique_bug_count: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub regressions: Vec<VisualItem> = [],
+    @std.Json(omit_empty)
+    pub run_dir: str = "",
+    @std.Json(omit_empty)
+    pub note: str = "",
+    pub elapsed_ms: u64 = 0u64,
+}
+
+// Baseline file name: readable slug + hash of path and query, so `/a?tab=1`, `/a?tab=2` and long
+// routes never share a file. The origin is left out: a new dev-server port keeps the baseline.
+pub fn visual_baseline_name(url: str, viewport: str, full_page: bool) -> str {
+    let bare = if try { url.find("#")? } is .Ok(h) { str_slice_copy(url, 0u64, h) } else { url.clone() }
+    let origin = extract_url_origin(bare)
+    let rest = str_slice_copy(bare, origin.len(), bare.len())
+    let key = if rest.is_empty() { "/" } else { rest }
+    let hb = std.bytes.Bytes.new()
+    hb.push_u32_be(crc32_ieee(std.bytes.of_str(key)))
+    let full = if full_page { "-full" } else { "" }
+    "${route_slug(url)}-${std.enc.hex_str(hb.view_of())}-${viewport}${full}.png"
+}
+
+// Reject flag combinations that cannot give one clear answer. Empty means valid.
+priv fn visual_args_error(baseline: str, save: str, diff_only: bool, threshold_pct: f64, wants_images: bool, is_resume: bool) -> str {
+    if !baseline.is_empty() && !save.is_empty() {
+        return "use --baseline or --save-baseline, not both"
+    }
+    if diff_only && baseline.is_empty() && save.is_empty() && !is_resume {
+        return "--diff-only needs --baseline <dir> (create one with --save-baseline <dir>)"
+    }
+    if diff_only && wants_images {
+        return "--diff-only emits no screenshots or HTML report; drop --annotate, --html-report and --portable-html"
+    }
+    if threshold_pct > 100.0 || (threshold_pct < 0.0 && threshold_pct != -1.0) {
+        return "--diff-threshold must be a percentage from 0 to 100"
+    }
+    ""
+}
+
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+// The daemon has its own working directory, so clients send absolute baseline paths
+pub fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.starts_with("/") {
+        return path.clone()
+    }
+    match try { std.sys.Fs.resolve(".")? } {
+        .Ok(cwd) => std.path.normalize(std.path.join(cwd, path)),
+        .Err(_) => path.clone(),
+    }
+}
+
+fn write_file_0600(path: str, move data: Vec<u8>, code: str) needs { std.sys.Fs } fails { BviewError } {
+    try {
+        std.sys.Fs.write_atomic(path, data.view_of())?
+    } catch {
+        e => fail berr(code, "failed to write '${path}': ${e.path}")
+    }
+    set_file_0600_quiet(path)
+}
+
+pub fn crop_image(img: RgbaImage, x0: u64, y0: u64, w: u64, h: u64) -> RgbaImage {
+    let iw = img.width.to_u64()
+    let ih = img.height.to_u64()
+    let cx = if x0 < iw { x0 } else { iw }
+    let cy = if y0 < ih { y0 } else { ih }
+    let cw = if cx + w > iw { iw - cx } else { w }
+    let ch = if cy + h > ih { ih - cy } else { h }
+    let px = std.bytes.Bytes.with_capacity(cw * ch * 4u64)
+    let src = img.pixels.view_of()
+    let y: u64 = 0u64
+    while y < ch {
+        let at = ((cy + y) * iw + cx) * 4u64
+        px.push_bytes(src[at..at + cw * 4u64])
+        y = y + 1u64
+    }
+    RgbaImage { width: cw.to_u32(), height: ch.to_u32(), pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+// Extend an image with white to at least w x h. Content that vanished then shows as empty space.
+fn fit_canvas(img: RgbaImage, w: u64, h: u64) -> RgbaImage {
+    let iw = img.width.to_u64()
+    let ih = img.height.to_u64()
+    if iw >= w && ih >= h {
+        return RgbaImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    }
+    let px = std.bytes.Bytes.with_capacity(w * h * 4u64)
+    let src = img.pixels.view_of()
+    let cw = if iw < w { iw } else { w }
+    let y: u64 = 0u64
+    while y < h {
+        let filled: u64 = 0u64
+        if y < ih {
+            px.push_bytes(src[y * iw * 4u64..(y * iw + cw) * 4u64])
+            filled = cw
+        }
+        while filled < w {
+            px.push_u32_le(0xFFFFFFFFu32)
+            filled = filled + 1u64
+        }
+        y = y + 1u64
+    }
+    RgbaImage { width: w.to_u32(), height: h.to_u32(), pixels: std.bytes.Bytes.into_vec(move px) }
+}
+
+@derive(Copy)
+struct PixelVerdict {
+    regressed: bool,
+    diff_pct: f64,
+    // Exact bounding box in image pixels
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+}
+
+fn judge_pixels(rep: DiffReport, threshold_pct: f64) -> PixelVerdict {
+    let x0: u64 = 0xFFFFFFFFu64
+    let y0: u64 = 0xFFFFFFFFu64
+    let x1: u64 = 0u64
+    let y1: u64 = 0u64
+    let densest: u64 = 0u64
+    for r in rep.regions {
+        let rx = r.x.to_u64()
+        let ry = r.y.to_u64()
+        if rx < x0 { x0 = rx }
+        if ry < y0 { y0 = ry }
+        if rx + r.w.to_u64() > x1 { x1 = rx + r.w.to_u64() }
+        if ry + r.h.to_u64() > y1 { y1 = ry + r.h.to_u64() }
+        if r.diff_pixels > densest { densest = r.diff_pixels }
+    }
+    let regressed = if rep.diff_pixels == 0u64 {
+        false
+    } else if threshold_pct >= 0.0 {
+        rep.diff_pct > threshold_pct
+    } else {
+        rep.diff_pct > DEFAULT_DIFF_THRESHOLD_PCT || densest >= LOCAL_CHANGE_PIXELS
+    }
+    if x1 == 0u64 {
+        return PixelVerdict { regressed, diff_pct: rep.diff_pct, x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+    }
+    PixelVerdict { regressed, diff_pct: rep.diff_pct, x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+// Image px -> CSS px, rounded outward so the box always covers the change
+fn css_box(v: PixelVerdict, scale: u64) -> DiffBox {
+    let x = v.x / scale
+    let y = v.y / scale
+    DiffBox {
+        x,
+        y,
+        w: (v.x + v.w + scale - 1u64) / scale - x,
+        h: (v.y + v.h + scale - 1u64) / scale - y,
+    }
+}
+
+// Compare a capture with its baseline. A regression also returns the highlighted crop as PNG.
+fn compare_png(
+    base_png: Vec<u8>,
+    cur_png: Vec<u8>,
+    threshold_pct: f64,
+    css_width: u64,
+) -> (PixelVerdict, DiffBox, Vec<u8>) needs { std.sys.Clock } fails { BviewError } {
+    let same = PixelVerdict { regressed: false, diff_pct: 0.0, x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+    let no_box = DiffBox { x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+    if base_png == cur_png {
+        return (move same, no_box, Vec.new())
+    }
+    let base = png_decode(base_png.view_of())?
+    let cur = png_decode(cur_png.view_of())?
+    let (rep, _) = diff_images(base, cur, "baseline", "current", VISUAL_CHANNEL_TOLERANCE, false, "")
+    let v = judge_pixels(rep, threshold_pct)
+    if !v.regressed {
+        return (move v, no_box, Vec.new())
+    }
+    let raw_scale = if css_width > 0u64 { cur.width.to_u64() / css_width } else { 1u64 }
+    let scale = if raw_scale == 0u64 { 1u64 } else { raw_scale }
+    // Outline the changes on the page as it looks now. The changed pixels keep their real colours.
+    let marked = fit_canvas(cur, rep.width.to_u64(), rep.height.to_u64())
+    for r in rep.regions {
+        draw_crimson_rect(mut marked, r.x.to_i64(), r.y.to_i64(), r.w.to_i64(), r.h.to_i64(), 2i64)
+    }
+    let pad = DIFF_CROP_PAD_CSS_PX * scale
+    let cx = if v.x > pad { v.x - pad } else { 0u64 }
+    let cy = if v.y > pad { v.y - pad } else { 0u64 }
+    let crop = crop_image(marked, cx, cy, v.x + v.w + pad - cx, v.y + v.h + pad - cy)
+    let png = png_encode(crop)?
+    let bbox = css_box(v, scale)
+    (move v, bbox, move png)
+}
+
+// Capture the settled page, then save it as baseline or compare it with the saved one
+pub fn visual_capture(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    vis: VisualOpts,
+    full_page: bool,
+) -> VisualItem needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let page_url = if vis.page_url.is_empty() { session_live_url(mut client, sess, false) } else { vis.page_url.clone() }
+    let item = VisualItem {
+        page: str_slice_copy(url_path_only(page_url), 0u64, 160u64),
+        viewport: sess.viewport.name.clone(),
+        baseline_status: "not_compared",
+    }
+    // Never save or bless a Chrome error page
+    if !sess.last_network_error.is_empty() {
+        return item
+    }
+    let name = visual_baseline_name(page_url, sess.viewport.name, full_page)
+    let cur_png = session_capture_png_bytes_opts(mut client, mut sess, full_page)?
+    if !vis.save_dir.is_empty() {
+        let path = std.path.join(vis.save_dir, name)
+        ensure_parent_dir(path)?
+        write_file_0600(path, move cur_png, "baseline_write")?
+        item.baseline_status = "saved"
+        return item
+    }
+    let base_path = std.path.join(vis.baseline_dir, name)
+    if !fs_exists_ok(base_path) {
+        item.baseline_status = "missing"
+        return item
+    }
+    let base_png: Vec<u8> = try { std.sys.Fs.read(base_path)? } catch {
+        e => fail berr("baseline_read", "failed to read baseline '${name}': ${e.path}")
+    }
+    let (v, bbox, crop) = compare_png(base_png, cur_png, vis.threshold_pct, sess.viewport.width)?
+    item.diff_pct = v.diff_pct
+    if !v.regressed {
+        item.baseline_status = "clean"
+        return item
+    }
+    item.baseline_status = "regressed"
+    item.diff_bbox = .Some(bbox)
+    // The crop stays a private temp file until finalize_visual picks the ONE image to emit
+    let crop_path = std.path.join(vis.crop_dir, "diff-${name}.crop")
+    ensure_parent_dir(crop_path)?
+    write_file_0600(crop_path, move crop, "diff_write")?
+    item.crop_path = crop_path
+    item
+}
+
+// WebP bytes <= MAX_DIFF_WEBP_BYTES for a crop, or empty. A blank tab does the encoding, because
+// the audited page's Content-Security-Policy may block `data:` images.
+fn encode_diff_webp(
+    mut client: CdpClient,
+    crop_path: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let sess = match try { session_create(mut client, "visual-encode", viewport_desktop())? } {
+        .Ok(s) => move s,
+        .Err(_) => return Vec.new(),
+    }
+    let out: Vec<u8> = Vec.new()
+    let prefix = "data:image/webp;base64,"
+    // Base64 needs 4 characters for every 3 bytes
+    let uri_budget = (MAX_DIFF_WEBP_BYTES / 3u64) * 4u64
+    let widths: Vec<u64> = [1280u64, 240u64, 120u64, 48u64]
+    for start_w in widths {
+        let uri = encode_webp_within_budget_cdp(mut client, sess.cdp_session_id, crop_path, start_w, 82u64, uri_budget, false)
+        if !uri.starts_with(prefix) {
+            continue
+        }
+        let b64 = str_slice_copy(uri, prefix.len(), uri.len())
+        if try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)? } is .Ok(webp) {
+            if !webp.is_empty() && webp.len() <= MAX_DIFF_WEBP_BYTES {
+                out = webp.clone()
+                break
+            }
+        }
+    }
+    session_close(mut client, sess)
+    out
+}
+
+// A visual result can only make the ordinary QA verdict stricter
+pub fn apply_visual_status(mut ok: bool, mut status: str, vis: VisualDiffReport) {
+    if !vis.ok {
+        ok = false
+        if status == "pass" {
+            status = vis.status.clone()
+        }
+    }
+}
+
+// `--resume` may reuse a finished page only when its comparison ran and its diff crop still exists
+pub fn visual_snapshot_reusable(items: Vec<VisualItem>, vis: VisualOpts) -> bool needs { std.sys.Fs } {
+    if !vis.enabled() {
+        return true
+    }
+    if items.is_empty() {
+        return false
+    }
+    for it in items {
+        if it.baseline_status == "regressed" && !fs_exists_ok(it.crop_path) {
+            return false
+        }
+    }
+    true
+}
+
+// Fold all comparisons into one compact verdict and emit at most ONE image: the worst regression
+pub fn finalize_visual(
+    mut client: CdpClient,
+    vis: VisualOpts,
+    items: Vec<VisualItem>,
+    check_status: str,
+    unique_bug_count: u64,
+) -> VisualDiffReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let dir = if vis.save_dir.is_empty() { vis.baseline_dir.clone() } else { vis.save_dir.clone() }
+    let rep = summarize_visual(dir, items, check_status, unique_bug_count)
+    let worst = ""
+    let worst_pct: f64 = -1.0
+    for it in items {
+        if it.baseline_status == "regressed" && it.diff_pct > worst_pct {
+            worst = it.crop_path.clone()
+            worst_pct = it.diff_pct
+        }
+    }
+    if !worst.is_empty() {
+        let webp = encode_diff_webp(mut client, worst)
+        let nbytes = webp.len()
+        let out_path = worst.replace(".png.crop", ".webp")
+        if nbytes == 0u64 {
+            rep.note = "diff image could not be encoded"
+        } else if try { write_file_0600(out_path, move webp, "diff_write")? } is .Err(e) {
+            rep.note = e.message
+        } else {
+            rep.images_emitted = 1u64
+            rep.diff_image_bytes = nbytes
+            rep.diff_image_path = out_path
+        }
+    }
+    for it in items {
+        if !it.crop_path.is_empty() {
+            fs_remove_quiet(it.crop_path)
+        }
+    }
+    rep
+}
+
+// Pure part of finalize_visual: counts, overall status and the worst regression
+fn summarize_visual(dir: str, items: Vec<VisualItem>, check_status: str, unique_bug_count: u64) -> VisualDiffReport {
+    let rep = VisualDiffReport {
+        ok: false,
+        status: "",
+        baseline_status: "not_compared",
+        images_emitted: 0u64,
+        diff_pct: 0.0,
+        baseline_dir: dir.clone(),
+        check_status: check_status.clone(),
+        unique_bug_count,
+    }
+    let worst_pct: f64 = -1.0
+    for it in items {
+        if it.baseline_status == "clean" {
+            rep.clean = rep.clean + 1u64
+            if rep.regressed == 0u64 && it.diff_pct > rep.diff_pct {
+                rep.diff_pct = it.diff_pct
+            }
+        } else if it.baseline_status == "regressed" {
+            rep.regressed = rep.regressed + 1u64
+            if it.diff_pct > worst_pct {
+                worst_pct = it.diff_pct
+                rep.diff_pct = it.diff_pct
+                rep.diff_bbox = it.diff_bbox
+                rep.diff_page = it.page.clone()
+                rep.diff_viewport = it.viewport.clone()
+            }
+            if rep.regressions.len() < 5u64 {
+                let r = it.clone()
+                r.crop_path = ""
+                rep.regressions.push(move r)
+            }
+        } else if it.baseline_status == "missing" {
+            rep.missing = rep.missing + 1u64
+        } else if it.baseline_status == "saved" {
+            rep.saved = rep.saved + 1u64
+        } else {
+            rep.skipped = rep.skipped + 1u64
+        }
+    }
+    rep.compared = rep.clean + rep.regressed
+    // One regression is already fully described by the diff_* fields
+    if rep.regressed <= 1u64 {
+        rep.regressions = Vec.new()
+    }
+    rep.baseline_status = if rep.regressed > 0u64 {
+        "regressed"
+    } else if rep.missing > 0u64 {
+        "missing"
+    } else if rep.skipped > 0u64 || items.is_empty() {
+        "not_compared"
+    } else if rep.saved > 0u64 {
+        "saved"
+    } else {
+        "clean"
+    }
+    // A page that never became ready is not proof of a clean match
+    let page_is_usable = check_status == "pass" || check_status == "visual_bugs" || check_status == "slow_only"
+    rep.status = if !page_is_usable {
+        check_status.clone()
+    } else if rep.baseline_status == "regressed" {
+        "visual_regression"
+    } else if rep.baseline_status == "missing" {
+        "baseline_missing"
+    } else if rep.baseline_status == "not_compared" {
+        "not_compared"
+    } else {
+        "pass"
+    }
+    rep.ok = rep.status == "pass"
+    rep
+}
+
+priv fn unit_canvas(w: u32, h: u32) -> RgbaImage {
+    RgbaImage { width: w, height: h, pixels: Vec.filled<u8>((w * h * 4u32).to_u64(), 255u8) }
+}
+
+test "visual compare: exact bbox, tolerance, local change rule and crop" {
+    provide { std.sys.Host } {
+        let base = unit_canvas(400u32, 300u32)
+        let base_png = png_encode(base)?
+
+        let (same, _, none) = compare_png(base_png, base_png, -1.0, 400u64)?
+        assert !same.regressed && same.diff_pct == 0.0 && none.is_empty()
+
+        // 40x10 change = 0.33% of the image: under 0.5%, but one dense region
+        let cur = unit_canvas(400u32, 300u32)
+        draw_filled_rect(mut cur, 100i64, 50i64, 40i64, 10i64, 20u8, 40u8, 200u8, 255u8)
+        let cur_png = png_encode(cur)?
+        let (v, bbox, crop) = compare_png(base_png, cur_png, -1.0, 400u64)?
+        assert v.regressed && v.diff_pct > 0.3 && v.diff_pct < 0.4
+        assert bbox == DiffBox { x: 100u64, y: 50u64, w: 40u64, h: 10u64 }
+        let dec = png_decode(crop.view_of())?
+        assert dec.width == 80u32 && dec.height == 50u32
+        // Real colour inside the box, crimson outline around it
+        let mid = (25u64 * 80u64 + 40u64) * 4u64
+        assert dec.pixels[mid] == 20u8 && dec.pixels[mid + 1u64] == 40u8 && dec.pixels[mid + 2u64] == 200u8
+        assert count_crimson_pixels(dec) > 100u64
+
+        // An explicit threshold is a plain percentage
+        let (tolerated, _, no_img) = compare_png(base_png, cur_png, 1.0, 400u64)?
+        assert !tolerated.regressed && tolerated.diff_pct > 0.3 && no_img.is_empty()
+
+        // Channel noise and a caret-sized change stay clean
+        let noise = unit_canvas(400u32, 300u32)
+        draw_filled_rect(mut noise, 0i64, 0i64, 200i64, 200i64, 249u8, 250u8, 251u8, 255u8)
+        draw_filled_rect(mut noise, 300i64, 10i64, 2i64, 16i64, 0u8, 0u8, 0u8, 255u8)
+        let (quiet, _, _) = compare_png(base_png, png_encode(noise)?, -1.0, 400u64)?
+        assert !quiet.regressed
+
+        // A change at the edge clamps the crop; a 2x capture reports CSS px
+        let edge = unit_canvas(400u32, 300u32)
+        draw_filled_rect(mut edge, 390i64, 290i64, 10i64, 10i64, 0u8, 0u8, 0u8, 255u8)
+        let (_, ebox, ecrop) = compare_png(base_png, png_encode(edge)?, -1.0, 200u64)?
+        assert ebox == DiffBox { x: 195u64, y: 145u64, w: 5u64, h: 5u64 }
+        let edec = png_decode(ecrop.view_of())?
+        assert edec.width == 50u32 && edec.height == 50u32
+
+        // A taller page is a layout regression even when the shared part is equal
+        let (tall, _, _) = compare_png(base_png, png_encode(unit_canvas(400u32, 340u32))?, -1.0, 400u64)?
+        assert tall.regressed
+        let (short, sbox, scrop) = compare_png(png_encode(unit_canvas(400u32, 340u32))?, base_png, -1.0, 400u64)?
+        assert short.regressed && sbox == DiffBox { x: 0u64, y: 300u64, w: 400u64, h: 40u64 }
+        assert png_decode(scrop.view_of())?.height == 60u32
+    }
+}
+
+test "visual baseline names, flag conflicts and overall status" {
+    let a = visual_baseline_name("http://127.0.0.1:5173/a?tab=1", "desktop", false)
+    assert a == visual_baseline_name("http://127.0.0.1:9000/a?tab=1#top", "desktop", false)
+    assert a != visual_baseline_name("http://127.0.0.1:5173/a?tab=2", "desktop", false)
+    assert a != visual_baseline_name("http://127.0.0.1:5173/a?tab=1", "desktop", true)
+    assert visual_baseline_name("http://h", "desktop", false) == visual_baseline_name("http://h/", "desktop", false)
+    assert a.starts_with("a-") && a.ends_with("-desktop.png")
+
+    assert visual_args_error("", "", false, -1.0, false, false).is_empty()
+    assert visual_args_error("/b", "", true, 2.5, false, false).is_empty()
+    assert !visual_args_error("/b", "/c", false, -1.0, false, false).is_empty()
+    assert !visual_args_error("", "", true, -1.0, false, false).is_empty()
+    assert !visual_args_error("/b", "", true, -1.0, true, false).is_empty()
+    assert !visual_args_error("/b", "", true, 101.0, false, false).is_empty()
+
+    let clean = VisualItem { page: "/a", viewport: "desktop", baseline_status: "clean" }
+    let bad = VisualItem { page: "/b", viewport: "desktop", baseline_status: "regressed", diff_pct: 1.5, diff_bbox: .Some(DiffBox { x: 1u64, y: 2u64, w: 3u64, h: 4u64 }), crop_path: "/tmp/x" }
+    let gone = VisualItem { page: "/c", viewport: "desktop", baseline_status: "missing" }
+
+    let r1 = summarize_visual("/b", [clean.clone(), clean.clone()], "visual_bugs", 3u64)
+    assert r1.ok && r1.status == "pass" && r1.baseline_status == "clean" && r1.unique_bug_count == 3u64
+    let r2 = summarize_visual("/b", [clean.clone(), bad.clone(), gone.clone()], "pass", 0u64)
+    assert !r2.ok && r2.baseline_status == "regressed" && r2.diff_page == "/b" && r2.diff_pct == 1.5
+    assert r2.clean == 1u64 && r2.regressed == 1u64 && r2.missing == 1u64
+    let r3 = summarize_visual("/b", [clean.clone(), gone], "pass", 0u64)
+    assert !r3.ok && r3.status == "baseline_missing"
+    let r4 = summarize_visual("/b", [clean], "SETTLE_CAPPED", 0u64)
+    assert !r4.ok && r4.status == "SETTLE_CAPPED"
+    let r5 = summarize_visual("/b", [bad.clone(), bad], "pass", 0u64)
+    assert r5.regressions.len() == 2u64 && r5.regressions[0].crop_path.is_empty()
+}

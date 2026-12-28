@@ -1,0 +1,684 @@
+namespace bview
+
+// Self-healing failure hints for click, fill and check (CLI `--json` and MCP).
+// A failed action returns WHY it failed, WHERE the page is now, and the top 3 live refs that
+// best match the lost target. The agent can then recover on its next call.
+
+@derive(std.Json, std.Eq)
+pub struct SuggestedRef {
+    pub r#ref: str,
+    pub role: str,
+    pub name: str,
+    pub text: str,
+    pub score: u64,
+}
+
+@derive(std.Json)
+pub struct RecoveryReport {
+    pub ok: bool,
+    pub status: str,
+    pub error_code: str,
+    pub code: str,
+    pub error: str,
+    pub current_url: str,
+    pub auth_redirected: bool,
+    pub suggested_refs: Vec<SuggestedRef>,
+    @std.Json(omit_empty)
+    pub hint: str = "",
+}
+
+// What the caller wanted to act on. `known` is false when a ref was never mapped.
+pub struct RecoveryTarget {
+    pub action: str,
+    pub ref_id: u64 = 0u64,
+    pub selector: str = "",
+    pub role: str = "",
+    pub label: str = "",
+    pub cx: f64 = 0.0,
+    pub cy: f64 = 0.0,
+    pub has_point: bool = false,
+}
+
+@derive(std.Json, Copy)
+struct RefHit {
+    r: u64,
+    h: bool,
+    c: bool,
+}
+
+// Outcome of the in-page click/fill script
+@derive(std.Json)
+struct ActionOutcome {
+    s: str = "",
+    u: str = "",
+    l: str = "",
+    h: str = "",
+    by: str = "",
+}
+
+const SUGGESTED_REF_COUNT: u64 = 3u64
+const RECOVERY_EVAL_MS: u64 = 2500u64
+
+// Internal error code -> public recovery code. Empty means "not a recoverable action failure".
+pub fn recovery_error_code(code: str) -> str {
+    if code == "cdp_timeout" || code == "wait_timeout" || code == "nav_timeout" {
+        return "ACTION_TIMEOUT"
+    }
+    let known: Vec<str> = ["STALE_REF", "REF_NOT_FOUND", "ELEMENT_NOT_FOUND", "DETACHED_ELEMENT", "OBSCURED_ELEMENT", "ACTION_TIMEOUT", "AUTH_REDIRECT"]
+    if known.contains(code) { code.clone() } else { "" }
+}
+
+fn auth_segment(seg: str) -> bool {
+    let known: Vec<str> = ["login", "log-in", "signin", "sign-in", "sign_in", "sso", "auth", "oauth", "oauth2", "authorize", "saml", "saml2"]
+    known.contains(seg)
+}
+
+// True when a URL is a sign-in wall: `/login`, `/signin`, `/auth`, `/oauth`, `/sso` (first segment),
+// a trailing login segment such as `/en/login`, or a dedicated `login.` / `sso.` host.
+pub fn is_auth_wall_url(url: str) -> bool {
+    let low = ascii_lower(url_path_only(url))
+    if low.starts_with("/api/") {
+        return false
+    }
+    let segs: Vec<str> = Vec.new()
+    for p in low.split("/") {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    if !segs.is_empty() {
+        if auth_segment(segs[0]) {
+            return true
+        }
+        let last = segs[segs.len() - 1u64]
+        if last == "login" || last == "log-in" || last == "signin" || last == "sign-in" || last == "sign_in" || last == "authorize" {
+            return true
+        }
+    }
+    let origin = ascii_lower(extract_url_origin(url))
+    origin.contains("://login.") || origin.contains("://signin.") || origin.contains("://sso.") || origin.contains("://auth.")
+}
+
+// URL for error output: redacted, without the fragment. Sign-in URLs also lose their query,
+// because it can carry `code=`, `state=` or an id token.
+pub fn recovery_url(url: str) -> str {
+    let u = url.clone()
+    if try { u.find("#")? } is .Ok(h) {
+        u = str_slice_copy(u, 0u64, h)
+    }
+    if is_auth_wall_url(u) {
+        if try { u.find("?")? } is .Ok(q) {
+            u = str_slice_copy(u, 0u64, q)
+        }
+    }
+    let clean = clean_network_url(u)
+    if clean.len() > 300u64 { str_slice_copy(clean, 0u64, 300u64) } else { clean }
+}
+
+// The caller asked for a sign-in/sign-out control, so landing on a login page is expected
+fn is_auth_intent(label: str, href: str) -> bool {
+    if !href.is_empty() && is_auth_wall_url(href) {
+        return true
+    }
+    let low = ascii_lower(label)
+    let words: Vec<str> = ["log in", "login", "sign in", "signin", "sign-in", "log out", "logout", "sign out", "signout", "sso", "oauth", "single sign", "continue with", "authenticate", "authorize", "switch account"]
+    for w in words {
+        if low.contains(w) {
+            return true
+        }
+    }
+    false
+}
+
+// Lowercase word tokens. `is_selector` also splits camelCase and drops CSS noise words.
+fn match_tokens(raw: str, is_selector: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let noise: Vec<str> = ["btn", "button", "div", "span", "id", "class", "data", "testid", "test", "nth", "child", "type", "of", "name", "aria", "label", "role", "input", "link", "a"]
+    let cur = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    let prev_lower = false
+    while i <= n {
+        let b: u8 = if i < n { raw.byte(i) } else { 32u8 }
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_word = is_upper || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if !is_word || (is_selector && is_upper && prev_lower) {
+            if cur.len() > 0u64 {
+                let tok = std.text.from_utf8_lossy(cur.view_of())
+                if !(is_selector && noise.contains(tok)) {
+                    out.push(tok)
+                }
+                cur.clear()
+            }
+        }
+        if is_word {
+            cur.push_byte(if is_upper { b + 32u8 } else { b })
+        }
+        prev_lower = is_word && !is_upper
+        i = i + 1u64
+    }
+    out
+}
+
+// Dice overlap of two token lists, 0..=100
+fn token_overlap_pct(a: Vec<str>, b: Vec<str>) -> u64 {
+    if a.is_empty() || b.is_empty() {
+        return 0u64
+    }
+    let used = Vec.filled<bool>(b.len(), false)
+    let hits: u64 = 0u64
+    for t in a {
+        let j: u64 = 0u64
+        while j < b.len() {
+            if !used[j] && b[j] == t {
+                used[j] = true
+                hits = hits + 1u64
+                break
+            }
+            j = j + 1u64
+        }
+    }
+    (hits * 200u64) / (a.len() + b.len())
+}
+
+// Explicit ARIA role, or the implicit role of the tag
+fn effective_role(tag: str, role: str, input_type: str) -> str {
+    if !role.is_empty() {
+        return role.clone()
+    }
+    if tag == "a" {
+        "link"
+    } else if tag == "select" {
+        "combobox"
+    } else if tag == "textarea" {
+        "textbox"
+    } else if tag == "input" {
+        if input_type == "checkbox" || input_type == "radio" {
+            input_type.clone()
+        } else if input_type == "submit" || input_type == "button" || input_type == "reset" || input_type == "image" {
+            "button"
+        } else {
+            "textbox"
+        }
+    } else {
+        tag.clone()
+    }
+}
+
+fn is_clickable_role(role: str) -> bool {
+    role == "button" || role == "link" || role == "tab" || role == "menuitem" || role == "checkbox" || role == "radio" || role == "switch"
+}
+
+fn is_suggestable(el: MapElement, action: str) -> bool {
+    if el.disabled {
+        return false
+    }
+    let role = effective_role(el.tag, el.role, el.input_type)
+    if action == "fill" {
+        return (el.tag == "input" || el.tag == "textarea") && !is_clickable_role(role)
+    }
+    is_clickable_role(role) || el.tag == "button" || el.tag == "a" || el.tag == "input" || el.tag == "textarea" || el.tag == "select"
+}
+
+// Controls whose effect is hard to undo. They are offered only when their label matches the lost
+// target: being nearby is no reason to steer an agent from "Save" to "Delete account".
+fn is_irreversible_label(label: str) -> bool {
+    let low = ascii_lower(label)
+    let words: Vec<str> = ["delete", "remove", "destroy", "pay", "purchase", "charge", "revoke", "reset", "publish", "approve", "deploy", "erase", "wipe"]
+    for w in words {
+        if contains_word_ci(low, w) {
+            return true
+        }
+    }
+    false
+}
+
+fn label_overlap_pct(want: RecoveryTarget, el: MapElement) -> u64 {
+    let from_sel = want.label.trim().is_empty()
+    let want_toks = if from_sel { match_tokens(want.selector, true) } else { match_tokens(want.label, false) }
+    let label_pct = token_overlap_pct(want_toks, match_tokens("${el.label} ${el.aria_description}", false))
+    let sel_pct = if from_sel { token_overlap_pct(want_toks, match_tokens(el.selector, true)) } else { 0u64 }
+    if label_pct > sel_pct { label_pct } else { sel_pct }
+}
+
+// 0..=100: role match (25) + label/selector tokens (50) + distance to the last known point (25)
+fn score_candidate(want: RecoveryTarget, el: MapElement) -> u64 {
+    let role = effective_role(el.tag, el.role, el.input_type)
+    let score: u64 = 0u64
+    if !want.role.is_empty() {
+        if want.role == role {
+            score = score + 25u64
+        } else if is_clickable_role(want.role) && is_clickable_role(role) {
+            score = score + 10u64
+        }
+    }
+    let want_label = ascii_lower(want.label.trim())
+    let el_label = ascii_lower(el.label.trim())
+    if !want_label.is_empty() && want_label == el_label {
+        score = score + 50u64
+    } else {
+        score = score + (label_overlap_pct(want, el) * 45u64) / 100u64
+    }
+    if want.has_point {
+        let dx = el.x + el.w / 2.0 - want.cx
+        let dy = el.y + el.h / 2.0 - want.cy
+        let dist = (if dx < 0.0 { -dx } else { dx }) + (if dy < 0.0 { -dy } else { dy })
+        if dist < 1000.0 {
+            score = score + (25.0 * (1.0 - dist / 1000.0) + 0.5).to_u64()
+        }
+    } else if want.ref_id > 0u64 && want.label.is_empty() {
+        // Unknown ref: only its number is left, and map numbers follow reading order
+        let gap = if el.ref_id > want.ref_id { el.ref_id - want.ref_id } else { want.ref_id - el.ref_id }
+        if gap < 25u64 {
+            score = score + (25u64 - gap)
+        }
+    }
+    score
+}
+
+fn is_auth_field(el: MapElement) -> bool {
+    if el.input_type == "password" || el.input_type == "email" {
+        return true
+    }
+    let low = ascii_lower("${el.label} ${el.aria_description}")
+    is_auth_intent(low, "") || low.contains("user") || low.contains("email") || low.contains("password")
+}
+
+fn rank_suggestions(want: RecoveryTarget, live: Vec<MapElement>, hits: Vec<RefHit>, error_code: str) -> Vec<SuggestedRef> {
+    let hit_by_ref: Map<u64, RefHit> = Map.new()
+    for h in hits {
+        hit_by_ref.insert(h.r, h)
+    }
+    let out: Vec<SuggestedRef> = Vec.new()
+    let action = if error_code == "AUTH_REDIRECT" { "auth" } else { want.action }
+    for el in live {
+        if !is_suggestable(el, action) || (is_irreversible_label(el.label) && label_overlap_pct(want, el) == 0u64) {
+            continue
+        }
+        let score = score_candidate(want, el)
+        let hit = hit_by_ref.lookup(el.ref_id) ?? RefHit { r: el.ref_id, h: true, c: false }
+        if error_code == "OBSCURED_ELEMENT" {
+            // The target itself still matches best, but it is covered. Offer what can be clicked now.
+            if !hit.h || el.ref_id == want.ref_id {
+                continue
+            }
+            if hit.c || el.r#region == "modal" {
+                score = score + 40u64
+            }
+        } else if error_code == "AUTH_REDIRECT" {
+            if is_auth_field(el) {
+                score = score + 40u64
+            }
+        } else if !hit.h {
+            score = score / 2u64
+        }
+        let is_field = el.tag == "input" || el.tag == "textarea" || el.tag == "select"
+        let item = SuggestedRef {
+            r#ref: "@e${el.ref_id}",
+            role: effective_role(el.tag, el.role, el.input_type),
+            name: if el.label.is_empty() { el.aria_description.clone() } else { el.label.clone() },
+            text: if is_field { "" } else { el.label.clone() },
+            score: if score > 100u64 { 100u64 } else { score },
+        }
+        // Stable insertion sort, best first, capped at the top 3
+        let at = out.len()
+        while at > 0u64 && out[at - 1u64].score < item.score {
+            at = at - 1u64
+        }
+        if at < SUGGESTED_REF_COUNT {
+            let next: Vec<SuggestedRef> = Vec.new()
+            let k: u64 = 0u64
+            while k < at {
+                next.push(out[k].clone())
+                k = k + 1u64
+            }
+            next.push(move item)
+            while k < out.len() && next.len() < SUGGESTED_REF_COUNT {
+                next.push(out[k].clone())
+                k = k + 1u64
+            }
+            out = move next
+        }
+    }
+    out
+}
+
+// Keep the elements of an outgoing map. A later stale ref can then still name its lost target.
+fn retire_refs(mut sess: BrowserSession) {
+    if !sess.refs.is_empty() {
+        sess.prev_refs = sess.refs.clone()
+        sess.refs = Vec.new()
+    }
+}
+
+fn ref_target(sess: BrowserSession, action: str, selector: str, ref_id: u64, by_ref: bool) -> RecoveryTarget {
+    if !by_ref {
+        let low = ascii_lower(selector.trim())
+        let role = if low.starts_with("button") {
+            "button"
+        } else if low.starts_with("a.") || low.starts_with("a[") || low.starts_with("a#") || low.starts_with("a:") {
+            "link"
+        } else if low.starts_with("input") || low.starts_with("textarea") {
+            "textbox"
+        } else if action == "fill" {
+            "textbox"
+        } else {
+            ""
+        }
+        return RecoveryTarget { action: action.clone(), selector: selector.clone(), role }
+    }
+    let live = resolve_ref(sess.refs, ref_id)
+    let found = if live.is_some() { live } else { resolve_ref(sess.prev_refs, ref_id) }
+    match found {
+        .Some(el) => RecoveryTarget {
+            action: action.clone(),
+            ref_id,
+            selector: el.selector.clone(),
+            role: effective_role(el.tag, el.role, el.input_type),
+            label: el.label.clone(),
+            cx: el.x + el.w / 2.0,
+            cy: el.y + el.h / 2.0,
+            has_point: el.w > 0.0 && el.h > 0.0,
+        },
+        .None => RecoveryTarget { action: action.clone(), ref_id },
+    }
+}
+
+// Live page URL. Falls back to the browser process when page JavaScript is blocked.
+fn session_live_url(
+    mut client: CdpClient,
+    sess: BrowserSession,
+    js_blocked: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !js_blocked {
+        if try { session_eval_raw(mut client, sess.cdp_session_id, "location.href", RECOVERY_EVAL_MS)? } is .Ok(u) {
+            if !u.is_empty() {
+                return u
+            }
+        }
+    }
+    let hist = match try { client.call(sess.cdp_session_id, "Page.getNavigationHistory", "{}", RECOVERY_EVAL_MS)? } {
+        .Ok(h) => h,
+        .Err(_) => return sess.last_final_url.clone(),
+    }
+    let cur = std.json.Cursor.new(hist)
+    let idx = cur_opt_u64(cur, "currentIndex") ?? 0u64
+    if cur_opt_field(cur, "entries") is .Some(entries) {
+        if try { entries.index(idx)? } is .Ok(e) {
+            let u = cur_str_or(e, "url", "")
+            if !u.is_empty() {
+                return u
+            }
+        }
+    }
+    sess.last_final_url.clone()
+}
+
+// Newest HTTP status of the main document at `live_url` (0 when unknown)
+fn main_document_status(client: CdpClient, sess: BrowserSession, live_url: str) -> i64 needs { std.sys.Clock } {
+    let bare = if try { live_url.find("#")? } is .Ok(h) { str_slice_copy(live_url, 0u64, h) } else { live_url.clone() }
+    let want = clean_network_url(bare)
+    let status: i64 = 0i64
+    for ne in client.get_network(sess.cdp_session_id) {
+        if ne.resource_type == "Document" && ne.status > 0i64 && ne.url == want {
+            status = ne.status
+        }
+    }
+    status
+}
+
+fn is_auth_status(status: i64) -> bool {
+    status == 401i64 || status == 403i64
+}
+
+// Re-map the live page WITHOUT renumbering it: elements that still carry a ref keep it, and new
+// elements continue after the highest known ref. A ref the agent holds never changes its target.
+fn refresh_refs_for_recovery(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+) -> Vec<RefHit> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let keep_from: u64 = 0u64
+    for el in sess.refs {
+        if el.ref_id > keep_from { keep_from = el.ref_id }
+    }
+    for el in sess.prev_refs {
+        if el.ref_id > keep_from { keep_from = el.ref_id }
+    }
+    let js = EXTRACT_MAP_JS.replace("const keepRefsUpTo = 0;", "const keepRefsUpTo = ${keep_from};")
+    let raw = match try { session_eval_raw(mut client, sess.cdp_session_id, js, RECOVERY_EVAL_MS)? } {
+        .Ok(r) => r,
+        .Err(_) => return Vec.new(),
+    }
+    let live = match try { build_map_report_opts(raw, sess.session_id, sess.viewport.name, 0u64, false)? } {
+        .Ok((_, els)) => move els,
+        .Err(_) => return Vec.new(),
+    }
+    let live_ids: Map<u64, bool> = Map.new()
+    for el in live {
+        live_ids.insert(el.ref_id, true)
+    }
+    // Lost refs move to prev_refs, so a second click on the same stale ref still gets good hints
+    let lost: Vec<MapElement> = Vec.new()
+    for el in sess.refs {
+        if !live_ids.contains(el.ref_id) {
+            live_ids.insert(el.ref_id, true)
+            lost.push(el.clone())
+        }
+    }
+    for el in sess.prev_refs {
+        if !live_ids.contains(el.ref_id) && lost.len() < 500u64 {
+            lost.push(el.clone())
+        }
+    }
+    sess.refs = move live
+    sess.prev_refs = move lost
+    let hit_js = "(() => { const vw = innerWidth, vh = innerHeight, cov = window.__bvCover || null; const out = []; for (const e of document.querySelectorAll('[data-bview-ref]')) { const r = e.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2; let h = true; if (x >= 0 && y >= 0 && x < vw && y < vh) { const t = document.elementFromPoint(x, y); const lab = t && t.closest ? t.closest('label') : null; h = !t || t === e || e.contains(t) || t.contains(e) || !!(lab && lab.control === e); } out.push({ r: parseInt(e.getAttribute('data-bview-ref').slice(1), 10) || 0, h: h, c: !!(cov && cov.contains(e)) }); } delete window.__bvCover; return JSON.stringify(out); })()"
+    let hits_raw = match try { session_eval_raw(mut client, sess.cdp_session_id, hit_js, RECOVERY_EVAL_MS)? } {
+        .Ok(r) => r,
+        .Err(_) => return Vec.new(),
+    }
+    match try { std.json.decode<Vec<RefHit>>(hits_raw)? } {
+        .Ok(v) => move v,
+        .Err(_) => Vec.new(),
+    }
+}
+
+fn encode_recovery(error_code: str, message: str, url: str, auth_redirected: bool, move refs: Vec<SuggestedRef>, hint: str) -> str {
+    std.json.encode(RecoveryReport {
+        ok: false,
+        status: if error_code == "AUTH_REDIRECT" { "auth_lost" } else { "tool_error" },
+        error_code: error_code.clone(),
+        code: error_code.clone(),
+        error: redact_text(message),
+        current_url: recovery_url(url),
+        auth_redirected,
+        suggested_refs: move refs,
+        hint: hint.clone(),
+    })
+}
+
+fn daemon_err_recovery(error_code: str, message: str, payload: str) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        error_code: error_code.clone(),
+        error_message: redact_text(message),
+        payload_json: redact_text(payload),
+    }
+}
+
+// Failure on a page that has no session (stateless `check <url>`): there are no refs to reuse
+fn stateless_failure(e: BviewError, url: str) -> DaemonResponse {
+    let code = recovery_error_code(e.code)
+    if code.is_empty() {
+        return daemon_err(e.code, e.message)
+    }
+    let hint = if code == "AUTH_REDIRECT" {
+        "sign in with a --session, then check again with that session"
+    } else {
+        "run bview open <url> --session ID to get live refs"
+    }
+    daemon_err_recovery(code, e.message, encode_recovery(code, e.message, url, code == "AUTH_REDIRECT", Vec.new(), hint))
+}
+
+// Failure on a live session: report the live URL and the closest live refs
+fn session_failure(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    want: RecoveryTarget,
+    e: BviewError,
+) -> DaemonResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let code = recovery_error_code(e.code)
+    if code.is_empty() {
+        return daemon_err(e.code, e.message)
+    }
+    let message = e.message.clone()
+    let live = session_live_url(mut client, sess, code == "ACTION_TIMEOUT")
+    if code != "AUTH_REDIRECT" && is_auth_wall_url(live) && !is_auth_wall_url(sess.last_seen_url) {
+        // The target is gone because the page moved to a sign-in wall. That is the real cause.
+        code = "AUTH_REDIRECT"
+        message = "page redirected to sign-in (${url_path_only(live)}): ${e.message}"
+    }
+    let hits = refresh_refs_for_recovery(mut client, mut sess)
+    let refs = rank_suggestions(want, sess.refs, hits, code)
+    sess.last_seen_url = live.clone()
+    sess.last_used_ms = now_ms()
+    let hint = if code == "AUTH_REDIRECT" {
+        "sign in again on this session, then retry"
+    } else if refs.is_empty() {
+        "no live match; run bview map"
+    } else {
+        ""
+    }
+    daemon_err_recovery(code, message, encode_recovery(code, message, live, code == "AUTH_REDIRECT", move refs, hint))
+}
+
+// After a click, let the navigation or API call it started finish (bounded), then fail loudly
+// when the page landed on a sign-in wall the caller did not ask for.
+fn detect_click_auth_redirect(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    out: ActionOutcome,
+    click_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    while true {
+        let waited = now_ms() - click_ms
+        let (docs, apis) = client.pending_since(sess.cdp_session_id, click_ms)
+        if !(docs > 0u64 && waited < 3000u64) && !(apis > 0u64 && waited < 800u64) {
+            break
+        }
+        client.drain_events(40u64)?
+    }
+    let live = session_live_url(mut client, sess, false)
+    let moved = live != out.u
+    let expected = is_auth_intent(out.l, out.h) || is_auth_wall_url(out.u)
+    if moved && !expected {
+        let status = main_document_status(client, sess, live)
+        if is_auth_wall_url(live) || is_auth_status(status) {
+            let why = if is_auth_status(status) { "HTTP ${status}" } else { "sign-in page" }
+            fail berr("AUTH_REDIRECT", "click left the signed-in page: ${url_path_only(live)} (${why})")
+        }
+    }
+    sess.last_seen_url = live
+}
+
+// A check asked for one page but got a sign-in wall or HTTP 401/403. Empty means the check is valid.
+fn check_auth_redirect_reason(requested: str, live: str, http_status: i64, has_session: bool) -> str {
+    if is_auth_status(http_status) {
+        return "HTTP ${http_status} for ${url_path_only(requested)}"
+    }
+    let req_path = url_path_only(requested)
+    if !is_auth_wall_url(live) || is_auth_wall_url(requested) || is_auth_exempt_route_path(req_path) {
+        return ""
+    }
+    // A signed-out visitor who opens the site root expects the login page
+    if !has_session && req_path == "/" {
+        return ""
+    }
+    "${req_path} redirected to sign-in (${url_path_only(live)})"
+}
+
+priv fn unit_el(id: u64, tag: str, label: str, x: f64, y: f64) -> MapElement {
+    MapElement { ref_id: id, tag: tag.clone(), role: "", label: label.clone(), selector: "#el-${id}", input_type: if tag == "input" { "text" } else { "" }, x, y, w: 80.0, h: 30.0, disabled: false }
+}
+
+test "auth wall detection, URL cleaning and login intent" {
+    assert is_auth_wall_url("https://app.example.com/login?next=/a")
+    assert is_auth_wall_url("https://app.example.com/signin")
+    assert is_auth_wall_url("https://app.example.com/auth/start")
+    assert is_auth_wall_url("https://app.example.com/oauth/authorize?client_id=1")
+    assert is_auth_wall_url("https://app.example.com/sso")
+    assert is_auth_wall_url("https://app.example.com/en/login")
+    assert is_auth_wall_url("https://login.example.com/tenant/x")
+    assert !is_auth_wall_url("https://app.example.com/overview")
+    assert !is_auth_wall_url("https://app.example.com/docs/auth")
+    assert !is_auth_wall_url("https://app.example.com/authors")
+    assert !is_auth_wall_url("https://app.example.com/api/auth/me")
+
+    assert recovery_url("https://a.example.com/oauth/cb?code=s3cret&state=xyz#id_token=abc") == "https://a.example.com/oauth/cb"
+    assert recovery_url("https://a.example.com/list?tab=2#row") == "https://a.example.com/list?tab=2"
+
+    assert is_auth_intent("Sign in", "")
+    assert is_auth_intent("Account", "/login")
+    assert !is_auth_intent("Reports", "/reports")
+
+    assert check_auth_redirect_reason("http://h/reports", "http://h/login", 200i64, false).contains("/reports")
+    assert check_auth_redirect_reason("http://h/", "http://h/login", 200i64, false).is_empty()
+    assert !check_auth_redirect_reason("http://h/", "http://h/login", 200i64, true).is_empty()
+    assert check_auth_redirect_reason("http://h/login", "http://h/login", 200i64, true).is_empty()
+    assert check_auth_redirect_reason("http://h/invite", "http://h/login", 200i64, true).is_empty()
+    assert check_auth_redirect_reason("http://h/reports", "http://h/reports", 200i64, true).is_empty()
+    assert check_auth_redirect_reason("http://h/reports", "http://h/reports", 403i64, false).contains("403")
+}
+
+test "suggested refs rank by label, role and distance" {
+    let live: Vec<MapElement> = [
+        unit_el(10u64, "button", "Cancel", 10.0, 10.0),
+        unit_el(11u64, "a", "Save changes", 600.0, 500.0),
+        unit_el(12u64, "button", "Save changes", 120.0, 12.0),
+        unit_el(13u64, "button", "Save draft", 300.0, 10.0),
+        unit_el(14u64, "input", "Email", 10.0, 100.0),
+        unit_el(15u64, "h1", "Save changes", 100.0, 10.0),
+    ]
+    let want = RecoveryTarget { action: "click", ref_id: 3u64, role: "button", label: "Save changes", cx: 160.0, cy: 27.0, has_point: true }
+    let top = rank_suggestions(want, live, Vec.new(), "STALE_REF")
+    assert top.len() == 3u64
+    assert top[0].r#ref == "@e12" && top[0].role == "button" && top[0].text == "Save changes" && top[0].score == 100u64
+    assert top[1].r#ref == "@e11" || top[1].r#ref == "@e13"
+    assert top[0].score >= top[1].score && top[1].score >= top[2].score
+    // Headings are never offered as click targets
+    for s in top { assert s.r#ref != "@e15" }
+
+    // A nearby irreversible control is not a replacement, but a matching one is
+    let danger: Vec<MapElement> = [unit_el(20u64, "button", "Delete account", 120.0, 12.0), unit_el(21u64, "button", "Close", 900.0, 700.0)]
+    let safe = rank_suggestions(want, danger, Vec.new(), "STALE_REF")
+    assert safe.len() == 1u64 && safe[0].r#ref == "@e21"
+    let del = rank_suggestions(RecoveryTarget { action: "click", ref_id: 3u64, role: "button", label: "Delete user" }, danger, Vec.new(), "STALE_REF")
+    assert del[0].r#ref == "@e20"
+
+    // fill only offers fields
+    let fill = rank_suggestions(RecoveryTarget { action: "fill", selector: "#emailField", role: "textbox" }, live, Vec.new(), "ELEMENT_NOT_FOUND")
+    assert fill.len() == 1u64 && fill[0].r#ref == "@e14" && fill[0].text.is_empty()
+
+    // A CSS selector still finds its renamed element through its words
+    let sel = rank_suggestions(RecoveryTarget { action: "click", selector: "button#saveDraft-btn", role: "button" }, live, Vec.new(), "ELEMENT_NOT_FOUND")
+    assert sel[0].r#ref == "@e13"
+
+    // Covered target: skip it and everything else that is covered, prefer the covering layer
+    let hits: Vec<RefHit> = [RefHit { r: 12u64, h: false, c: false }, RefHit { r: 13u64, h: false, c: false }, RefHit { r: 11u64, h: false, c: false }, RefHit { r: 10u64, h: true, c: true }]
+    let obscured = RecoveryTarget { action: "click", ref_id: 12u64, role: "button", label: "Save changes", cx: 160.0, cy: 27.0, has_point: true }
+    let ob = rank_suggestions(obscured, live, hits, "OBSCURED_ELEMENT")
+    assert ob[0].r#ref == "@e10"
+    for s in ob { assert s.r#ref != "@e12" && s.r#ref != "@e13" }
+
+    assert recovery_error_code("cdp_timeout") == "ACTION_TIMEOUT"
+    assert recovery_error_code("read_only_blocked").is_empty()
+    assert parse_ref_id_str("@e12") == .Some(12u64)
+    assert match_tokens("saveChanges-btn", true) == ["save", "changes"]
+}
+
+test "recovery JSON carries the documented fields" {
+    let s = encode_recovery("STALE_REF", "ref e3 is stale", "http://h/app?password=hunter2", false, [SuggestedRef { r#ref: "@e12", role: "button", name: "Save changes", text: "Save changes", score: 90u64 }], "")
+    assert s.contains("\"ok\":false") && s.contains("\"error_code\":\"STALE_REF\"") && s.contains("\"auth_redirected\":false")
+    assert s.contains("\"suggested_refs\":[{\"ref\":\"@e12\",\"role\":\"button\",\"name\":\"Save changes\",\"text\":\"Save changes\"")
+    assert !s.contains("hunter2")
+}

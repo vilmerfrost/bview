@@ -26,7 +26,10 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bview`)
-- Run `./bview torture-check --all --json` (`36/36` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
+- Run `./bview torture-check --all --json` (`37/37` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
 - Keep headless Chrome invisible (`--headless=new`), isolated per `BrowserContext`, and preserve `BVIEW_OFF=1` exit `78` (`--version` and `doctor` still run).
 - Keep portable HTML reports `< 950 KB` with inline WebP data URIs (no relative local image paths) and `flex-shrink: 0` on zoomed lightbox images.
+- Click, fill and check failures return recovery JSON (`recovery.blood`): keep `error_code`, `current_url`, `auth_redirected` and `suggested_refs` in every one, and never let a stale ref act on an element with another tag or label.
+- `--diff-only` (`visual.blood`) must emit zero image bytes on a clean match and at most one WebP (`<= 60 KB`) on a regression.
+- Keep MCP `tools/list` below `6.5 KB` (the unit test enforces `6,144 B`); do not add tool descriptions for new flags.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.

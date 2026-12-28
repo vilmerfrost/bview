@@ -615,8 +615,10 @@ pub struct MapElement {
     pub disabled: bool,
 }
 
+// Accepts `12`, `e12`, `[12]` and the `@e12` form that `suggested_refs` returns
 pub fn parse_ref_id_str(raw: str) -> Option<u64> {
-    let t = raw.trim()
+    let trimmed = raw.trim()
+    let t = if trimmed.starts_with("@") { str_slice_copy(trimmed, 1u64, trimmed.len()) } else { trimmed }
     if t.is_empty() {
         return .None
     }
@@ -834,6 +836,11 @@ pub struct CheckReport {
     pub clean_files: Vec<str> = [],
     @std.Json(omit_empty)
     pub html_report_path: str = "",
+    pub http_status: i64 = 0i64,
+    @std.Json(omit_empty)
+    pub visual_items: Vec<VisualItem> = [],
+    @std.Json(omit_empty)
+    pub visual_diff: Option<VisualDiffReport> = .None,
 }
 
 @derive(std.Json)
@@ -979,6 +986,10 @@ pub struct DaemonRequest {
     pub confirm_remote: bool = false,
     pub load_urls: str = "",
     pub auth_clone: str = "",
+    // Visual baseline options
+    pub save_baseline_dir: str = "",
+    pub diff_only: bool = false,
+    pub diff_threshold_pct: f64 = -1.0,
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {
