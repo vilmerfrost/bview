@@ -102,7 +102,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`16/16` unit tests passing)
+- `blood test`: PASS (`17/17` unit tests passing)
 - `blood build --release -o ./bview`: PASS (`4.5 MB` / `4,727,698 B` native binary)
 - `./bview torture-check --all`: PASS (`36/36` real headless Chrome checks in `111,356 ms`, `0` leftover Chrome processes)
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

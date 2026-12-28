@@ -84,7 +84,7 @@ bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--sett
 bview sessions [--json]
 bview close <session_id> [--json]
 
-# Dedicated stdio JSON-RPC 2.0 MCP server (20 tools) & adversarial self-test suite
+# Dedicated stdio JSON-RPC 2.0 MCP server (20 tools, compact tools/list under 5.8 KB for a one-digit request ID) & adversarial self-test suite
 bview mcp
 bview torture-check --all [--json]
 ```
