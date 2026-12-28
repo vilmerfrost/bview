@@ -4,8 +4,6 @@ Package {
     entry: "bview.main"
     deps: [
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
-    ]
-    grants: [
-        Grant { via: ["tls.io", "tls"], caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }
