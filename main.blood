@@ -2,44 +2,19 @@ namespace bview
 
 // bview CLI Entrypoint
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "1.5.0"
 
-const USAGE: str = r#"bview 0.1.0 — pure-Blood invisible multi-agent headless CDP browser & visual-QA bug hunter
+const USAGE: str = r#"Use this instead of Playwright/manual browser checks
+  bview check <url>
+  bview check http://127.0.0.1:8080/ --a11y --json
 
-Usage:
-  bview up | down | status | doctor [--cleanup] [--json]
-  bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]
-  bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [--settle-ms N] [--json]
-  bview nav <url> [--session ID] [--read-only] [--settle-ms N] [--json]
-  bview map [<url>] [--session ID] [--viewport ...] [--full] [--settle-ms N] [--json]
-  bview check [<url>] [--session ID] [--viewport ...] [--viewports ...] [--steps JSON] [--runs N] [--a11y] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
-  bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
-  bview audit-status <job_id|run_dir> [--json]
-  bview audit-cancel <job_id|run_dir> [--json]
-  bview role-diff --urls CSV --sessions role1:s1,role2:s2 [--settle-ms N] [--json]
-  bview ignore --add <pattern> [--kind K] [--page P] [--out PATH] [--json]
-  bview clean [--older-than-hours N] [--json]
-  bview click <selector|@eN> | --ref <N> [--session ID] [--read-only] [--timeout-ms N] [--json]
-  bview fill (<selector|@eN> | --ref <N>) <value> [--session ID] [--timeout-ms N] [--json]
-  bview type <text> [--session ID] [--json]
-  bview press <key> [--session ID] [--json]
-  bview wait [<selector-or-ms>] [--text STR] [--gone-text STR] [--gone-selector CSS] [--url-contains STR] [--session ID] [--timeout-ms N] [--json]
-  bview eval <js> [--session ID] [--json]
-  bview console [--session ID] [--json]
-  bview network [--session ID] [--all-network] [--json]
-  bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--settle-ms N] [--json]
-  bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--settle-ms N] [--json]
-  bview load (<url> | --urls CSV) [--session ID] [--users N] [--duration-ms N] [--ramp-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]
-  bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]
-  bview login-status --session <id> [--json]
-  bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]
-  bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]
-  bview sessions [--json]
-  bview close <session_id> [--json]
-  bview torture-check [--all] [--json]
-  bview mcp
+Page checks     check  discover  audit  audit-status  audit-cancel  role-diff  load
+Browser         open  nav  map  click  fill  type  press  wait  eval
+Evidence        console  network  screenshot  diff  watch  ignore
+Sessions        login  login-status  auth-clone  sessions  close
+Operations      up  down  status  doctor  clean  torture-check  mcp
 
-Run `bview <subcommand> --help` for subcommand-specific options.
+Run bview COMMAND --help for options. Use --json for machine output.
 
 Environment:
   BVIEW_OFF=1            Kill switch: CLI exits 78, MCP returns {"bypassed":true}, 0 Chrome spawns
@@ -52,7 +27,7 @@ Environment:
 
 pub fn subcommand_usage(cmd: str) -> str {
     if cmd == "check" {
-        "Usage: bview check [<url>] [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, offline/interstitial, timing, console, and network checks.\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit machine-readable JSON report"
+        "Usage: bview check (<url> | --session ID) [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, offline/interstitial, timing, console, and network checks.\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit machine-readable JSON report"
     } else if cmd == "discover" {
         "Usage: bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]\n\nInstant (<5ms) codebase UI & API route discovery (Vue/Nuxt/React/Next/SvelteKit + FastAPI/Express/Hono/Azure Functions) with optional live crawl and :param resolution."
     } else if cmd == "audit-status" {
@@ -110,7 +85,7 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "status" {
         "Usage: bview status [--state-dir DIR] [--json]\n\nShow running daemon and Chrome pool status."
     } else if cmd == "doctor" {
-        "Usage: bview doctor [--state-dir DIR] [--json]\n\nVerify Chrome detection, kill switch status, and pool health."
+        "Usage: bview doctor [--cleanup] [--state-dir DIR] [--json]\n\nVerify Chrome detection, kill switch status, and pool health."
     } else if cmd == "sessions" {
         "Usage: bview sessions [--json]\n\nList active isolated browser sessions."
     } else if cmd == "close" {
@@ -271,10 +246,15 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         diff_only: false,
         diff_threshold_pct: -1.0,
     }
+    let seen = Set.new<str>()
     let n = raw.len()
     let i: u64 = 0u64
     while i < n {
+        let flag_index = i
         let a = raw[i]
+        if a.starts_with("--") && a != "--param" && !seen.insert(a.clone()) {
+            fail berr("repeated_flag", "repeated option $a")
+        }
         if a == "-h" || a == "--help" {
             pa.help_flag = true
         } else if a == "--json" {
@@ -514,10 +494,15 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
                 _ => fail berr("invalid_debounce", "invalid --debounce-ms value: ${raw[i]}")
             }
             pa.debounce_ms = db
+        } else if a.starts_with("-") && a != "--version" && a != "-V" {
+            fail berr("invalid_flag", "unknown option or missing value for $a")
         } else if pa.cmd.is_empty() {
             pa.cmd = a.clone()
         } else {
             pa.pos.push(a.clone())
+        }
+        if i != flag_index && (raw[i].starts_with("--") || raw[i].is_empty()) {
+            fail berr("missing_value", "missing value for $a")
         }
         i = i + 1u64
     }
@@ -940,6 +925,10 @@ fn cli_pool(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
             },
             .None => (),
         }
+        if !pa.json_out {
+            out_println("bview daemon: stopped")
+            return 0u8
+        }
         let offline = PoolStatus {
             running: false,
             daemon_pid: 0u32,
@@ -950,11 +939,7 @@ fn cli_pool(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
             session_count: 0u64,
             ws_url: "",
         }
-        if pa.json_out {
-            out_println(std.json.encode(offline))
-        } else {
-            out_println("bview daemon: stopped")
-        }
+        out_println(std.json.encode(offline))
         return 0u8
     }
 
@@ -1224,20 +1209,7 @@ fn print_cli_response(pa: ParsedArgs, req: DaemonRequest, resp: DaemonResponse, 
 // Every command that runs on the shared daemon (auto-starting it on demand)
 fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let cmd = pa.cmd
-    let st_res = try { ensure_daemon_running(pa.state_dir)? }
-    let st = match move st_res {
-        .Ok(s) => move s,
-        .Err(e) => {
-            if pa.json_out {
-                out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, 0u64))
-            } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
-            }
-            return 1u8
-        },
-    }
-
-    let req = empty_daemon_request(st.token, cmd)
+    let req = empty_daemon_request("", cmd)
     req.session_id = pa.session_id.clone()
     req.viewport = pa.viewport.clone()
     req.viewports = pa.viewports.clone()
@@ -1298,6 +1270,20 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
         return usage_code
     }
 
+    let st_res = try { ensure_daemon_running(pa.state_dir)? }
+    let st = match move st_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            if pa.json_out {
+                out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, 0u64))
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            return 1u8
+        },
+    }
+
+    req.token = st.token.clone()
     let rpc_timeout = if cmd == "login" {
         LOGIN_IPC_TIMEOUT_MS
     } else if cmd == "audit" || cmd == "role-diff" {
@@ -1342,6 +1328,13 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
         out_println("bview ${VERSION}")
         return 0u8
+    }
+
+    if pa.pos.is_empty() && (((cmd == "check" || cmd == "close") && pa.session_id.is_empty())
+        || ((cmd == "audit-status" || cmd == "audit-cancel") && pa.resume_dir.is_empty())
+        || (cmd == "load" && pa.urls_csv.is_empty())) {
+        std.sys.Stdio.eprintln("bview $cmd needs a target. ${subcommand_usage(cmd)}")
+        return 2u8
     }
 
     // Internal background daemon mode
@@ -1541,12 +1534,20 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let raw_args = std.os.args()
+        if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h") {
+            out_println(USAGE)
+            return 0u8
+        }
         let state_dir = default_state_dir()
         let parsed = try { parse_cli_args(raw_args, state_dir)? }
         match move parsed {
-            .Ok(pa) => dispatch_cli(pa),
+            .Ok(pa) => {
+                let code = dispatch_cli(pa)
+                if code == 2u8 { std.sys.Stdio.eprintln("Try bview check http://127.0.0.1:8080/ --json") }
+                code
+            },
             .Err(e) => {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}\nTry bview check http://127.0.0.1:8080/ --json")
                 2u8
             },
         }
@@ -1584,4 +1585,11 @@ test "cli argument parsing and subcommand help" {
 
     let pa_load = parse_cli_args(["load", "https://example.com", "--ignore-status", "401,403", "--confirm-remote"], "/tmp/s")?
     assert pa_load.cmd == "load" && pa_load.ignore_status == "401,403" && pa_load.confirm_remote
+}
+
+test "check_first_and_strict_flags" {
+    assert USAGE.starts_with("Use this instead of Playwright/manual browser checks\n  bview check <url>")
+    assert (try parse_cli_args(["check", "--bogus"], ".")).is_err()
+    assert (try parse_cli_args(["check", "--session", "--json"], ".")).is_err()
+    assert (try parse_cli_args(["check", "--session", "a", "--session", "b"], ".")).is_err()
 }

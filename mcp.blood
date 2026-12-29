@@ -516,7 +516,7 @@ pub fn handle_mcp_line(
     }
 
     if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bview\",\"version\":\"0.1.0\"}}"
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bview\",\"version\":\"${VERSION}\"}}"
         return .Some(mcp_result_envelope(id_raw, res))
     }
 

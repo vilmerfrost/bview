@@ -1,6 +1,6 @@
 # bview Status
 
-**Current Version:** `0.1.0` (Blood `0.0.25`)  
+**Current Version:** `1.5.0` (Blood `0.0.26`)
 **Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + 37/37 Adversarial Torture Suite
 
 ## Completed Capabilities

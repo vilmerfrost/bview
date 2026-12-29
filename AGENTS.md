@@ -9,10 +9,10 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
-- Use Blood `0.0.25` (`blood` on `PATH`).
+## Blood `0.0.26` Hard Laws
+- Use Blood `0.0.26` (`blood` on `PATH`).
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits.
@@ -33,3 +33,5 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `--diff-only` (`visual.blood`) must emit zero image bytes on a clean match and at most one WebP (`<= 60 KB`) on a regression.
 - Keep MCP `tools/list` below `6.5 KB` (the unit test enforces `6,144 B`); do not add tool descriptions for new flags.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
+
+Build with `blood build --release -o bview` before the release test run. The `cli_contract_bview` test exercises that binary when present.

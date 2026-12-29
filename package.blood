@@ -1,6 +1,6 @@
 Package {
     name: "bview"
-    version: "0.1.0"
+    version: "1.5.0"
     entry: "bview.main"
     deps: [
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }

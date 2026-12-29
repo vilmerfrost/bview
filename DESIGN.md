@@ -1,6 +1,6 @@
 # bview Design
 
-`bview` is a pure-Blood (`0.0.25`) headless browser pool, CDP client, compact DOM mapper, deterministic geometry visual-QA engine, and stdio MCP server. It requires only a locally installed Chrome or Chromium binary—zero Node, zero Playwright, and zero Python.
+`bview` is a pure-Blood (`0.0.26`) headless browser pool, CDP client, compact DOM mapper, deterministic geometry visual-QA engine, and stdio MCP server. It requires only a locally installed Chrome or Chromium binary—zero Node, zero Playwright, and zero Python.
 
 ## Module Architecture
 

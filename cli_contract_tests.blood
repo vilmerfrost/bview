@@ -1,0 +1,37 @@
+namespace bview
+
+// Exercise the release entry point, including its exit status and diagnostics.
+// Build with blood build --release -o bview before running release checks.
+priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let output = std.sys.Process.run_status(std.sys.Command {
+        program: "./bview", args: args.clone(), cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000u64,
+    })?
+    let code = match output.status { .Code { code } => code, _ => 255u8 }
+    assert code == expected
+    if expected == 0u8 { std.text.from_utf8_lossy(output.stdout) } else { std.text.from_utf8_lossy(output.stderr) }
+}
+
+test "cli_contract_bview" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./bview")? {
+            assert cli_probe(["--version"], 0u8)?.trim() == "bview 1.5.0"
+            let help = cli_probe(["--help"], 0u8)?
+            assert help.contains("Playwright/manual browser checks") && help.contains("check http://127.0.0.1:8080/")
+            for sub in "open nav check map click fill press type eval wait console network screenshot sessions close diff watch up down status doctor discover ignore audit audit-cancel audit-status role-diff load login login-status auth-clone clean torture-check mcp version".split(" ") {
+                assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
+            }
+            let bad: Vec<(Vec<str>, str)> = [
+                (["check", "--unknown"], "--unknown"),
+                (["check", "--session"], "--session"),
+                (["check", "--session", "--json"], "--session"),
+                (["check", "--json", "--json"], "--json"),
+                (["check"], "target"),
+            ]
+            for (args, name) in bad {
+                let error = cli_probe(args, 2u8)?
+                assert error.contains(name) && error.contains("Try bview ")
+            }
+        }
+    }
+}
