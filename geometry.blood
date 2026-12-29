@@ -2746,6 +2746,17 @@ pub fn classify_geometry_bugs_opts(
         }
     }
 
+    append_runtime_bugs(mut bugs, viewport_name, console_logs, network_logs)
+    bugs
+}
+
+// Keep runtime diagnostics after layout findings in the original event order.
+fn append_runtime_bugs(
+    mut bugs: Vec<Bug>,
+    viewport_name: str,
+    console_logs: Vec<ConsoleEntry>,
+    network_logs: Vec<NetworkEntry>,
+) {
     // Pass 3: Runtime console errors & uncaught JS exceptions
     for c in console_logs {
         if c.is_exception {
@@ -2814,7 +2825,6 @@ pub fn classify_geometry_bugs_opts(
         }
     }
 
-    bugs
 }
 
 test "pure blood geometry math catches bugs and respects zero-fp exemptions" {

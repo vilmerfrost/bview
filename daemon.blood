@@ -776,6 +776,14 @@ fn handle_session_request(
                 session_failure(mut client, mut sess, want, e)
             },
         }
+    } else if cmd == "upload" {
+        match try { session_upload(mut client, mut sess, act_opts, req.files)? } {
+            .Ok(result) => daemon_ok(result),
+            .Err(e) => {
+                let want = ref_target(sess, "upload", act_opts.selector, act_opts.ref_id, act_opts.by_ref)
+                session_failure(mut client, mut sess, want, e)
+            },
+        }
     } else if cmd == "fill" {
         match try { session_fill_opts(mut client, mut sess, act_opts, req.value)? } {
             .Ok(sel) => daemon_ok("{\"filled\":true,\"selector\":${json_quote(sel)}}"),

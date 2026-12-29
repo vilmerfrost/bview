@@ -1,6 +1,14 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bsafe"
+      url: "https://github.com/vilmerfrost/bsafe.git"
+      version: "0.1.0"
+      commit: "bd21c96f58007b7b8d8dda26775241bd849f531b"
+      hash: "blake3:d48adef95198c10bfe761948d36d2b4eb18a66d29fb807f44e765f7ff6803c01"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
       version: "0.1.0"

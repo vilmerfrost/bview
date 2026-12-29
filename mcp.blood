@@ -1,9 +1,9 @@
 namespace bview
 
 // Dedicated Stdio JSON-RPC 2.0 MCP Server (`bview mcp`)
-// Keep the full 20-tool input contract. Only describe ambiguous union inputs.
+// Keep the full 21-tool input contract. Only describe ambiguous union inputs.
 
-const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","description":"Routes (dir,base_url,crawl,params).","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","description":"Audit (urls|from_repo,steps).","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{"description":"[{action,selector,value,text,url}]"},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"portable_html":{"type":"boolean"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"ignore":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_audit_status","description":"Poll (job_id).","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","description":"Cancel (job_id).","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","description":"Check (url|session_id,steps).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string"},"viewport":{"type":"string"},"steps":{"description":"[{action,selector,value,text,url}]"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"clear_errors":{"type":"boolean"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Map (url,session_id,viewport).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_open","description":"Open (url,session_id,viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_click","description":"Click (selector|ref,session_id).","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}}},{"name":"bview_fill","description":"Fill (selector|ref,value,session_id).","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait (target,text,gone_text).","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Console (session_id).","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Network (session_id,all_network).","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"}}}},{"name":"bview_sessions","description":"Sessions (no args).","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close (session_id).","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Doctor (cleanup).","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"}}}},{"name":"bview_login","description":"Login (grant,session_id,url).","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","description":"Login state (session_id).","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone auth (from,to).","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","description":"Load (url|urls,users,mode).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"description":"CSV or array"},"session_id":{"type":"string"},"auth_clone":{"description":"Bool or session ID"},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"duration_sec":{"type":"number"},"ramp_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"ignore_status":{"type":"string"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","description":"Role diff (urls,sessions).","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{"description":"CSV or array"},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}}]}"#
+const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{"description":"[{action,selector,ref,file,files,value,text,url}]"},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"portable_html":{"type":"boolean"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"ignore":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_audit_status","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string"},"viewport":{"type":"string"},"steps":{"description":"[{action,selector,ref,file,files,value,text,url}]"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"clear_errors":{"type":"boolean"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_open","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_click","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}}},{"name":"bview_fill","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Console.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Network.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"}}}},{"name":"bview_sessions","description":"Sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Doctor.","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"}}}},{"name":"bview_login","description":"Login.","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","description":"Login state.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone auth.","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","description":"Load.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"description":"CSV or array"},"session_id":{"type":"string"},"auth_clone":{"description":"Bool or session ID"},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"duration_sec":{"type":"number"},"ramp_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"ignore_status":{"type":"string"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","description":"Role diff.","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{"description":"CSV or array"},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_upload","description":"Select local files.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"file":{"type":"string"},"files":{"type":"array","items":{"type":"string"},"minItems":1},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}},"additionalProperties":false,"allOf":[{"oneOf":[{"required":["selector"]},{"required":["ref"]}]},{"oneOf":[{"required":["file"]},{"required":["files"]}]}]}}]}"#
 
 fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
@@ -169,6 +169,8 @@ fn mcp_tool_valid_fields(tool_name: str) -> Option<Vec<str>> {
         .Some(["url", "session_id", "viewport", "read_only", "settle_ms", "timeout_ms"])
     } else if tool_name == "bview_click" {
         .Some(["selector", "ref", "session_id", "read_only", "timeout_ms"])
+    } else if tool_name == "bview_upload" {
+        .Some(["selector", "ref", "file", "files", "session_id", "timeout_ms"])
     } else if tool_name == "bview_fill" {
         .Some(["selector", "ref", "value", "session_id", "timeout_ms"])
     } else if tool_name == "bview_wait" {
@@ -206,7 +208,10 @@ fn validate_mcp_tool_args(tool_name: str, args_opt: Option<std.json.Cursor>) fai
             validate_json_object_keys(c, allowed, "tool '${tool_name}'")?
         }
     }
-    if tool_name == "bview_fill" {
+    if tool_name == "bview_upload" {
+        let .Some(c) = args_opt else { fail berr("invalid_args", "bview_upload requires a target and files") }
+        let _ = decode_upload(c)?
+    } else if tool_name == "bview_fill" {
         if mcp_arg_str(args_opt, "value").is_empty() {
             fail berr("invalid_args", "bview_fill requires non-empty 'value' (valid fields: ${format_valid_fields(allowed)})")
         }
@@ -416,13 +421,7 @@ fn dispatch_mcp_tool(
         }
     }
 
-    let st_res = try { ensure_daemon_running(state_dir)? }
-    let st = match move st_res {
-        .Ok(s) => move s,
-        .Err(e) => return (format_error_json_ctx(state_dir, e.code, e.message, 0u64), true),
-    }
-
-    let req = empty_daemon_request(st.token, "")
+    let req = empty_daemon_request("", "")
     req.session_id = mcp_arg_str(args_opt, "session_id")
     req.timeout_ms = mcp_arg_u64(args_opt, "timeout_ms", 10000u64)
     req.settle_ms = mcp_arg_u64(args_opt, "settle_ms", DEFAULT_SETTLE_MS)
@@ -504,6 +503,16 @@ fn dispatch_mcp_tool(
             req.by_ref = true
             req.ref_id = mcp_arg_ref_id(args_opt, "ref")
         }
+    } else if tool_name == "bview_upload" {
+        req.cmd = "upload"
+        let .Some(c) = args_opt else { return (format_error_json("invalid_args", "missing upload arguments"), true) }
+        match try { decode_upload(c)? } {
+            .Ok(st) => {
+                req.selector = st.selector.clone()
+                req.files = st.files.clone()
+            },
+            .Err(e) => return (format_error_json(e.code, e.message), true),
+        }
     } else if tool_name == "bview_fill" {
         req.cmd = "fill"
         req.selector = mcp_arg_str(args_opt, "selector")
@@ -545,6 +554,14 @@ fn dispatch_mcp_tool(
         return (format_error_json("unknown_tool", "unknown tool: ${tool_name}"), true)
     }
 
+    if try { prepare_uploads(mut req)? } is .Err(e) {
+        return (format_error_json(e.code, e.message), true)
+    }
+    let st = match try { ensure_daemon_running(state_dir)? } {
+        .Ok(s) => move s,
+        .Err(e) => return (format_error_json_ctx(state_dir, e.code, e.message, 0u64), true),
+    }
+    req.token = st.token.clone()
     let rpc_timeout = if req.cmd == "login" {
         LOGIN_IPC_TIMEOUT_MS
     } else if req.cmd == "audit" || req.cmd == "role-diff" {
@@ -563,7 +580,7 @@ fn dispatch_mcp_tool(
             if resp.ok {
                 (resp.payload_json, false)
             } else if !resp.payload_json.is_empty() {
-                // Click, fill and check failures carry ready-made recovery JSON
+                // Click, fill, upload and check failures carry ready-made recovery JSON
                 (resp.payload_json, true)
             } else {
                 (format_error_json_ctx(state_dir, resp.error_code, resp.error_message, rt.elapsed_ms()), true)
@@ -755,8 +772,8 @@ test "compact tools list keeps all tool names and required inputs" {
         assert reply.len() + 1 < 6144
         let _ = std.json.decode<std.json.Value>(reply)?
         let tools = std.json.Cursor.new(reply).field("result")?.field("tools")?
-        let names: Vec<str> = ["bview_discover", "bview_audit", "bview_audit_status", "bview_audit_cancel", "bview_check", "bview_map", "bview_open", "bview_click", "bview_fill", "bview_wait", "bview_console", "bview_network", "bview_sessions", "bview_close", "bview_doctor", "bview_login", "bview_login_status", "bview_auth_clone", "bview_load", "bview_role_diff"]
-        let required: Vec<str> = ["", "", "[\"job_id\"]", "[\"job_id\"]", "", "", "[\"url\"]", "", "[\"value\"]", "", "", "", "", "[\"session_id\"]", "", "[\"grant\"]", "[\"session_id\"]", "[\"from\",\"to\"]", "", "[\"urls\",\"sessions\"]"]
+        let names: Vec<str> = ["bview_discover", "bview_audit", "bview_audit_status", "bview_audit_cancel", "bview_check", "bview_map", "bview_open", "bview_click", "bview_fill", "bview_wait", "bview_console", "bview_network", "bview_sessions", "bview_close", "bview_doctor", "bview_login", "bview_login_status", "bview_auth_clone", "bview_load", "bview_role_diff", "bview_upload"]
+        let required: Vec<str> = ["", "", "[\"job_id\"]", "[\"job_id\"]", "", "", "[\"url\"]", "", "[\"value\"]", "", "", "", "", "[\"session_id\"]", "", "[\"grant\"]", "[\"session_id\"]", "[\"from\",\"to\"]", "", "[\"urls\",\"sessions\"]", ""]
         for i in 0u64..names.len() {
             let tool = tools.index(i)?
             assert tool.field("name")?.as_str()? == names[i]

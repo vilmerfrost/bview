@@ -33,7 +33,7 @@ Fixture: realistic bloated modern SPA (`> 40 KB` nested wrapper `<div>`s, utilit
 | `bview map` compact region-grouped JSON (`elements` omitted by default) | `835 B` | **`-98.79%`** |
 | `bview check` JSON receipt | `1,039 B` | **`-98.50%`** |
 
-## Adversarial Torture Suite (`./bview torture-check --all`)
+## Historical 37-case Adversarial Torture Suite (`./bview torture-check --all`)
 
 Total end-to-end suite time: **`113,811 ms`** (**`37/37 PASS`**, `0` leftover Chrome processes):
 

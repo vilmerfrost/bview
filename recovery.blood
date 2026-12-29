@@ -1,6 +1,6 @@
 namespace bview
 
-// Self-healing failure hints for click, fill and check (CLI `--json` and MCP).
+// Self-healing failure hints for click, fill, upload and check (CLI `--json` and MCP).
 // A failed action returns WHY it failed, WHERE the page is now, and the top 3 live refs that
 // best match the lost target. The agent can then recover on its next call.
 
@@ -64,7 +64,7 @@ pub fn recovery_error_code(code: str) -> str {
     if code == "cdp_timeout" || code == "wait_timeout" || code == "nav_timeout" {
         return "ACTION_TIMEOUT"
     }
-    let known: Vec<str> = ["STALE_REF", "REF_NOT_FOUND", "ELEMENT_NOT_FOUND", "DETACHED_ELEMENT", "OBSCURED_ELEMENT", "ACTION_TIMEOUT", "AUTH_REDIRECT"]
+    let known: Vec<str> = ["STALE_REF", "REF_NOT_FOUND", "ELEMENT_NOT_FOUND", "NOT_FILE_INPUT", "MULTIPLE_NOT_ALLOWED", "DETACHED_ELEMENT", "OBSCURED_ELEMENT", "ACTION_TIMEOUT", "AUTH_REDIRECT"]
     if known.contains(code) { code.clone() } else { "" }
 }
 
@@ -214,6 +214,7 @@ fn is_suggestable(el: MapElement, action: str) -> bool {
         return false
     }
     let role = effective_role(el.tag, el.role, el.input_type)
+    if action == "upload" { return el.tag == "input" && el.input_type == "file" }
     if action == "fill" {
         return (el.tag == "input" || el.tag == "textarea") && !is_clickable_role(role)
     }

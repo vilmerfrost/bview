@@ -371,7 +371,7 @@ pub fn validate_json_object_keys(
 
 pub fn daemon_request_all_fields() -> Vec<str> {
     [
-        "token", "cmd", "session_id", "url", "viewport", "viewports", "selector", "ref_id", "by_ref", "value",
+        "token", "cmd", "session_id", "url", "viewport", "viewports", "selector", "ref_id", "by_ref", "files", "value",
         "timeout_ms", "settle_ms", "warn_ms", "out_path", "annotate_path", "full_page", "include_elements",
         "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "all_network", "clear_errors",
         "read_only", "grant", "config_path", "expect_selector", "from_session", "to_sessions", "wait_text",
@@ -388,6 +388,8 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
         ["token", "cmd", "session_id", "value", "timeout_ms"]
     } else if cmd == "click" {
         ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "read_only", "timeout_ms"]
+    } else if cmd == "upload" {
+        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "files", "timeout_ms"]
     } else if cmd == "fill" {
         ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "value", "timeout_ms"]
     } else if cmd == "wait" {
@@ -440,6 +442,7 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
 }
 
 fn daemon_field_has_default_value(key: str, val: std.json.Cursor) -> bool {
+    if key == "files" { return false }
     let k = match try { val.kind()? } {
         .Ok(kd) => kd,
         .Err(_) => return false,
@@ -524,6 +527,12 @@ pub fn validate_daemon_request_json(line: str) fails { BviewError } {
                 "daemon '${cmd}': field '${redact_text(key)}' is not valid for '${cmd}' (valid fields: ${format_valid_fields(cmd_fields)})",
             )
         }
+    }
+    if cmd == "upload" {
+        let req = try { std.json.decode<DaemonRequest>(line)? } catch {
+            _ => fail berr("invalid_args", "invalid upload request field type")
+        }
+        validate_upload(req.selector, req.by_ref, req.ref_id, req.files)?
     }
 }
 
@@ -853,6 +862,7 @@ pub struct MapReport {
 pub struct PreCheckStep {
     pub action: str,
     pub selector: str = "",
+    pub files: Vec<str> = [],
     pub value: str = "",
     pub text: str = "",
     pub timeout_ms: u64 = 5000u64,
@@ -1130,6 +1140,9 @@ pub struct DaemonRequest {
     pub selector: str = "",
     pub ref_id: u64 = 0u64,
     pub by_ref: bool = false,
+    // Older daemons reject unknown keys, even when their value is empty.
+    @std.Json(omit_empty)
+    pub files: Vec<str> = [],
     pub value: str = "",
     pub timeout_ms: u64 = 10000u64,
     pub settle_ms: u64 = 5000u64,

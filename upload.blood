@@ -1,0 +1,178 @@
+namespace bview
+
+// Resolve once and pass the live node handle to Chrome. Page scripts see the
+// selected files and native events, never the caller's local path strings.
+pub fn session_upload(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    opts: ClickOpts,
+    files: Vec<str>,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let paths = checked_upload_paths(files)?
+    let (_, resolver) = resolve_action_target(mut sess, opts.selector, opts.ref_id, opts.by_ref)?
+    let guard = if opts.by_ref {
+        let .Some(old) = resolve_ref(sess.refs, opts.ref_id) else { fail berr("STALE_REF", "map the file input again") }
+        "if (el.tagName.toLowerCase() !== ${json_quote(old.tag)} || __bvLabel(el) !== ${json_quote(old.label)}) return 'missing';"
+    } else { "" }
+    let expr = "(() => { ${resolver} let el; try { el = __bvResolve(); } catch { return 'missing'; } if (!el || !el.isConnected) return 'missing'; ${guard} if (el.tagName !== 'INPUT' || el.type !== 'file') return 'wrong'; if (${paths.len()} > 1 && !el.multiple) return 'single'; return el; })()"
+    let sid = sess.cdp_session_id
+    let budget = if opts.timeout_ms == 0 || opts.timeout_ms > ACTION_EVAL_MS { ACTION_EVAL_MS } else { opts.timeout_ms }
+    let timer = std.time.Timer.start()
+    let params = "{\"expression\":${json_quote(expr)},\"returnByValue\":false,\"silent\":true}"
+    let answer = try { client.call(sid, "Runtime.evaluate", params, budget)? } catch {
+        e => fail upload_cdp_error(e)
+    }
+    let cur = std.json.Cursor.new(answer)
+    let .Some(node) = cur_opt_field(cur, "result") else { fail berr("ELEMENT_NOT_FOUND", "cannot resolve upload target") }
+    let id = cur_str_or(node, "objectId", "")
+    if id.is_empty() || cur_str_or(node, "subtype", "") != "node" {
+        let reason = cur_str_or(node, "value", "")
+        if reason == "wrong" { fail berr("NOT_FILE_INPUT", "upload requires an <input type=\"file\">") }
+        if reason == "single" { fail berr("MULTIPLE_NOT_ALLOWED", "uploading several files requires a multiple file input") }
+        if opts.by_ref { fail berr("STALE_REF", "upload target changed since the last map") }
+        fail berr("ELEMENT_NOT_FOUND", "upload selector did not match a live element")
+    }
+    let handle = json_quote(id)
+    defer {
+        let _ = try { client.call(sid, "Runtime.releaseObject", "{\"objectId\":${handle}}", 500)? }
+    }
+    let elapsed = timer.elapsed_ms()
+    if elapsed >= budget { fail berr("ACTION_TIMEOUT", "upload timed out") }
+    let payload = "{\"objectId\":${handle},\"files\":${std.json.encode(paths)}}"
+    let _ = try { client.call(sid, "DOM.setFileInputFiles", payload, budget - elapsed)? } catch {
+        e => fail upload_cdp_error(e)
+    }
+    sess.last_used_ms = now_ms()
+    let names: Vec<str> = []
+    for path in paths { names.push(redact_text(std.path.file_name(path) ?? "")) }
+    "{\"uploaded\":true,\"files\":${std.json.encode(names)},\"count\":${names.len()}}"
+}
+
+test "upload strictly validates daemon, step and MCP arguments" {
+    assert !std.json.encode(empty_daemon_request("", "map")).contains("\"files\"")
+    validate_daemon_request_json(r#"{"cmd":"upload","selector":"input","files":["a"]}"#)?
+    assert (try validate_daemon_request_json(r#"{"cmd":"upload","selector":"input","files":["a"],"typo":1}"#)) is .Err(e) && e.code == "unknown_field"
+    assert (try validate_daemon_request_json(r#"{"cmd":"upload","selector":"input"}"#)).is_err()
+    assert (try validate_daemon_request_json(r#"{"cmd":"upload","files":["a"]}"#)).is_err()
+    assert (try validate_daemon_request_json(r#"{"cmd":"click","selector":"input","files":["a"]}"#)).is_err()
+    for arg in [r#"{"selector":"input","files":["a"],"typo":1}"#, r#"{"files":["a"]}"#, r#"{"ref":1}"#,
+        r#"{"ref":0,"file":"a"}"#, r#"{"ref":"bad","file":"a"}"#, r#"{"ref":1,"selector":"input","file":"a"}"#,
+        r#"{"ref":2,"file":"a","files":["b"]}"#, r#"{"selector":"input","files":[]}"#, r#"{"ref":1,"files":["a",""]}"#,
+        r#"{"ref":2,"files":"a"}"#, r#"{"ref":2,"files":[1]}"#, r#"{"ref":2,"file":false}"#] {
+        assert (try validate_mcp_tool_args("bview_upload", .Some(std.json.Cursor.new(arg)))).is_err()
+        let step = "[{\"action\":\"upload\",${str_slice_copy(arg, 1, arg.len())}]"
+        assert (try parse_pre_check_steps(step)).is_err()
+    }
+    let ok = parse_pre_check_steps(r#"[{"action":"upload","ref":3,"file":"a"},{"action":"upload","selector":"input","files":["a","b"]}]"#)?
+    assert ok[0].selector == "@e3" && ok[1].files.len() == 2
+}
+
+test "upload checks every file, rejects folders and fences resolved symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bview-upload")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("ok.csv")?
+        std.sys.write_text(path, "a,b")?
+        let paths = checked_upload_paths([path.clone()])?
+        assert paths[0] == std.sys.Fs.resolve(path)?
+        let missing = dir.join("missing.csv")?
+        assert (try checked_upload_paths([path.clone(), missing])) is .Err(e) && e.code == "invalid_file"
+        assert (try checked_upload_paths([dir.path()])).is_err()
+        let alias = dir.join("alias.csv")?
+        std.sys.Fs.symlink("fixture.pem", alias)?
+        assert (try checked_upload_paths([alias.clone()])) is .Err(f) && f.code == "file_denied"
+    }
+}
+
+fn upload_cdp_error(e: BviewError) -> BviewError {
+    if e.code == "cdp_timeout" { return berr("ACTION_TIMEOUT", "upload timed out") }
+    berr(e.code, "Chrome could not select files on the upload target")
+}
+
+// MCP and steps share one strict input shape. Encode refs as @eN for the
+// existing selector/ref dispatcher, including when a step crosses the RPC boundary.
+pub fn validate_upload(selector: str, by_ref: bool, ref_id: u64, files: Vec<str>) fails { BviewError } {
+    let sel = selector.trim()
+    if by_ref != (ref_id > 0) || by_ref != sel.is_empty() ||
+       (sel.starts_with("@e") && (parse_ref_id_str(sel) ?? 0) == 0) {
+        fail berr("invalid_args", "upload requires exactly one selector or positive ref")
+    }
+    if files.is_empty() { fail berr("invalid_args", "upload requires one or more files") }
+    for path in files {
+        if path.trim().is_empty() { fail berr("invalid_args", "upload requires non-empty file paths") }
+    }
+}
+
+pub fn decode_upload(c: std.json.Cursor) -> PreCheckStep fails { BviewError } {
+    let args: Option<std.json.Cursor> = .Some(c)
+    if mcp_has_arg(args, "selector") == mcp_has_arg(args, "ref") ||
+       mcp_has_arg(args, "file") == mcp_has_arg(args, "files") {
+        fail berr("invalid_args", "upload requires selector or ref and file or files, exactly one of each")
+    }
+    let by_ref = mcp_has_arg(args, "ref")
+    let id = mcp_arg_ref_id(args, "ref")
+    let sel = mcp_arg_str(args, "selector")
+    let files: Vec<str> = if mcp_has_arg(args, "file") {
+        [mcp_arg_str(args, "file")]
+    } else {
+        try { std.json.decode<Vec<str>>(cursor_raw_str(c.field("files")?))? } catch {
+            _ => fail berr("invalid_args", "upload files must be a non-empty array of strings")
+        }
+    }
+    validate_upload(sel, by_ref, id, files)?
+    let timeout = try { c.u64_or("timeout_ms", ACTION_EVAL_MS)? } catch {
+        _ => fail berr("invalid_args", "upload timeout_ms must be an unsigned integer")
+    }
+    let url = try { c.str_or("url", "")? } catch {
+        _ => fail berr("invalid_args", "upload url must be a string")
+    }
+    if mcp_has_arg(args, "session_id") && cur_opt_str(c, "session_id").is_none() {
+        fail berr("invalid_args", "upload session_id must be a string")
+    }
+    PreCheckStep { action: "upload", selector: if by_ref { "@e${id}" } else { sel }, files, timeout_ms: timeout, url }
+}
+
+// Never echo paths in diagnostics. Check both spellings so a symlink cannot
+// disguise a credential. Open without following a swapped final link or blocking on a FIFO.
+fn checked_upload_paths(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BviewError } {
+    let paths: Vec<str> = []
+    for i in 0..files.len() {
+        let path = files[i]
+        let bad = berr("invalid_file", "upload file #${i + 1} must be an existing readable regular file")
+        let denied = berr("file_denied", "upload file #${i + 1} blocked by the secret-file fence")
+        if !bsafe.fence.check_path(.default(), path).is_allowed() { fail denied }
+        let abs = try { std.sys.Fs.resolve(path)? } catch { _ => fail bad }
+        if !bsafe.fence.check_path(.default(), abs).is_allowed() { fail denied }
+        let fd = try { std.sys.Fs.open(abs, .ReadNonBlockNoFollow)? } catch { _ => fail bad }
+        let meta = try { std.sys.Fs.stat_fd(fd)? }
+        try { std.sys.Fs.close(move fd)? } catch { _ => fail bad }
+        let .Ok(info) = meta else { fail bad }
+        if !(info.kind is .File) || (info.mode != 0 && (info.mode & 0o444u16) == 0) { fail bad }
+        paths.push(abs)
+    }
+    paths
+}
+
+// Resolve in the caller's working directory before contacting a long-lived daemon.
+// Keep other steps byte-for-byte, including their action-specific key sets.
+pub fn prepare_uploads(mut req: DaemonRequest) needs { std.sys.Fs } fails { BviewError } {
+    if req.cmd == "upload" {
+        validate_upload(req.selector, req.by_ref, req.ref_id, req.files)?
+        req.files = checked_upload_paths(req.files)?
+    }
+    if !req.steps_json.trim().starts_with("[") { return }
+    let steps = parse_pre_check_steps(req.steps_json)?
+    let raw = std.json.Cursor.new(req.steps_json)
+    let parts: Vec<str> = []
+    for st in steps {
+        let el = try { raw.next_elem()? } catch { _ => fail berr("invalid_steps", "invalid step array") }
+        let .Some(c) = el else { fail berr("invalid_steps", "missing step") }
+        if st.action == "upload" {
+            let paths = checked_upload_paths(st.files)?
+            parts.push("{\"action\":\"upload\",\"selector\":${json_quote(st.selector)},\"files\":${std.json.encode(paths)},\"timeout_ms\":${st.timeout_ms},\"url\":${json_quote(st.url)}}")
+        } else {
+            parts.push(cursor_raw_str(c))
+        }
+    }
+    req.steps_json = "[${std.text.join(parts, ",")}]"
+}

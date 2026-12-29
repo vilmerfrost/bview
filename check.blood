@@ -704,6 +704,8 @@ pub fn session_hover(
 fn step_valid_fields(act: str) -> Option<Vec<str>> {
     if act == "click" || act == "hover" {
         .Some(["action", "selector", "timeout_ms", "url"])
+    } else if act == "upload" {
+        .Some(["action", "selector", "ref", "file", "files", "timeout_ms", "url"])
     } else if act == "fill" {
         .Some(["action", "selector", "value", "timeout_ms", "url"])
     } else if act == "press" || act == "type" {
@@ -721,7 +723,7 @@ fn decode_strict_pre_check_step(cur: std.json.Cursor, idx: u64) -> PreCheckStep 
         .Err(e) => fail berr("invalid_steps", "step[${idx}]: malformed JSON (${e.format()})"),
     }
     if !(kind is .Object) {
-        fail berr("invalid_steps", "step[${idx}]: expected JSON object with 'action' (valid actions: click, fill, hover, press, type, wait)")
+        fail berr("invalid_steps", "step[${idx}]: expected JSON object with 'action' (valid actions: click, fill, upload, hover, press, type, wait)")
     }
     let raw_act = match try { cur.str_or("action", "")? } {
         .Ok(a) => a,
@@ -729,9 +731,10 @@ fn decode_strict_pre_check_step(cur: std.json.Cursor, idx: u64) -> PreCheckStep 
     }
     let act = ascii_lower(raw_act.trim())
     let .Some(valid) = step_valid_fields(act) else {
-        fail berr("invalid_steps", "step[${idx}]: unsupported or missing action '${redact_text(raw_act)}' (valid actions: click, fill, hover, press, type, wait)")
+        fail berr("invalid_steps", "step[${idx}]: unsupported or missing action '${redact_text(raw_act)}' (valid actions: click, fill, upload, hover, press, type, wait)")
     }
     validate_json_object_keys(cur, valid, "step[${idx}] action '${act}'")?
+    if act == "upload" { return decode_upload(cur)? }
     let raw_bytes = match try { cur.raw()? } {
         .Ok(r) => std.text.from_utf8_lossy(r),
         .Err(e) => fail berr("invalid_steps", "step[${idx}]: failed to read step JSON (${e.format()})"),
@@ -826,7 +829,7 @@ pub fn parse_pre_check_steps(raw: str) -> Vec<PreCheckStep> fails { BviewError }
                 fail berr("invalid_steps", "fill shorthand requires fill:selector=value")
             }
         } else {
-            fail berr("invalid_steps", "unsupported step action '${act}' (valid actions: click, fill, hover, press, type, wait)")
+            fail berr("invalid_steps", "unsupported step action '${act}' (valid actions: click, fill, upload, hover, press, type, wait)")
         }
     }
     out
@@ -838,7 +841,7 @@ pub fn execute_pre_check_steps(
     steps_json: str,
     page_url: str,
     settle_ms: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     if steps_json.trim().is_empty() {
         return
     }
@@ -865,6 +868,12 @@ pub fn execute_pre_check_steps(
                 by_ref: false,
                 read_only_override: false,
             })?
+            ran_any = true
+        } else if act == "upload" {
+            let id = if st.selector.trim().starts_with("@e") { parse_ref_id_str(st.selector) ?? 0 } else { 0 }
+            let _ = session_upload(mut client, mut sess, ClickOpts {
+                selector: st.selector.clone(), ref_id: id, by_ref: id > 0, read_only_override: false, timeout_ms: to,
+            }, st.files)?
             ran_any = true
         } else if act == "fill" {
             let _ = session_fill(mut client, mut sess, st.selector, 0u64, false, st.value)?
@@ -1070,7 +1079,7 @@ pub struct ClickOpts {
     pub timeout_ms: u64 = ACTION_EVAL_MS,
 }
 
-// Upper bound for one click/fill script. `--timeout-ms` can only lower it.
+// Upper bound for click, fill and upload. `--timeout-ms` can only lower it.
 pub const ACTION_EVAL_MS: u64 = 5000u64
 
 pub fn session_check_opts(
@@ -2075,7 +2084,7 @@ pub fn is_readonly_click_blocked(info: ClickInspectInfo) -> bool {
     !is_nav && (is_submit || is_destructive_action_label(info.label))
 }
 
-// In-page helpers for click and fill. `__bvLabel` mirrors the label rule of `EXTRACT_MAP_JS`.
+// In-page helpers for click, fill and upload. `__bvLabel` mirrors the label rule of `EXTRACT_MAP_JS`.
 const ACTION_HELPERS_JS: str = r#"
   function __bvLabel(el) {
     const n = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -2135,8 +2144,8 @@ priv fn build_resolve_target_js(by_ref: bool, ref_id: u64, fallback_sel: str, ol
     "${ACTION_HELPERS_JS} ${resolve}"
 }
 
-// Resolve what a click/fill should act on: (display selector, in-page resolver JS)
-priv fn resolve_action_target(mut sess: BrowserSession, selector: str, ref_id: u64, by_ref: bool) -> (str, str) fails { BviewError } {
+// Resolve a click, fill or upload target (display selector, in-page resolver JS).
+fn resolve_action_target(mut sess: BrowserSession, selector: str, ref_id: u64, by_ref: bool) -> (str, str) fails { BviewError } {
     if !by_ref {
         sess.last_target_selector = selector.clone()
         return (selector.clone(), build_resolve_target_js(false, 0u64, selector, .None))

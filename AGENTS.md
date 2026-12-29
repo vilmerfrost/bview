@@ -26,14 +26,15 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bview`)
-- Run `./bview torture-check --all --json` (`38/38` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
+- Run `./bview torture-check --all --json` (`39/39` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
 - Strict JSON validation: reject unknown keys on MCP tool arguments, daemon JSON requests, and `--steps` objects (listing the exact valid fields), and reject empty required `value` on `press`/`fill`/`type`/`eval`.
 - Parallel sessions: each `--session ID` owns its own isolated CDP WebSocket + `BrowserContext` in `daemon.blood`'s concurrent worker pool; only concurrent requests targeting the same `--session ID` return `status: "busy"`.
 - Keep headless Chrome invisible (`--headless=new`), isolated per `BrowserContext`, and preserve `BVIEW_OFF=1` exit `78` (`--version` and `doctor` still run).
 - Keep portable HTML reports `< 950 KB` with inline WebP data URIs (no relative local image paths) and `flex-shrink: 0` on zoomed lightbox images.
-- Click, fill and check failures return recovery JSON (`recovery.blood`): keep `error_code`, `current_url`, `auth_redirected` and `suggested_refs` in every one, and never let a stale ref act on an element with another tag or label.
+- Click, fill, upload and check failures return recovery JSON (`recovery.blood`): keep `error_code`, `current_url`, `auth_redirected` and `suggested_refs` in every one, and never let a stale ref act on an element with another tag or label.
+- For `upload`, check the supplied and resolved names with `bsafe` and verify all files before CDP. Only return redacted basenames. Torture #39 checks native `input` and `change` events, exact CSV text, refs, MCP, steps and rejected requests.
 - `--diff-only` (`visual.blood`) must emit zero image bytes on a clean match and at most one WebP (`<= 60 KB`) on a regression.
-- Keep MCP `tools/list` below `6.5 KB` (the unit test enforces `6,144 B`); do not add tool descriptions for new flags.
+- Keep the full MCP `tools/list` reply below `6,144 B` including the newline for a one-digit ID. Keep descriptions short.
 - Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments as labels. `cli_telemetry_bview` checks the release binary.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 

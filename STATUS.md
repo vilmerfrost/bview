@@ -1,7 +1,7 @@
 # bview Status
 
-**Current Version:** `1.5.0` (Blood `0.0.26`)
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + 37/37 Adversarial Torture Suite
+**Current Version:** `1.5.2` (Blood `0.0.26`)
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + parallel sessions, strict JSON and native file uploads (39 Chrome checks)
 
 ## Completed Capabilities
 
@@ -11,7 +11,8 @@
 - [x] Lightweight detached Blood daemon (`bview up`, `bview down`, `bview status`, `bview doctor [--cleanup]`) with idle context TTL reaping, busy-daemon protection, and zero-orphan cleanup.
 - [x] Pure-Blood HTTP/1.1 + RFC 6455 WebSocket client + flattened CDP JSON-RPC multiplexer with Chrome monotonic `timestamp` request durations and in-flight tracking.
 - [x] Per-session `Target.createBrowserContext` isolation (cookies, `localStorage`, viewport, bounded console & network ring buffers).
-- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 20 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_audit_cancel`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
+- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 21 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_audit_cancel`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_upload`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
+- [x] `bview upload` selects one or more local files by CSS or mapped ref. Chrome check #39 reads the filename and exact CSV text after native `input` and `change` events.
 - [x] Global kill switch (`BVIEW_OFF=1`) and automatic secret/password redaction across all outputs, logs, and screenshots.
 
 ### Slice 2 — Compact Interactive Map + Pure-Blood Geometry & Visual-QA Engine
@@ -37,7 +38,7 @@
   - Load 2.0: HTTP/1.1 + HTTPS TLS 1.3 Keep-Alive connection reuse with separate `avg_connect_ms` & `connections_opened`, gradual `--ramp-ms` (default `min(1000, duration_ms / 3)`), exact `status_codes` map, `active_req_per_sec` & `wall_req_per_sec`, `small_sample_warning` (`< 30` ok) & `near_timeout_warning` (`> 80%` timeout), multi-URL `--urls` scenarios, and JSON + ASCII latency histograms.
 - [x] **Wave 2 — Instant `<5 ms` Codebase Discovery (`discover.blood`), Pre-Check Steps, Smarter Map & Clean Files:**
   - `bview discover` + `bview_discover` MCP: pure-Blood `<1 ms` scanner for Vue Router, Nuxt, React Router, Next.js App/Pages, SvelteKit, FastAPI/Flask, Express/Hono/Fastify, Azure Functions, and Next/Nuxt `/api/**` — split into `ui_static[]`, `ui_param[]`, `api_get_safe[]`, and hidden `api_mutating[]` (`--include-mutating`), plus optional live `--crawl` & `:param` auto-resolution (`--param k=v`) and one-shot `bview audit --from-repo DIR --base-url URL`.
-  - Pre-check steps (`--steps` / `steps: [...]` on `check` & `audit`: `click`, `fill`, `wait`, `press`, `hover`, optional per-route `url` filter).
+  - Pre-check steps (`--steps` / `steps: [...]` on `check` & `audit`: `click`, `fill`, `upload`, `type`, `wait`, `press`, `hover`, optional per-route `url` filter).
   - Upgraded `bview map` (`href`, `ready`, `status`, visible text + aria description, `header`/`sidebar`/`main`/`modal`/`offscreen` regions), upgraded `bview open` (`title`, `http_status`, `final_url`, `ready`, `status`), API+failure-only default `bview network` (`--all-network` for static assets/cache), tightened MCP descriptions (`bview_discover` → `bview_audit`), `28 px` top banner strip on annotated PNGs, semantic `<slug>-<vp>.png` filenames, `bview clean`, and `bview ignore --add`.
 - [x] **Wave 3 — Power-User QA Suite (`a11y.blood`, `report.blood`, `geometry.blood`):**
   - `TOUCHING_CONTROLS`, `UNEVEN_SPACING`, and `DUPLICATE_TRUNCATED_LABEL` (exact `Range` binary-search truncated prefix).
@@ -99,17 +100,17 @@
   - When computing an element's effective background color, if the element itself has transparent background (`alpha === 0`), inspects `::after` and `::before` pseudo-elements positioned behind text (`z-index < 0`), eliminating `1.0:1` `LOW_CONTRAST` false alarms on ink-stamp `<mark>` elements with colored `::before` backgrounds (`#E51732`).
 
 ### Wave 2C — Self-Healing Action Failures & Zero-Image Visual Baselines
-- [x] **Recovery JSON (`recovery.blood`):** failed `click`, `fill` and `check` return `error_code`, `current_url`, `auth_redirected` and the top 3 live `suggested_refs` over CLI `--json` and MCP. Recovery keeps existing ref numbers.
+- [x] **Recovery JSON (`recovery.blood`):** failed `click`, `fill`, `upload` and `check` return `error_code`, `current_url`, `auth_redirected` and the top 3 live `suggested_refs` over CLI `--json` and MCP. Recovery keeps existing ref numbers.
 - [x] **No silent wrong clicks (`check.blood`):** the path and position fallback of a ref now needs the same tag and label. Before, a stale ref could click whatever had moved into the old position and report success.
 - [x] **Correct timeouts (`cdp.blood`):** a CDP call that runs out of time reports `cdp_timeout`. Before, it reported `cdp_closed`.
 - [x] **Visual baselines (`visual.blood`):** `--save-baseline DIR`, `--baseline DIR`, `--diff-only` and `--diff-threshold PCT` on `check` and `audit`.
-- [x] **Smaller functions:** the CLI, daemon and audit dispatchers (about 780 lines each) are split below 450 lines.
+- [x] All top-level functions fit within 450 lines. `append_report_styles` writes the existing CSS and `append_runtime_bugs` adds console and network failures after layout checks.
 
 ## Verification Gate
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`22/22` unit tests passing)
-- `blood build --release -o ./bview`: PASS (`4.7 MB` / `4,976,034 B` native binary)
-- `./bview torture-check --all`: PASS (`37/37` real headless Chrome checks in `113,811 ms`, `0` leftover Chrome processes)
+- `blood test`: PASS (`32/32` unit tests passing)
+- `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
+- `./bview torture-check --all` runs 39 real headless Chrome checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

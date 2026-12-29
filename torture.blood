@@ -1,7 +1,7 @@
 namespace bview
 
 // Adversarial Torture Suite (`bview torture-check --all`)
-// Pure-Blood loopback HTTP fixture server + 37 real headless Chrome verification checks.
+// Pure-Blood loopback HTTP fixture server + 39 real headless Chrome verification checks.
 
 @derive(std.Json)
 pub struct TortureCaseResult {
@@ -5807,6 +5807,24 @@ fn w2c_visual_html(req_str: str) -> str {
 }
 
 fn w2c_fixture(target: str, req_str: str) -> FixtureResp {
+    if target == "/w2c-upload" {
+        let html = r#"<!doctype html><meta charset="utf-8"><title>Import</title>
+<label for="csv">Import CSV</label><input id="csv" type="file" multiple>
+<input id="plain" aria-label="Plain text"><pre id="result"></pre>
+<script>
+const picker = document.querySelector('#csv'), result = document.querySelector('#result');
+let events = '';
+picker.addEventListener('input', () => events += 'i');
+picker.addEventListener('change', () => {
+    events += 'c';
+    const file = picker.files[0];
+    window.readDone = file.text().then(text => {
+        result.textContent = events + ':' + picker.files.length + ':' + file.name + ':' + text;
+    });
+});
+</script>"#
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html }
+    }
     if target == "/w2c-guarded" {
         return FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /login?next=/w2c-guarded&code=w2csecretcode\r\n", body: "" }
     }
@@ -6214,6 +6232,70 @@ fn check_38_v151_strict_json_validation_and_parallel_sessions(
     TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail }
 }
 
+fn upload_dom_is(w: W2cEnv, expected: str) -> bool needs { std.sys.Process } {
+    let (rc, out) = w2c_cli(w, ["eval", "(async () => { await window.readDone; return document.querySelector('#result').textContent })()", "--session", "csv"])
+    rc == 0 && cur_str_or(std.json.Cursor.new(out), "value", "") == expected
+}
+
+// Check 39: both native events, the actual File bytes, and fail-closed dispatch.
+fn check_39_upload(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let name = "native_file_upload"
+    let .Ok(dir) = try { make_isolated_profile_dir("bview-upload")? } else {
+        return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "temporary directory failed" }
+    }
+    let state = std.path.join(dir, "state")
+    defer {
+        let _ = stop_daemon(state)
+        fs_remove_tree_quiet(dir)
+    }
+    let a = std.path.join(dir, "first sample.csv")
+    let b = std.path.join(dir, "second.csv")
+    let csv = "item,count\n\"a,b\",12\n"
+    let other = "item,count\r\nz,0\r\n"
+    let .Ok(bin) = try {
+        std.sys.write_text(a, csv)?
+        std.sys.write_text(b, other)?
+        std.sys.Process.self_path()?
+    } else {
+        return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "fixture setup failed" }
+    }
+    let env_list: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    let w = W2cEnv { bin, state_dir: state.clone(), runs_dir: dir.clone(), base_url: base_url.clone(), env_list }
+    let (opened, _) = w2c_cli(w, ["open", "${base_url}/w2c-upload", "--session", "csv", "--settle-ms", "200"])
+    let (c1, out) = w2c_cli(w, ["upload", "#csv", a.clone(), "--session", "csv"])
+    let css = opened == 0 && c1 == 0 && out == "{\"uploaded\":true,\"files\":[\"first sample.csv\"],\"count\":1}"
+        && upload_dom_is(w, "ic:1:first sample.csv:${csv}")
+    let (_, mapped) = w2c_cli(w, ["map", "--session", "csv", "--full", "--settle-ms", "200"])
+    let id = w2c_ref_for(mapped, "Import CSV")
+    let (c2, _) = w2c_cli(w, ["upload", "--ref", "${id}", b.clone(), "--session", "csv"])
+    let by_ref = id > 0 && c2 == 0 && upload_dom_is(w, "icic:1:second.csv:${other}")
+    let (m, err) = w2c_mcp_call(state, "bview_upload", "{\"ref\":\"@e${id}\",\"files\":[${json_quote(a)},${json_quote(b)}],\"session_id\":\"csv\"}")
+    let multi = !err && m.contains("\"count\":2") && !m.contains(dir) && upload_dom_is(w, "icicic:2:first sample.csv:${csv}")
+    let steps = "[{\"action\":\"upload\",\"ref\":${id},\"file\":${json_quote(b)}}]"
+    let (sc, _) = w2c_cli(w, ["check", "--steps", steps, "--session", "csv", "--settle-ms", "200"])
+    let step = sc == 0 && upload_dom_is(w, "icicicic:1:second.csv:${other}")
+    let (missing, msg) = w2c_cli(w, ["upload", "@e${id}", a.clone(), "${dir}/missing.csv", "--session", "csv"])
+    let (wrong, failure) = w2c_cli(w, ["upload", "#plain", a.clone(), "--session", "csv"])
+    let (gone, absent) = w2c_cli(w, ["upload", "#missing", a.clone(), "--session", "csv"])
+    let (bad, rejected) = w2c_mcp_call(state, "bview_upload", "{\"selector\":\"#csv\",\"file\":${json_quote(a)},\"typo\":true,\"session_id\":\"csv\"}")
+    let negative = missing == 2 && msg.contains("invalid_file") && !msg.contains(dir)
+        && wrong == 1 && w2c_decode_recovery(failure).error_code == "NOT_FILE_INPUT"
+        && gone == 1 && w2c_decode_recovery(absent).error_code == "ELEMENT_NOT_FOUND"
+        && rejected && bad.contains("unknown_field") && bad.contains("typo") && upload_dom_is(w, "icicicic:1:second.csv:${other}")
+    let (at, _) = w2c_cli(w, ["upload", "@e${id}", a.clone(), "--session", "csv"])
+    let shorthand = at == 0 && upload_dom_is(w, "icicicicic:1:first sample.csv:${csv}")
+    let _ = w2c_cli(w, ["eval", "document.querySelector('label').textContent='Different import';1", "--session", "csv"])
+    let (stale_rc, stale_error) = w2c_cli(w, ["upload", "--ref", "${id}", b.clone(), "--session", "csv"])
+    let stale = stale_rc == 1 && w2c_decode_recovery(stale_error).error_code == "STALE_REF"
+        && upload_dom_is(w, "icicicicic:1:first sample.csv:${csv}")
+    let passed = css && by_ref && multi && step && negative && shorthand && stale
+    TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail: "css=${css} ref=${by_ref} mcp_multi=${multi} steps=${step} rejections=${negative} shorthand=${shorthand} stale=${stale}" }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -6291,6 +6373,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
         cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url))
         cases.push(check_38_v151_strict_json_validation_and_parallel_sessions(base_url))
+    cases.push(check_39_upload(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -6307,7 +6390,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 38u64,
+        ok: passed == total && total == 39u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),
