@@ -329,6 +329,204 @@ pub fn json_quote(s: str) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
+pub fn format_valid_fields(fields: Vec<str>) -> str {
+    if fields.is_empty() {
+        "(none)"
+    } else {
+        std.text.join(fields, ", ")
+    }
+}
+
+pub fn validate_json_object_keys(
+    cur: std.json.Cursor,
+    allowed: Vec<str>,
+    context: str,
+) fails { BviewError } {
+    let kind = match try { cur.kind()? } {
+        .Ok(k) => k,
+        .Err(e) => fail berr("invalid_json", "${context}: malformed JSON (${e.format()})"),
+    }
+    if !(kind is .Object) {
+        fail berr("invalid_args", "${context}: expected JSON object (valid fields: ${format_valid_fields(allowed)})")
+    }
+    let iter = cur
+    while true {
+        let fld_opt = match try { iter.next_field()? } {
+            .Ok(o) => o,
+            .Err(e) => fail berr("invalid_json", "${context}: malformed JSON object (${e.format()})"),
+        }
+        let .Some(fld) = fld_opt else { break }
+        let key = match try { fld.key_str()? } {
+            .Ok(k) => k,
+            .Err(e) => fail berr("invalid_json", "${context}: invalid JSON key (${e.format()})"),
+        }
+        if !allowed.contains(key) {
+            fail berr(
+                "unknown_field",
+                "${context}: unknown field '${redact_text(key)}' (valid fields: ${format_valid_fields(allowed)})",
+            )
+        }
+    }
+}
+
+pub fn daemon_request_all_fields() -> Vec<str> {
+    [
+        "token", "cmd", "session_id", "url", "viewport", "viewports", "selector", "ref_id", "by_ref", "value",
+        "timeout_ms", "settle_ms", "warn_ms", "out_path", "annotate_path", "full_page", "include_elements",
+        "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "all_network", "clear_errors",
+        "read_only", "grant", "config_path", "expect_selector", "from_session", "to_sessions", "wait_text",
+        "gone_text", "gone_selector", "url_contains", "steps_json", "urls_csv", "baseline_path", "ignore_path",
+        "async_mode", "resume_dir", "job_id", "from_repo", "base_url", "include_mutating", "crawl", "params_csv",
+        "html_report_path", "disable_html_report", "portable_html", "require_auth", "role_sessions", "users",
+        "duration_ms", "ramp_ms", "mode", "max_error_pct", "ignore_status", "confirm_remote", "load_urls",
+        "auth_clone", "save_baseline_dir", "diff_only", "diff_threshold_pct",
+    ]
+}
+
+pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
+    if cmd == "press" || cmd == "type" || cmd == "eval" {
+        ["token", "cmd", "session_id", "value", "timeout_ms"]
+    } else if cmd == "click" {
+        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "read_only", "timeout_ms"]
+    } else if cmd == "fill" {
+        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "value", "timeout_ms"]
+    } else if cmd == "wait" {
+        ["token", "cmd", "session_id", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
+    } else if cmd == "open" || cmd == "nav" {
+        ["token", "cmd", "session_id", "url", "viewport", "read_only", "settle_ms", "timeout_ms"]
+    } else if cmd == "map" {
+        ["token", "cmd", "session_id", "url", "viewport", "include_elements", "settle_ms", "timeout_ms"]
+    } else if cmd == "check" {
+        [
+            "token", "cmd", "session_id", "url", "viewport", "viewports", "timeout_ms", "settle_ms", "warn_ms",
+            "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y",
+            "runs", "clear_errors", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
+            "diff_threshold_pct", "html_report_path", "disable_html_report", "portable_html",
+        ]
+    } else if cmd == "audit" {
+        [
+            "token", "cmd", "session_id", "url", "urls_csv", "viewport", "viewports", "timeout_ms", "settle_ms",
+            "warn_ms", "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis",
+            "a11y", "runs", "read_only", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
+            "diff_threshold_pct", "ignore_path", "async_mode", "resume_dir", "from_repo", "base_url",
+            "params_csv", "html_report_path", "disable_html_report", "portable_html", "require_auth",
+        ]
+    } else if cmd == "discover" {
+        ["token", "cmd", "session_id", "from_repo", "base_url", "include_mutating", "crawl", "params_csv", "timeout_ms"]
+    } else if cmd == "role-diff" {
+        ["token", "cmd", "urls_csv", "role_sessions", "settle_ms", "timeout_ms"]
+    } else if cmd == "load" {
+        [
+            "token", "cmd", "session_id", "url", "load_urls", "auth_clone", "users", "duration_ms", "ramp_ms",
+            "mode", "max_error_pct", "ignore_status", "confirm_remote", "timeout_ms",
+        ]
+    } else if cmd == "login" {
+        ["token", "cmd", "session_id", "url", "viewport", "grant", "config_path", "expect_selector", "settle_ms", "timeout_ms"]
+    } else if cmd == "login-status" || cmd == "console" || cmd == "close" {
+        ["token", "cmd", "session_id", "timeout_ms"]
+    } else if cmd == "network" {
+        ["token", "cmd", "session_id", "all_network", "timeout_ms"]
+    } else if cmd == "screenshot" {
+        ["token", "cmd", "session_id", "viewport", "out_path", "full_page", "settle_ms", "timeout_ms"]
+    } else if cmd == "auth-clone" {
+        ["token", "cmd", "from_session", "to_sessions", "timeout_ms"]
+    } else if cmd == "audit-status" || cmd == "audit-cancel" {
+        ["token", "cmd", "job_id", "timeout_ms"]
+    } else if cmd == "status" || cmd == "sessions" || cmd == "shutdown" {
+        ["token", "cmd", "timeout_ms"]
+    } else {
+        daemon_request_all_fields()
+    }
+}
+
+fn daemon_field_has_default_value(key: str, val: std.json.Cursor) -> bool {
+    let k = match try { val.kind()? } {
+        .Ok(kd) => kd,
+        .Err(_) => return false,
+    }
+    if k is .Null {
+        return true
+    }
+    if k is .Str {
+        let s = match try { val.as_str()? } {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if s.is_empty() { return true }
+        if key == "mode" && s == "http" { return true }
+        if key == "ignore_status" && s == "401" { return true }
+        return false
+    }
+    if k is .Bool {
+        let b = match try { val.as_bool()? } {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        return !b
+    }
+    if k is .Number {
+        let raw = match try { val.raw()? } {
+            .Ok(r) => std.text.from_utf8_lossy(r).trim(),
+            .Err(_) => return false,
+        }
+        if raw == "0" { return true }
+        if key == "timeout_ms" && raw == "10000" { return true }
+        if key == "settle_ms" && raw == "5000" { return true }
+        if key == "warn_ms" && raw == "3000" { return true }
+        if key == "runs" && raw == "1" { return true }
+        if key == "users" && raw == "10" { return true }
+        if key == "duration_ms" && raw == "2000" { return true }
+        if key == "ramp_ms" && raw == "-1" { return true }
+        if key == "max_error_pct" && raw == "15" { return true }
+        if key == "diff_threshold_pct" && (raw == "-1" || raw == "-1.0") { return true }
+        return false
+    }
+    false
+}
+
+pub fn validate_daemon_request_json(line: str) fails { BviewError } {
+    let b = std.bytes.Bytes.with_capacity(line.len())
+    b.push_str(line)
+    let cur = std.json.Cursor.new(b.view_of())
+    let kind = match try { cur.kind()? } {
+        .Ok(k) => k,
+        .Err(e) => fail berr("bad_request", "invalid JSON request (${e.format()})"),
+    }
+    if !(kind is .Object) {
+        fail berr("bad_request", "daemon request must be a JSON object")
+    }
+    let cmd = match try { cur.str_or("cmd", "")? } {
+        .Ok(c) => c,
+        .Err(_) => "",
+    }
+    let all_fields = daemon_request_all_fields()
+    let cmd_fields = daemon_cmd_valid_fields(cmd)
+    let iter = cur
+    while true {
+        let fld_opt = match try { iter.next_field()? } {
+            .Ok(o) => o,
+            .Err(e) => fail berr("bad_request", "invalid JSON request (${e.format()})"),
+        }
+        let .Some(fld) = fld_opt else { break }
+        let key = match try { fld.key_str()? } {
+            .Ok(k) => k,
+            .Err(e) => fail berr("bad_request", "invalid JSON key (${e.format()})"),
+        }
+        if !all_fields.contains(key) {
+            fail berr(
+                "unknown_field",
+                "daemon '${cmd}': unknown field '${redact_text(key)}' (valid fields: ${format_valid_fields(cmd_fields)})",
+            )
+        }
+        if !cmd_fields.contains(key) && !daemon_field_has_default_value(key, fld.value) {
+            fail berr(
+                "unknown_field",
+                "daemon '${cmd}': field '${redact_text(key)}' is not valid for '${cmd}' (valid fields: ${format_valid_fields(cmd_fields)})",
+            )
+        }
+    }
+}
+
 @derive(std.Json, std.Eq)
 pub struct ConsoleEntry {
     pub level: str,
@@ -923,20 +1121,20 @@ pub struct DaemonState {
 
 @derive(std.Json)
 pub struct DaemonRequest {
-    pub token: str,
-    pub cmd: str,
-    pub session_id: str,
-    pub url: str,
-    pub viewport: str,
-    pub viewports: str,
-    pub selector: str,
-    pub ref_id: u64,
-    pub by_ref: bool,
-    pub value: str,
-    pub timeout_ms: u64,
+    pub token: str = "",
+    pub cmd: str = "",
+    pub session_id: str = "",
+    pub url: str = "",
+    pub viewport: str = "",
+    pub viewports: str = "",
+    pub selector: str = "",
+    pub ref_id: u64 = 0u64,
+    pub by_ref: bool = false,
+    pub value: str = "",
+    pub timeout_ms: u64 = 10000u64,
     pub settle_ms: u64 = 5000u64,
     pub warn_ms: u64 = 3000u64,
-    pub out_path: str,
+    pub out_path: str = "",
     pub annotate_path: str = "",
     pub full_page: bool = false,
     pub include_elements: bool = false,
@@ -1124,4 +1322,25 @@ test "secret redaction" {
     assert format_duration_human(114370u64, false) == "1m 54s"
     assert extract_url_origin("https://app.example.com:8443/review?tab=1") == "https://app.example.com:8443"
     assert truncate_label_48("  Hello   world  ") == "Hello world"
+}
+
+test "strict daemon JSON field validation rejects unknown keys" {
+    // Valid press request passes
+    let ok_press = try { validate_daemon_request_json("{\"token\":\"t\",\"cmd\":\"press\",\"session_id\":\"s1\",\"value\":\"Enter\"}")? }
+    assert ok_press.is_ok()
+
+    // Full encoded DaemonRequest from empty_daemon_request passes
+    let full_req = empty_daemon_request("t", "press")
+    full_req.session_id = "s1"
+    full_req.value = "Enter"
+    let ok_full = try { validate_daemon_request_json(std.json.encode(full_req))? }
+    assert ok_full.is_ok()
+
+    // Wrong field "key" instead of "value" on press MUST fail and list valid fields including "value"
+    let bad_key = try { validate_daemon_request_json("{\"token\":\"t\",\"cmd\":\"press\",\"session_id\":\"s1\",\"key\":\"Enter\"}")? }
+    assert bad_key is .Err(e1) && e1.code == "unknown_field" && e1.message.contains("key") && e1.message.contains("value")
+
+    // Wrong known DaemonRequest field "selector" set non-empty on press MUST fail
+    let bad_sel = try { validate_daemon_request_json("{\"token\":\"t\",\"cmd\":\"press\",\"session_id\":\"s1\",\"selector\":\"Enter\"}")? }
+    assert bad_sel is .Err(e2) && e2.code == "unknown_field" && e2.message.contains("selector") && e2.message.contains("value")
 }

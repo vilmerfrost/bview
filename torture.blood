@@ -3722,7 +3722,7 @@ fn check_21_busy_daemon_resume_and_page_by_page_persistence(
                 match try { std.tasks.sleep(std.time.millis(25i64))? } { .Ok(_) => (), .Err(_) => () }
                 wait_i = wait_i + 1u64
             }
-            let (bcode, bout, _) = run_bview_cli(self_bin, ["check", "${base_url}/audit-p1", "--state-dir", state_dir.clone(), "--json"], env_list)
+            let (bcode, bout, _) = run_bview_cli(self_bin, ["check", "${base_url}/audit-p1", "--session", "busy-s", "--state-dir", state_dir.clone(), "--json"], env_list)
             let _ = std.tasks.Task.join_ok(move slow_wait)
             let after_pid: u32 = match load_daemon_state(state_dir) {
                 .Some(st2) => st2.daemon_pid,
@@ -3854,10 +3854,10 @@ fn run_timings_test_server(
                     std.time.sleep(std.time.millis(270i64))
                     send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"shared\":true}" })
                 } else if target == "/s5-timings-p1" {
-                    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Timings P1</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#blank-thumb-btn{width:64px;height:64px;border:1px solid #cbd5e1;background:#f8fafc}#clamped-desc{width:120px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:18px;font-size:14px}#ellipsis-title{width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}#below-fold-03px{position:absolute;top:899.7px;left:20px;width:64px;height:64px}</style></head><body><h1>Timings Page 1</h1><div id='data-status'>Loading...</div><button id='blank-thumb-btn' class='product-thumbnail' aria-label='Product thumbnail' type='button'></button><p id='clamped-desc'>Very long multi line product description that intentionally clamps at two lines cleanly</p><div id='ellipsis-title'>Long Intentional Ellipsis Title</div><img id='below-fold-03px' loading='lazy' src='/does-not-exist-lazy.png' alt='Lazy'><script>fetch('/api/s5-fast').then(function(){return fetch('/api/s5-medium-slow');}).then(function(){return fetch('/api/s5-shared-slow');}).then(function(){document.getElementById('data-status').textContent='Loaded';});</script></body></html>"
+                    let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P1</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#blank-thumb-btn{width:64px;height:64px;border:1px solid #cbd5e1;background:#f8fafc}#clamped-desc{width:120px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:18px;font-size:14px}#ellipsis-title{width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}#below-fold-03px{position:absolute;top:899.7px;left:20px;width:64px;height:64px}</style></head><body><h1>Timings Page 1</h1><div id='data-status'>Loading...</div><button id='blank-thumb-btn' class='product-thumbnail' aria-label='Product thumbnail' type='button'></button><p id='clamped-desc'>Very long multi line product description that intentionally clamps at two lines cleanly</p><div id='ellipsis-title'>Long Intentional Ellipsis Title</div><img id='below-fold-03px' loading='lazy' src='/does-not-exist-lazy.png' alt='Lazy'><script>fetch('/api/s5-fast').then(function(){return fetch('/api/s5-medium-slow');}).then(function(){return fetch('/api/s5-shared-slow');}).then(function(){document.getElementById('data-status').textContent='Loaded';});</script></body></html>"
                     send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
                 } else if target == "/s5-timings-p2" {
-                    let html = "<!doctype html><html><head><meta charset='utf-8'><title>Timings P2</title></head><body style='margin:0;padding:24px;background:#fff;color:#111'><h1>Timings Page 2</h1><div id='p2-st'>Loading...</div><script>fetch('/api/s5-shared-slow').then(function(){document.getElementById('p2-st').textContent='Ready';});</script></body></html>"
+                    let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P2</title></head><body style='margin:0;padding:24px;background:#fff;color:#111'><h1>Timings Page 2</h1><div id='p2-st'>Loading...</div><script>fetch('/api/s5-shared-slow').then(function(){document.getElementById('p2-st').textContent='Ready';});</script></body></html>"
                     send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
                 } else {
                     send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
@@ -6039,6 +6039,181 @@ fn check_37_w2c_recovery_hints_and_visual_baseline(
     TortureCaseResult { name, passed: rec_ok && vis_ok, elapsed_ms: t.elapsed_ms(), detail: "${rec_dbg} | ${vis_dbg}" }
 }
 
+fn raw_daemon_json_rpc(port: u16, raw_json: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ts = std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64() + 1i64, nsec: 0i64 }
+    let fd = match try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(ts))? } {
+        .Ok(f) => move f,
+        .Err(_) => return "",
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.with_capacity(raw_json.len() + 1u64)
+    tx.push_str(raw_json)
+    tx.push_byte(10u8)
+    match try { std.sys.Net.send(fd, tx.view_of())? } {
+        .Ok(_) => (),
+        .Err(_) => return "",
+    }
+    match try { std.sys.Net.shutdown_write(fd)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1000000u64 + 1u64
+        let readable = match try { poll_readable(fd, rem_ms)? } { .Ok(r) => r, .Err(_) => false }
+        if !readable { break }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } { .Ok(v) => v, .Err(_) => 0u64 }
+        if n == 0u64 { break }
+        let v = rx.view_of()
+        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
+    }
+    std.text.from_utf8_lossy(rx.view_of()).trim()
+}
+
+// Check 38: v1.5.1 — Strict unknown-field & empty-value rejection (daemon JSON, --steps, MCP) + true concurrent parallel sessions (desktop + mobile & parallel agents)
+fn check_38_v151_strict_json_validation_and_parallel_sessions(
+    base_url: str,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let name = "v151_strict_json_validation_and_parallel_sessions"
+    let tmp_res = try { make_isolated_profile_dir("bview-v151-c38")? }
+    let tmp_dir = match move tmp_res {
+        .Ok(d) => d,
+        .Err(e) => return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: e.message },
+    }
+    let state_dir = std.path.join(tmp_dir, "state")
+    defer {
+        let _ = stop_daemon(state_dir)
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    let self_bin = match try { std.sys.Process.self_path()? } {
+        .Ok(p) => p,
+        .Err(_) => return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "self_path failed" },
+    }
+    let env_list: Vec<str> = Vec.new()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+
+    // 1. Cold-start parallel launch: desktop + mobile sessions opened concurrently on a fresh state_dir -> BOTH succeed on ONE daemon!
+    let cold_ok = false
+    let parallel_nonblock_ok = false
+    let isolated_parallel_ok = false
+    let par_ms: u64 = 0u64
+    let sb1 = self_bin.clone()
+    let sd1 = state_dir.clone()
+    let e1 = env_list.clone()
+    let u_desk = "${base_url}/isolation?agent=101"
+    let u_mob = "${base_url}/isolation?agent=202"
+    scope {
+        let t_desk = fork {
+            run_bview_cli(sb1, ["open", u_desk.clone(), "--session", "par-desktop", "--viewport", "desktop", "--state-dir", sd1.clone(), "--json"], e1)
+        }
+        let (mc, mout, _) = run_bview_cli(self_bin, ["open", u_mob.clone(), "--session", "par-mobile", "--viewport", "iphone15", "--state-dir", state_dir.clone(), "--json"], env_list)
+        let (dc, dout, _) = std.tasks.Task.join_ok(move t_desk)
+        cold_ok = dc == 0u8 && mc == 0u8 && dout.contains("par-desktop") && mout.contains("par-mobile")
+    }
+
+    let orig_pid: u32 = match load_daemon_state(state_dir) {
+        .Some(st) => st.daemon_pid,
+        .None => 0u32,
+    }
+
+    // 2. True non-blocking parallel sessions: while par-desktop runs `wait 1200`, par-mobile runs open/map/eval/check concurrently without busy!
+    if cold_ok && orig_pid > 0u32 {
+        let sb2 = self_bin.clone()
+        let sd2 = state_dir.clone()
+        let e2 = env_list.clone()
+        let mob_timer = std.time.Timer.start()
+        let mob_ok = false
+        let mob_w_ok = false
+        let desk_w_ok = false
+        scope {
+            let slow_desk = fork {
+                run_bview_cli(sb2, ["wait", "1200", "--session", "par-desktop", "--state-dir", sd2.clone(), "--json"], e2)
+            }
+            // Give par-desktop a moment to enter `wait 1200`
+            match try { std.tasks.sleep(std.time.millis(120i64))? } { .Ok(_) => (), .Err(_) => () }
+            mob_timer = std.time.Timer.start()
+            let (ec, eout, _) = run_bview_cli(
+                self_bin,
+                ["eval", "JSON.stringify({c:document.cookie,ls:localStorage.getItem('agent_key'),w:window.innerWidth})", "--session", "par-mobile", "--state-dir", state_dir.clone(), "--json"],
+                env_list,
+            )
+            let (cc, cout, _) = run_bview_cli(
+                self_bin,
+                ["check", "--session", "par-mobile", "--settle-ms", "150", "--state-dir", state_dir.clone(), "--json"],
+                env_list,
+            )
+            par_ms = mob_timer.elapsed_ms()
+            mob_ok = ec == 0u8 && cc == 0u8 && !eout.contains("\"busy\"") && !cout.contains("\"busy\"")
+            mob_w_ok = eout.contains("tok_202") && eout.contains("secret_202") && eout.contains("390")
+            let (wc, wout, _) = std.tasks.Task.join_ok(move slow_desk)
+            let (dec, deout, _) = run_bview_cli(
+                self_bin,
+                ["eval", "JSON.stringify({c:document.cookie,ls:localStorage.getItem('agent_key'),w:window.innerWidth})", "--session", "par-desktop", "--state-dir", state_dir.clone(), "--json"],
+                env_list,
+            )
+            desk_w_ok = wc == 0u8 && wout.contains("\"waited\":true") && dec == 0u8 && deout.contains("tok_101") && deout.contains("secret_101") && deout.contains("1440")
+        }
+        let after_pid: u32 = match load_daemon_state(state_dir) {
+            .Some(st) => st.daemon_pid,
+            .None => 0u32,
+        }
+        // Mobile completed well before desktop's 1200ms wait finished, proving non-blocking concurrency!
+        parallel_nonblock_ok = mob_ok && par_ms < 1050u64 && after_pid == orig_pid
+        isolated_parallel_ok = mob_w_ok && desk_w_ok
+    }
+
+    // 3. Strict daemon JSON unknown-field & empty-value rejection (never silent false green on press!)
+    let daemon_strict_ok = false
+    if load_daemon_state(state_dir) is .Some(st) {
+        let r_bad_key = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"key\":\"Enter\"}", 3000u64)
+        let r_empty_press = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
+        let r_empty_type = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"type\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
+        let r_empty_eval = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"eval\",\"session_id\":\"par-desktop\",\"value\":\"   \"}", 3000u64)
+        let r_good_press = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"Enter\"}", 3000u64)
+        daemon_strict_ok = r_bad_key.contains("\"ok\":false")
+            && r_bad_key.contains("unknown_field")
+            && r_bad_key.contains("key")
+            && r_bad_key.contains("value")
+            && !r_bad_key.contains("pressed")
+            && r_empty_press.contains("\"ok\":false")
+            && r_empty_press.contains("invalid_args")
+            && !r_empty_press.contains("pressed")
+            && r_empty_type.contains("\"ok\":false")
+            && r_empty_type.contains("invalid_args")
+            && r_empty_eval.contains("\"ok\":false")
+            && r_empty_eval.contains("invalid_args")
+            && r_good_press.contains("\"ok\":true")
+            && r_good_press.contains("Enter")
+    }
+
+    // 4. Strict `--steps` unknown-key & empty-value rejection via CLI
+    let (sc1, sout1, serr1) = run_bview_cli(
+        self_bin,
+        ["check", "${base_url}/interactive-form", "--steps", "[{\"action\":\"press\",\"key\":\"Enter\"}]", "--state-dir", state_dir.clone(), "--json"],
+        env_list,
+    )
+    let steps_out = "${sout1} ${serr1}"
+    let steps_strict_ok = sc1 != 0u8 && steps_out.contains("key") && steps_out.contains("value")
+
+    // 5. Strict MCP unknown-field & empty-value rejection via handle_mcp_line
+    let (m1_out, m1_err) = w2c_mcp_call(state_dir, "bview_fill", "{\"session_id\":\"par-desktop\",\"selector\":\"#x\",\"text\":\"hi\"}")
+    let (m2_out, m2_err) = w2c_mcp_call(state_dir, "bview_fill", "{\"session_id\":\"par-desktop\",\"selector\":\"#x\",\"value\":\"\"}")
+    let mcp_strict_ok = m1_err && m1_out.contains("unknown_field") && m1_out.contains("text") && m1_out.contains("value")
+        && m2_err && m2_out.contains("invalid_args") && m2_out.contains("value")
+
+    let passed = cold_ok && parallel_nonblock_ok && isolated_parallel_ok && daemon_strict_ok && steps_strict_ok && mcp_strict_ok
+    let detail = if passed {
+        "cold parallel launch OK (1 daemon), par-mobile finished in ${par_ms}ms during par-desktop 1200ms wait (1440 vs 390 isolated), daemon/steps/MCP strict field & empty-value rejection OK"
+    } else {
+        "cold=${cold_ok} par_nonblock=${parallel_nonblock_ok}(${par_ms}ms) isolated=${isolated_parallel_ok} daemon_strict=${daemon_strict_ok} steps_strict=${steps_strict_ok} mcp_strict=${mcp_strict_ok}"
+    }
+    TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -6115,6 +6290,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_35_slice54_webp_all_pages_zoom_and_redirect(ws_url, base_url))
         cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
         cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url))
+        cases.push(check_38_v151_strict_json_validation_and_parallel_sessions(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -6131,7 +6307,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 37u64,
+        ok: passed == total && total == 38u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

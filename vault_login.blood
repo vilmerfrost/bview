@@ -864,6 +864,102 @@ fn count_json_array_elems(raw_json: str) -> u64 {
     cnt
 }
 
+pub struct AuthCloneBundle {
+    pub src_vp: ViewportSpec,
+    pub src_origin: str,
+    pub src_blind: bool,
+    pub src_logged_in: bool,
+    pub src_grant: str,
+    pub cookie_count: u64,
+    pub ls_count: u64,
+    pub set_cookies_params: std.bytes.Bytes,
+    pub ls_script_buf: std.bytes.Bytes,
+    pub has_ls: bool,
+}
+
+pub fn zeroize_auth_clone_bundle(mut b: AuthCloneBundle) {
+    zeroize_bytes(mut b.set_cookies_params)
+    zeroize_bytes(mut b.ls_script_buf)
+}
+
+pub fn auth_clone_extract(
+    mut client: CdpClient,
+    src: BrowserSession,
+) -> AuthCloneBundle needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let cookies_resp = client.call(src.cdp_session_id, "Network.getCookies", "{}", 5000u64)?
+    let (cookies_arr_buf, cookie_count) = extract_cookies_array_raw(cookies_resp)
+    defer zeroize_bytes(mut cookies_arr_buf)
+
+    let src_origin = session_eval_raw(mut client, src.cdp_session_id, "window.location.origin", 3000u64)?
+    let ls_entries_raw = session_eval_raw(
+        mut client,
+        src.cdp_session_id,
+        "(() => { try { return JSON.stringify(Object.entries(localStorage)); } catch(e) { return '[]'; } })()",
+        3000u64,
+    )?
+    let ls_buf = std.bytes.Bytes.with_capacity(ls_entries_raw.len())
+    ls_buf.push_str(ls_entries_raw)
+    defer zeroize_bytes(mut ls_buf)
+    let ls_count = if ls_entries_raw.is_empty() { 0u64 } else { count_json_array_elems(ls_entries_raw) }
+
+    let set_cookies_params = std.bytes.Bytes.with_capacity(cookies_arr_buf.len() + 16u64)
+    set_cookies_params.push_str("{\"cookies\":")
+    set_cookies_params.push_bytes(cookies_arr_buf.view_of())
+    set_cookies_params.push_str("}")
+
+    let has_ls = ls_count > 0u64 && (src_origin.starts_with("http://") || src_origin.starts_with("https://"))
+    let ls_script_buf = std.bytes.Bytes.new()
+    if has_ls {
+        ls_script_buf.push_str("(() => { try { if (window.location.origin === ")
+        std.json.push_str(mut ls_script_buf, src_origin)
+        ls_script_buf.push_str(") { const entries = ")
+        ls_script_buf.push_bytes(ls_buf.view_of())
+        ls_script_buf.push_str("; for (const [k, v] of entries) { localStorage.setItem(k, v); } } } catch(e) {} })();")
+    }
+
+    zeroize_bytes(mut cookies_arr_buf)
+    zeroize_bytes(mut ls_buf)
+    AuthCloneBundle {
+        src_vp: src.viewport.clone(),
+        src_origin,
+        src_blind: src.blind_locked,
+        src_logged_in: src.logged_in,
+        src_grant: src.login_grant.clone(),
+        cookie_count,
+        ls_count,
+        set_cookies_params: move set_cookies_params,
+        ls_script_buf: move ls_script_buf,
+        has_ls,
+    }
+}
+
+pub fn auth_clone_apply(
+    mut client: CdpClient,
+    mut dst: BrowserSession,
+    bundle: AuthCloneBundle,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if bundle.cookie_count > 0u64 {
+        let set_cookies_str = std.text.from_utf8_lossy(bundle.set_cookies_params.view_of())
+        let _ = client.call(dst.cdp_session_id, "Network.setCookies", set_cookies_str, 5000u64)?
+    }
+    if bundle.has_ls {
+        let ls_script_str = std.text.from_utf8_lossy(bundle.ls_script_buf.view_of())
+        let add_p = "{\"source\":${json_quote(ls_script_str)}}"
+        let _ = client.call(dst.cdp_session_id, "Page.addScriptToEvaluateOnNewDocument", add_p, 3000u64)?
+        if dst.url.starts_with(bundle.src_origin) {
+            let _ = session_eval_raw(mut client, dst.cdp_session_id, ls_script_str, 3000u64)?
+        }
+    }
+    if bundle.src_blind {
+        dst.blind_locked = true
+    }
+    if bundle.src_logged_in {
+        dst.logged_in = true
+        dst.login_grant = bundle.src_grant.clone()
+    }
+    dst.last_used_ms = now_ms()
+}
+
 // Pure-RAM CDP auth-clone: copies cookies + localStorage from source session to N target contexts in <5ms
 pub fn auth_clone_sessions(
     mut client: CdpClient,

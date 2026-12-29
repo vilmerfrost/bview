@@ -3,7 +3,7 @@ namespace bview
 // Dedicated Stdio JSON-RPC 2.0 MCP Server (`bview mcp`)
 // Keep the full 20-tool input contract. Only describe ambiguous union inputs.
 
-const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","description":"Find routes and APIs.","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","description":"Audit URLs or repo routes.","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{"description":"Action array"},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"portable_html":{"type":"boolean"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"ignore":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_audit_status","description":"Poll an audit.","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","description":"Cancel an audit.","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","description":"Check one page.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string"},"viewport":{"type":"string"},"steps":{"description":"Action array"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"clear_errors":{"type":"boolean"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Map elements to refs.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_open","description":"Open an isolated page.","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_click","description":"Click by ref or CSS.","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}}},{"name":"bview_fill","description":"Fill by ref or CSS.","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait for a page condition.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Read console events.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Read network events.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"}}}},{"name":"bview_sessions","description":"List sessions.","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close a session.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Check Chrome and daemon.","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"}}}},{"name":"bview_login","description":"Sign in with a grant.","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","description":"Check login state.","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Copy session auth in RAM.","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","description":"Load-test URLs.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"description":"CSV or array"},"session_id":{"type":"string"},"auth_clone":{"description":"Bool or session ID"},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"duration_sec":{"type":"number"},"ramp_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"ignore_status":{"type":"string"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","description":"Compare pages by role.","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{"description":"CSV or array"},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}}]}"#
+const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","description":"Routes (dir,base_url,crawl,params).","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","description":"Audit (urls|from_repo,steps).","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{"description":"[{action,selector,value,text,url}]"},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"portable_html":{"type":"boolean"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"ignore":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_audit_status","description":"Poll (job_id).","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","description":"Cancel (job_id).","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","description":"Check (url|session_id,steps).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string"},"viewport":{"type":"string"},"steps":{"description":"[{action,selector,value,text,url}]"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"full_page":{"type":"boolean"},"include_raw_bugs":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"flag_ellipsis":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"clear_errors":{"type":"boolean"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_map","description":"Map (url,session_id,viewport).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_open","description":"Open (url,session_id,viewport).","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"}}}},{"name":"bview_click","description":"Click (selector|ref,session_id).","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}}},{"name":"bview_fill","description":"Fill (selector|ref,value,session_id).","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"value":{"type":"string"},"session_id":{"type":"string"}}}},{"name":"bview_wait","description":"Wait (target,text,gone_text).","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","description":"Console (session_id).","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","description":"Network (session_id,all_network).","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"}}}},{"name":"bview_sessions","description":"Sessions (no args).","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","description":"Close (session_id).","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","description":"Doctor (cleanup).","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"}}}},{"name":"bview_login","description":"Login (grant,session_id,url).","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","description":"Login state (session_id).","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","description":"Clone auth (from,to).","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","description":"Load (url|urls,users,mode).","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"description":"CSV or array"},"session_id":{"type":"string"},"auth_clone":{"description":"Bool or session ID"},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"duration_sec":{"type":"number"},"ramp_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"ignore_status":{"type":"string"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","description":"Role diff (urls,sessions).","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{"description":"CSV or array"},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}}]}"#
 
 fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
@@ -145,6 +145,90 @@ fn parse_mcp_html_report_arg(args_opt: Option<std.json.Cursor>) -> (str, bool, b
     ("", false, false)
 }
 
+fn mcp_tool_valid_fields(tool_name: str) -> Option<Vec<str>> {
+    if tool_name == "bview_discover" {
+        .Some(["dir", "base_url", "session_id", "include_mutating", "crawl", "params"])
+    } else if tool_name == "bview_audit" {
+        .Some([
+            "urls", "from_repo", "base_url", "viewports", "session_id", "read_only", "require_auth", "steps",
+            "async", "resume", "settle_ms", "warn_ms", "annotate", "html_report", "portable_html", "full_page",
+            "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "baseline",
+            "save_baseline", "diff_only", "diff_threshold", "ignore", "timeout_ms",
+        ])
+    } else if tool_name == "bview_audit_status" || tool_name == "bview_audit_cancel" {
+        .Some(["job_id", "run_dir"])
+    } else if tool_name == "bview_check" {
+        .Some([
+            "url", "session_id", "viewports", "viewport", "steps", "annotate", "html_report", "full_page",
+            "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "settle_ms",
+            "warn_ms", "clear_errors", "baseline", "save_baseline", "diff_only", "diff_threshold", "timeout_ms",
+        ])
+    } else if tool_name == "bview_map" {
+        .Some(["url", "session_id", "viewport", "include_elements", "settle_ms", "timeout_ms"])
+    } else if tool_name == "bview_open" {
+        .Some(["url", "session_id", "viewport", "read_only", "settle_ms", "timeout_ms"])
+    } else if tool_name == "bview_click" {
+        .Some(["selector", "ref", "session_id", "read_only", "timeout_ms"])
+    } else if tool_name == "bview_fill" {
+        .Some(["selector", "ref", "value", "session_id", "timeout_ms"])
+    } else if tool_name == "bview_wait" {
+        .Some(["target", "text", "gone_text", "gone_selector", "url_contains", "session_id", "timeout_ms"])
+    } else if tool_name == "bview_console" || tool_name == "bview_close" || tool_name == "bview_login_status" {
+        .Some(["session_id"])
+    } else if tool_name == "bview_network" {
+        .Some(["session_id", "all_network"])
+    } else if tool_name == "bview_sessions" {
+        .Some([])
+    } else if tool_name == "bview_doctor" {
+        .Some(["cleanup"])
+    } else if tool_name == "bview_login" {
+        .Some(["grant", "session_id", "url", "viewport", "config", "expect_selector"])
+    } else if tool_name == "bview_auth_clone" {
+        .Some(["from", "to"])
+    } else if tool_name == "bview_load" {
+        .Some([
+            "url", "urls", "session_id", "auth_clone", "users", "duration_ms", "duration_sec", "ramp_ms",
+            "mode", "max_error_pct", "ignore_status", "confirm_remote", "timeout_ms",
+        ])
+    } else if tool_name == "bview_role_diff" {
+        .Some(["urls", "sessions", "settle_ms", "timeout_ms"])
+    } else {
+        .None
+    }
+}
+
+fn validate_mcp_tool_args(tool_name: str, args_opt: Option<std.json.Cursor>) fails { BviewError } {
+    let .Some(allowed) = mcp_tool_valid_fields(tool_name) else {
+        fail berr("unknown_tool", "unknown tool: ${tool_name}")
+    }
+    if args_opt is .Some(c) {
+        if !(cur_kind(c) is .Null) {
+            validate_json_object_keys(c, allowed, "tool '${tool_name}'")?
+        }
+    }
+    if tool_name == "bview_fill" {
+        if mcp_arg_str(args_opt, "value").is_empty() {
+            fail berr("invalid_args", "bview_fill requires non-empty 'value' (valid fields: ${format_valid_fields(allowed)})")
+        }
+        if mcp_arg_str(args_opt, "selector").trim().is_empty() && !mcp_has_arg(args_opt, "ref") {
+            fail berr("invalid_args", "bview_fill requires 'selector' or 'ref' (valid fields: ${format_valid_fields(allowed)})")
+        }
+    } else if tool_name == "bview_click" {
+        if mcp_arg_str(args_opt, "selector").trim().is_empty() && !mcp_has_arg(args_opt, "ref") {
+            fail berr("invalid_args", "bview_click requires 'selector' or 'ref' (valid fields: ${format_valid_fields(allowed)})")
+        }
+    } else if tool_name == "bview_open" {
+        if mcp_arg_str(args_opt, "url").trim().is_empty() {
+            fail berr("invalid_args", "bview_open requires non-empty 'url' (valid fields: ${format_valid_fields(allowed)})")
+        }
+    } else if tool_name == "bview_check" || tool_name == "bview_audit" {
+        let steps_raw = mcp_arg_str_or_raw(args_opt, "steps")
+        if !steps_raw.trim().is_empty() {
+            let _ = parse_pre_check_steps(steps_raw)?
+        }
+    }
+}
+
 fn dispatch_mcp_tool(
     tool_name: str,
     args_opt: Option<std.json.Cursor>,
@@ -152,6 +236,10 @@ fn dispatch_mcp_tool(
 ) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     if is_kill_switch_on() {
         return ("{\"bypassed\":true}", false)
+    }
+
+    if try { validate_mcp_tool_args(tool_name, args_opt)? } is .Err(e) {
+        return (format_error_json(e.code, e.message), true)
     }
 
     if tool_name == "bview_doctor" {
@@ -681,5 +769,29 @@ test "compact tools list keeps all tool names and required inputs" {
             }
         }
         assert (try tools.index(names.len())).is_err()
+    }
+}
+
+test "mcp strict unknown field and empty value rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Unknown key on bview_click ("sel" instead of "selector")
+        let bad_click = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_click\",\"arguments\":{\"sel\":\"#go\"}}}", "/tmp/bview-unit") ?? ""
+        assert bad_click.contains("\"isError\":true") && bad_click.contains("unknown_field") && bad_click.contains("sel") && bad_click.contains("selector")
+
+        // Wrong key on bview_fill ("text" instead of "value")
+        let bad_fill_key = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_fill\",\"arguments\":{\"selector\":\"#a\",\"text\":\"hi\"}}}", "/tmp/bview-unit") ?? ""
+        assert bad_fill_key.contains("\"isError\":true") && bad_fill_key.contains("unknown_field") && bad_fill_key.contains("text") && bad_fill_key.contains("value")
+
+        // Empty value on bview_fill
+        let empty_fill = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_fill\",\"arguments\":{\"selector\":\"#a\",\"value\":\"\"}}}", "/tmp/bview-unit") ?? ""
+        assert empty_fill.contains("\"isError\":true") && empty_fill.contains("invalid_args") && empty_fill.contains("value")
+
+        // Wrong key inside steps on bview_check ("key" instead of "value" on press)
+        let bad_step = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_check\",\"arguments\":{\"url\":\"http://127.0.0.1/\",\"steps\":[{\"action\":\"press\",\"key\":\"Enter\"}]}}}", "/tmp/bview-unit") ?? ""
+        assert bad_step.contains("\"isError\":true") && bad_step.contains("key") && bad_step.contains("value")
+
+        // Unknown key on bview_sessions (takes no arguments)
+        let bad_sess = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"bview_sessions\",\"arguments\":{\"foo\":1}}}", "/tmp/bview-unit") ?? ""
+        assert bad_sess.contains("\"isError\":true") && bad_sess.contains("unknown_field") && bad_sess.contains("foo")
     }
 }

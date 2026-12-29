@@ -744,6 +744,14 @@ fn handle_session_request(
 ) -> DaemonResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let sid = if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
     let cmd = req.cmd
+    if (cmd == "press" || cmd == "type" || cmd == "fill") && req.value.is_empty() {
+        let valid = format_valid_fields(daemon_cmd_valid_fields(cmd))
+        return daemon_err("invalid_args", "${cmd} requires non-empty 'value' (valid fields: ${valid})")
+    }
+    if cmd == "eval" && req.value.trim().is_empty() {
+        let valid = format_valid_fields(daemon_cmd_valid_fields(cmd))
+        return daemon_err("invalid_args", "eval requires non-empty JavaScript expression in 'value' (valid fields: ${valid})")
+    }
     // All remaining commands strictly require an existing live session!
     let sess_res = try { require_existing_session(mut client, mut sessions, sid, "")? }
     let sess = match move sess_res {
@@ -904,25 +912,7 @@ fn handle_daemon_request(
         }
     }
 
-    // Track active operation state in busy.json so concurrent callers get structured status="busy"
-    // instead of spawning a duplicate daemon or killing an in-progress audit!
-    let track_busy = cmd == "audit" || cmd == "check" || cmd == "login" || cmd == "load" || cmd == "open" || cmd == "nav" || cmd == "wait" || cmd == "role-diff"
-    if track_busy && !req.async_mode {
-        write_daemon_busy(state_dir, DaemonBusyState {
-            busy: true,
-            daemon_pid: st.daemon_pid,
-            active_op: cmd.clone(),
-            started_ms: now_ms(),
-            progress: "",
-            run_dir: req.resume_dir.clone(),
-        })
-    }
-    defer {
-        if track_busy && !req.async_mode {
-            clear_daemon_busy(state_dir)
-        }
-    }
-
+    // Busy tracking is managed centrally by DaemonPool so concurrent parallel sessions never clobber busy.json.
     if cmd == "sessions" {
         let list: Vec<SessionInfo> = Vec.new()
         for k in sessions.keys_view() {
@@ -1122,6 +1112,690 @@ fn read_ipc_line(fd: std.os.Fd, timeout_ms: u64) -> Option<str> needs { std.sys.
     .Some(trimmed)
 }
 
+// Per-session isolated Chrome CDP connection + session state so different --session IDs
+// execute genuinely in parallel without blocking or clobbering one another.
+linear struct LiveSession {
+    sid: str,
+    client: CdpClient,
+    sess: BrowserSession,
+}
+
+struct ActiveSessionMeta {
+    sid: str,
+    active_op: str,
+    started_ms: u64,
+    progress: str,
+    run_dir: str,
+    info: SessionInfo,
+}
+
+linear struct DaemonPool {
+    idle: Vec<LiveSession>,
+    in_use: Map<str, ActiveSessionMeta>,
+    stateless_ops: Map<u64, ActiveSessionMeta>,
+    next_op_id: u64,
+}
+
+fn live_session_info(ls: LiveSession) -> SessionInfo needs { std.sys.Clock } {
+    SessionInfo {
+        session_id: ls.sess.session_id.clone(),
+        target_id: ls.sess.target_id.clone(),
+        context_id: ls.sess.context_id.clone(),
+        url: redact_text(ls.sess.url),
+        viewport: ls.sess.viewport.name.clone(),
+        console_count: ls.client.get_console(ls.sess.cdp_session_id).len(),
+        network_count: ls.client.get_network(ls.sess.cdp_session_id).len(),
+        last_used_ms: ls.sess.last_used_ms,
+        blind_locked: ls.sess.blind_locked,
+        read_only: ls.sess.read_only,
+    }
+}
+
+fn close_live_session(move ls: LiveSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let LiveSession { sid: _, client, sess } = move ls
+    session_close(mut client, sess)
+    CdpClient.close(move client)
+}
+
+fn pop_idle_session(mut idle: Vec<LiveSession>, sid: str) -> Option<LiveSession> {
+    let kept: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+    while !idle.is_empty() {
+        if try { idle.pop_linear()? } is .Ok(ls) {
+            if ls.sid == sid {
+                for k in move kept {
+                    idle.push_linear(move k)
+                }
+                return .Some(move ls)
+            }
+            kept.push_linear(move ls)
+        }
+    }
+    for k in move kept {
+        idle.push_linear(move k)
+    }
+    .None
+}
+
+fn pool_first_busy_state(p: DaemonPool, daemon_pid: u32) -> Option<DaemonBusyState> {
+    for k in p.in_use.keys_view() {
+        if p.in_use.get_view(k) is .Some(m) {
+            return .Some(DaemonBusyState {
+                busy: true,
+                daemon_pid,
+                active_op: m.active_op.clone(),
+                started_ms: m.started_ms,
+                progress: m.progress.clone(),
+                run_dir: m.run_dir.clone(),
+            })
+        }
+    }
+    for k in p.stateless_ops.keys_view() {
+        if p.stateless_ops.get_view(k) is .Some(m) {
+            return .Some(DaemonBusyState {
+                busy: true,
+                daemon_pid,
+                active_op: m.active_op.clone(),
+                started_ms: m.started_ms,
+                progress: m.progress.clone(),
+                run_dir: m.run_dir.clone(),
+            })
+        }
+    }
+    .None
+}
+
+fn sync_busy_file(state_dir: str, busy_opt: Option<DaemonBusyState>) needs { std.sys.Fs } {
+    match busy_opt {
+        .Some(bs) => write_daemon_busy(state_dir, bs),
+        .None => clear_daemon_busy(state_dir),
+    }
+}
+
+fn daemon_session_busy_resp(sid: str, meta: ActiveSessionMeta) -> DaemonResponse needs { std.sys.Clock } {
+    let now = now_ms()
+    let el = if now >= meta.started_ms { now - meta.started_ms } else { 0u64 }
+    let msg = "session '${sid}' is busy running '${meta.active_op}' for ${el}ms"
+    let payload = "{\"ok\":false,\"status\":\"busy\",\"error_code\":\"busy\",\"code\":\"busy\",\"error\":${json_quote(redact_text(msg))},\"session_id\":${json_quote(sid)},\"elapsed_ms\":${el},\"still_running\":true,\"active_op\":${json_quote(meta.active_op)},\"progress\":${json_quote(meta.progress)},\"run_dir\":${json_quote(meta.run_dir)}}"
+    DaemonResponse {
+        ok: false,
+        error_code: "busy",
+        error_message: redact_text(msg),
+        payload_json: payload,
+    }
+}
+
+fn pool_reap_idle_sessions(
+    pool: view std.sync.Mutex<DaemonPool>,
+    ttl_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let expired: Vec<LiveSession> = pool.with { mut p =>
+        let exp: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+        let kept: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+        while !p.idle.is_empty() {
+            if try { p.idle.pop_linear()? } is .Ok(ls) {
+                if now > ls.sess.last_used_ms && (now - ls.sess.last_used_ms) > ttl_ms {
+                    exp.push_linear(move ls)
+                } else {
+                    kept.push_linear(move ls)
+                }
+            }
+        }
+        for ls in move kept {
+            p.idle.push_linear(move ls)
+        }
+        exp
+    }
+    for ls in move expired {
+        close_live_session(move ls)
+    }
+}
+
+fn req_can_create_session(req: DaemonRequest) -> bool {
+    let cmd = req.cmd
+    if cmd == "open" { return true }
+    if cmd == "nav" { return req.session_id.is_empty() }
+    if cmd == "map" || cmd == "check" { return req.session_id.is_empty() && !req.url.is_empty() }
+    if cmd == "login" { return !req.url.trim().is_empty() }
+    false
+}
+
+fn req_is_stateless_pooled(req: DaemonRequest) -> bool {
+    let cmd = req.cmd
+    if cmd == "check" {
+        return req.session_id.is_empty() && !req.url.is_empty() && !req.viewports.is_empty()
+    }
+    if cmd == "audit" {
+        return req.session_id.is_empty()
+    }
+    if cmd == "discover" {
+        return req.session_id.is_empty()
+    }
+    false
+}
+
+fn resolve_target_session_id(
+    req: DaemonRequest,
+    pool: view std.sync.Mutex<DaemonPool>,
+) -> str needs { std.sys.Clock } {
+    if req.cmd == "login" && req.session_id.trim().is_empty() && !req.url.trim().is_empty() {
+        let op_n = pool.with { mut p =>
+            let id = p.next_op_id
+            p.next_op_id = p.next_op_id + 1u64
+            id
+        }
+        return "login-${now_ms()}-${op_n}"
+    }
+    if req.cmd == "load" && req.session_id.is_empty() && !req.auth_clone.is_empty() {
+        let ac = ascii_lower(req.auth_clone.trim())
+        if ac == "true" || ac == "1" {
+            let picked = pool.with { mut p =>
+                let found = ""
+                for ls in p.idle {
+                    if ls.sess.logged_in || ls.sess.blind_locked {
+                        found = ls.sid.clone()
+                        break
+                    }
+                }
+                found
+            }
+            return if picked.is_empty() { "default" } else { picked }
+        }
+        return req.auth_clone.trim()
+    }
+    if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
+}
+
+fn handle_auth_clone_pooled(
+    req: DaemonRequest,
+    st: DaemonState,
+    state_dir: str,
+    pool: view std.sync.Mutex<DaemonPool>,
+) -> DaemonResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let timer = std.time.Timer.start()
+    let to_list: Vec<str> = Vec.new()
+    for part in req.to_sessions.split(",") {
+        let t = part.trim()
+        if !t.is_empty() && t != req.from_session && !to_list.contains(t) {
+            to_list.push(t)
+        }
+    }
+    if req.from_session.is_empty() || to_list.is_empty() {
+        return daemon_err("invalid_args", "auth-clone requires --from <src> and --to <dst1,dst2,...>")
+    }
+    let all_sids: Vec<str> = [req.from_session.clone()]
+    for ds in to_list { all_sids.push(ds.clone()) }
+    let now = now_ms()
+
+    let (busy_hit, checked_out, busy_file_opt): (Option<(str, ActiveSessionMeta)>, Vec<LiveSession>, Option<DaemonBusyState>) = pool.with { mut p =>
+        for s in all_sids {
+            if p.in_use.lookup(s) is .Some(m) {
+                return (.Some((s.clone(), move m)), Vec.new_linear<LiveSession>(), .None)
+            }
+        }
+        let out_ls: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+        for s in all_sids {
+            let info = SessionInfo { session_id: s.clone(), target_id: "", context_id: "", url: "", viewport: "", console_count: 0u64, network_count: 0u64, last_used_ms: now }
+            if pop_idle_session(mut p.idle, s) is .Some(ls) {
+                info = live_session_info(ls)
+                out_ls.push_linear(move ls)
+            }
+            p.in_use.insert(s.clone(), ActiveSessionMeta { sid: s.clone(), active_op: "auth-clone", started_ms: now, progress: "", run_dir: "", info })
+        }
+        (.None, move out_ls, pool_first_busy_state(p, st.daemon_pid))
+    }
+    if busy_hit is .Some((bsid, bmeta)) {
+        for ls in move checked_out { close_live_session(move ls) }
+        return daemon_session_busy_resp(bsid, bmeta)
+    }
+    sync_busy_file(state_dir, busy_file_opt)
+
+    let src_opt = pop_idle_session(mut checked_out, req.from_session)
+    let returned: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+    let resp = match move src_opt {
+        .None => {
+            for ls in move checked_out { returned.push_linear(move ls) }
+            daemon_err("session_lost", "source session '${req.from_session}' not found for auth-clone")
+        },
+        .Some(src_ls) => {
+            let bundle_res = try { auth_clone_extract(mut src_ls.client, src_ls.sess)? }
+            returned.push_linear(move src_ls)
+            match move bundle_res {
+                .Err(e) => {
+                    for ls in move checked_out { returned.push_linear(move ls) }
+                    daemon_err(e.code, e.message)
+                },
+                .Ok(bundle) => {
+                    defer zeroize_auth_clone_bundle(mut bundle)
+                    let cloned_to: Vec<str> = Vec.new()
+                    let clone_err: Option<BviewError> = .None
+                    for dst_sid in to_list {
+                        let dst_ls_res: Result<LiveSession, BviewError> = match pop_idle_session(mut checked_out, dst_sid) {
+                            .Some(existing) => .Ok(move existing),
+                            .None => try {
+                                let c = CdpClient.connect(st.ws_url, 5000u64)?
+                                let s_res = try { session_create(mut c, dst_sid, bundle.src_vp)? }
+                                match move s_res {
+                                    .Ok(s) => LiveSession { sid: dst_sid.clone(), client: move c, sess: move s },
+                                    .Err(e) => {
+                                        CdpClient.close(move c)
+                                        fail e
+                                    },
+                                }
+                            },
+                        }
+                        match move dst_ls_res {
+                            .Ok(dls) => {
+                                let app_res = try { auth_clone_apply(mut dls.client, mut dls.sess, bundle)? }
+                                returned.push_linear(move dls)
+                                match app_res {
+                                    .Ok(_) => cloned_to.push(dst_sid.clone()),
+                                    .Err(e) => { clone_err = .Some(e); break },
+                                }
+                            },
+                            .Err(e) => { clone_err = .Some(e); break },
+                        }
+                    }
+                    for ls in move checked_out { returned.push_linear(move ls) }
+                    let c_cnt = bundle.cookie_count
+                    let ls_cnt = bundle.ls_count
+                    let blind = bundle.src_blind
+                    zeroize_auth_clone_bundle(mut bundle)
+                    match clone_err {
+                        .Some(e) => daemon_err(e.code, e.message),
+                        .None => daemon_ok(std.json.encode(AuthCloneReport {
+                            ok: true,
+                            from: req.from_session.clone(),
+                            cloned_to: move cloned_to,
+                            cookie_count: c_cnt,
+                            local_storage_keys: ls_cnt,
+                            blind_locked: blind,
+                            elapsed_ms: timer.elapsed_ms(),
+                        })),
+                    }
+                },
+            }
+        },
+    }
+
+    let after_busy = pool.with { mut p =>
+        for ls in move returned {
+            p.idle.push_linear(move ls)
+        }
+        for s in all_sids {
+            let _ = p.in_use.remove(s)
+        }
+        pool_first_busy_state(p, st.daemon_pid)
+    }
+    sync_busy_file(state_dir, after_busy)
+    resp
+}
+
+fn handle_role_diff_pooled(
+    req: DaemonRequest,
+    st: DaemonState,
+    state_dir: str,
+    timeout: u64,
+    pool: view std.sync.Mutex<DaemonPool>,
+) -> DaemonResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let timer = std.time.Timer.start()
+    let urls = match try { parse_audit_urls(req.urls_csv)? } {
+        .Ok(u) => move u,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
+    let roles = match try { parse_role_sessions(req.role_sessions)? } {
+        .Ok(r) => move r,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
+    let now = now_ms()
+    let sids: Vec<str> = Vec.new()
+    for rs in roles {
+        if !sids.contains(rs.session_id) { sids.push(rs.session_id.clone()) }
+    }
+    let (busy_hit, missing_err, checked_out, busy_file_opt): (Option<(str, ActiveSessionMeta)>, str, Vec<LiveSession>, Option<DaemonBusyState>) = pool.with { mut p =>
+        for s in sids {
+            if p.in_use.lookup(s) is .Some(m) {
+                return (.Some((s.clone(), move m)), "", Vec.new_linear<LiveSession>(), .None)
+            }
+        }
+        for rs in roles {
+            let exists = for ls in p.idle {
+                if ls.sid == rs.session_id { break true }
+            } else {
+                false
+            }
+            if !exists {
+                return (.None, "role-diff session '${rs.session_id}' (role '${rs.role}') does not exist", Vec.new_linear<LiveSession>(), .None)
+            }
+        }
+        let out_ls: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+        for s in sids {
+            if pop_idle_session(mut p.idle, s) is .Some(ls) {
+                let info = live_session_info(ls)
+                out_ls.push_linear(move ls)
+                p.in_use.insert(s.clone(), ActiveSessionMeta { sid: s.clone(), active_op: "role-diff", started_ms: now, progress: "", run_dir: "", info })
+            }
+        }
+        (.None, "", move out_ls, pool_first_busy_state(p, st.daemon_pid))
+    }
+    if busy_hit is .Some((bsid, bmeta)) {
+        for ls in move checked_out { close_live_session(move ls) }
+        return daemon_session_busy_resp(bsid, bmeta)
+    }
+    if !missing_err.is_empty() {
+        for ls in move checked_out { close_live_session(move ls) }
+        return daemon_err("session_lost", missing_err)
+    }
+    sync_busy_file(state_dir, busy_file_opt)
+
+    let role_names: Vec<str> = Vec.new()
+    for rs in roles { role_names.push(rs.role.clone()) }
+    let page_diffs: Vec<RolePageDiff> = Vec.new()
+    let run_err: Option<BviewError> = .None
+    for u in urls {
+        let snaps: Vec<RolePageSnapshot> = Vec.new()
+        for rs in roles {
+            let ls_opt = pop_idle_session(mut checked_out, rs.session_id)
+            match move ls_opt {
+                .None => {
+                    run_err = .Some(berr("session_lost", "session '${rs.session_id}' lost during role-diff"))
+                    break
+                },
+                .Some(ls) => {
+                    let snap_res = try { probe_role_page_snapshot(mut ls.client, mut ls.sess, rs.role, u, timeout, req.settle_ms)? }
+                    checked_out.push_linear(move ls)
+                    match move snap_res {
+                        .Ok(sn) => snaps.push(move sn),
+                        .Err(e) => { run_err = .Some(e); break },
+                    }
+                },
+            }
+        }
+        if run_err.is_some() { break }
+        page_diffs.push(build_role_page_diff(u, move snaps))
+    }
+
+    let after_busy = pool.with { mut p =>
+        for ls in move checked_out {
+            p.idle.push_linear(move ls)
+        }
+        for s in sids {
+            let _ = p.in_use.remove(s)
+        }
+        pool_first_busy_state(p, st.daemon_pid)
+    }
+    sync_busy_file(state_dir, after_busy)
+
+    match run_err {
+        .Some(e) => daemon_err(e.code, e.message),
+        .None => daemon_ok(std.json.encode(RoleDiffReport {
+            ok: true,
+            roles: move role_names,
+            pages_compared: page_diffs.len(),
+            pages: move page_diffs,
+            elapsed_ms: timer.elapsed_ms(),
+        })),
+    }
+}
+
+fn handle_pooled_request(
+    req: DaemonRequest,
+    st: DaemonState,
+    state_dir: str,
+    pool: view std.sync.Mutex<DaemonPool>,
+    stop_flag: std.sync.Atomic<bool>,
+) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    if req.token != st.token {
+        return daemon_err("unauthorized", "invalid daemon auth token")
+    }
+    let cmd = req.cmd
+    let timeout = if req.timeout_ms == 0u64 { 10000u64 } else { req.timeout_ms }
+
+    if cmd == "shutdown" {
+        stop_flag.store(true, std.sync.Ordering.Release)
+        clear_daemon_busy(state_dir)
+        return daemon_ok("{\"stopped\":true}")
+    }
+    if cmd == "status" {
+        let count = pool.with { mut p => p.idle.len() + p.in_use.len() }
+        let info = PoolStatus {
+            running: true,
+            daemon_pid: st.daemon_pid,
+            daemon_port: st.daemon_port,
+            chrome_pid: st.chrome_pid,
+            chrome_port: st.chrome_port,
+            chrome_bin: st.chrome_bin.clone(),
+            session_count: count,
+            ws_url: st.ws_url.clone(),
+        }
+        return daemon_ok(std.json.encode(info))
+    }
+    if cmd == "sessions" {
+        let list: Vec<SessionInfo> = pool.with { mut p =>
+            let out: Vec<SessionInfo> = Vec.new()
+            for ls in p.idle {
+                out.push(live_session_info(ls))
+            }
+            for k in p.in_use.keys_view() {
+                if p.in_use.get_view(k) is .Some(m) {
+                    out.push(m.info.clone())
+                }
+            }
+            out
+        }
+        return daemon_ok(std.json.encode(list))
+    }
+    if cmd == "audit-status" {
+        return match try { read_audit_job_status(req.job_id)? } {
+            .Ok(jst) => daemon_ok(std.json.encode(jst)),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    }
+    if cmd == "audit-cancel" {
+        return match try { cancel_audit_job(req.job_id)? } {
+            .Ok(cr) => daemon_ok(std.json.encode(cr)),
+            .Err(e) => daemon_err(e.code, e.message),
+        }
+    }
+    if cmd == "auth-clone" {
+        return handle_auth_clone_pooled(req, st, state_dir, pool)
+    }
+    if cmd == "role-diff" {
+        return handle_role_diff_pooled(req, st, state_dir, timeout, pool)
+    }
+
+    // Stateless parallel requests (check with URL+viewports, stateless audit, stateless discover):
+    // open a fresh per-request CdpClient and run concurrently without locking any session!
+    if req_is_stateless_pooled(req) {
+        let track = !req.async_mode
+        let op_id: u64 = 0u64
+        if track {
+            let now = now_ms()
+            let (oid, bopt) = pool.with { mut p =>
+                let id = p.next_op_id
+                p.next_op_id = p.next_op_id + 1u64
+                p.stateless_ops.insert(id, ActiveSessionMeta {
+                    sid: "",
+                    active_op: cmd.clone(),
+                    started_ms: now,
+                    progress: "",
+                    run_dir: req.resume_dir.clone(),
+                    info: SessionInfo { session_id: "", target_id: "", context_id: "", url: "", viewport: "", console_count: 0u64, network_count: 0u64, last_used_ms: now },
+                })
+                (id, pool_first_busy_state(p, st.daemon_pid))
+            }
+            op_id = oid
+            sync_busy_file(state_dir, bopt)
+        }
+        let c_res = try { CdpClient.connect(st.ws_url, 5000u64)? }
+        let resp = match move c_res {
+            .Err(e) => daemon_err(e.code, e.message),
+            .Ok(client) => {
+                let local_sessions: Map<str, BrowserSession> = Map.new()
+                let (r, _) = handle_daemon_request(req, st, state_dir, mut client, mut local_sessions)
+                for k in local_sessions.keys_view() {
+                    if local_sessions.get_view(k) is .Some(s) {
+                        session_close(mut client, s)
+                    }
+                }
+                CdpClient.close(move client)
+                r
+            },
+        }
+        if track {
+            let after_b = pool.with { mut p =>
+                let _ = p.stateless_ops.remove(op_id)
+                pool_first_busy_state(p, st.daemon_pid)
+            }
+            sync_busy_file(state_dir, after_b)
+        }
+        return resp
+    }
+
+    // Per-session isolated checkout: different --session IDs execute 100% concurrently;
+    // concurrent requests to the SAME --session ID cleanly return status="busy"!
+    let eff_sid = resolve_target_session_id(req, pool)
+    let eff_req = req
+    if eff_req.cmd == "login" && eff_req.session_id.trim().is_empty() && !eff_req.url.trim().is_empty() {
+        eff_req.session_id = eff_sid.clone()
+    }
+    let now = now_ms()
+    let (busy_hit, ls_opt, busy_file_opt): (Option<ActiveSessionMeta>, Option<LiveSession>, Option<DaemonBusyState>) = pool.with { mut p =>
+        if p.in_use.lookup(eff_sid) is .Some(m) {
+            return (.Some(move m), .None, .None)
+        }
+        let popped = pop_idle_session(mut p.idle, eff_sid)
+        let info = SessionInfo { session_id: eff_sid.clone(), target_id: "", context_id: "", url: "", viewport: "", console_count: 0u64, network_count: 0u64, last_used_ms: now }
+        if popped is .Some(ls) {
+            info = live_session_info(ls)
+        }
+        p.in_use.insert(eff_sid.clone(), ActiveSessionMeta {
+            sid: eff_sid.clone(),
+            active_op: cmd.clone(),
+            started_ms: now,
+            progress: "",
+            run_dir: eff_req.resume_dir.clone(),
+            info,
+        })
+        (.None, move popped, pool_first_busy_state(p, st.daemon_pid))
+    }
+    if busy_hit is .Some(bmeta) {
+        match move ls_opt {
+            .Some(ls) => close_live_session(move ls),
+            .None => (),
+        }
+        return daemon_session_busy_resp(eff_sid, bmeta)
+    }
+    sync_busy_file(state_dir, busy_file_opt)
+
+    let (resp, returned_opt): (DaemonResponse, Option<LiveSession>) = if cmd == "close" {
+        match move ls_opt {
+            .Some(ls) => {
+                close_live_session(move ls)
+                (daemon_ok("{\"closed\":true,\"session_id\":${json_quote(eff_sid)}}"), .None)
+            },
+            .None => (daemon_ok("{\"closed\":false,\"session_id\":${json_quote(eff_sid)}}"), .None),
+        }
+    } else {
+        match move ls_opt {
+            .Some(ls) => {
+                let LiveSession { sid: _, client, sess } = move ls
+                let local_sessions: Map<str, BrowserSession> = Map.new()
+                local_sessions.insert(sess.session_id.clone(), move sess)
+                let (r, _) = handle_daemon_request(eff_req, st, state_dir, mut client, mut local_sessions)
+                let kept_sess: Option<BrowserSession> = local_sessions.remove(eff_sid)
+                let back: Option<LiveSession> = match move kept_sess {
+                    .Some(s) => .Some(LiveSession { sid: s.session_id.clone(), client: move client, sess: move s }),
+                    .None => {
+                        CdpClient.close(move client)
+                        .None
+                    },
+                }
+                (r, move back)
+            },
+            .None => {
+                if !req_can_create_session(eff_req) {
+                    if (cmd == "press" || cmd == "type" || cmd == "fill") && eff_req.value.is_empty() {
+                        let valid = format_valid_fields(daemon_cmd_valid_fields(cmd))
+                        (daemon_err("invalid_args", "${cmd} requires non-empty 'value' (valid fields: ${valid})"), .None)
+                    } else if cmd == "eval" && eff_req.value.trim().is_empty() {
+                        let valid = format_valid_fields(daemon_cmd_valid_fields(cmd))
+                        (daemon_err("invalid_args", "eval requires non-empty JavaScript expression in 'value' (valid fields: ${valid})"), .None)
+                    } else {
+                        (daemon_err("session_lost", "session '${eff_sid}' does not exist or was closed (run bview open <url> --session ${eff_sid} first)"), .None)
+                    }
+                } else {
+                    match try { CdpClient.connect(st.ws_url, 5000u64)? } {
+                        .Err(e) => (daemon_err(e.code, e.message), .None),
+                        .Ok(client) => {
+                            let local_sessions: Map<str, BrowserSession> = Map.new()
+                            let (r, _) = handle_daemon_request(eff_req, st, state_dir, mut client, mut local_sessions)
+                            let kept_sess: Option<BrowserSession> = local_sessions.remove(eff_sid)
+                            let back: Option<LiveSession> = match move kept_sess {
+                                .Some(s) => .Some(LiveSession { sid: s.session_id.clone(), client: move client, sess: move s }),
+                                .None => {
+                                    CdpClient.close(move client)
+                                    .None
+                                },
+                            }
+                            (r, move back)
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let after_b = match move returned_opt {
+        .Some(ls) => pool.with { mut p =>
+            p.idle.push_linear(move ls)
+            let _ = p.in_use.remove(eff_sid)
+            pool_first_busy_state(p, st.daemon_pid)
+        },
+        .None => pool.with { mut p =>
+            let _ = p.in_use.remove(eff_sid)
+            pool_first_busy_state(p, st.daemon_pid)
+        },
+    }
+    sync_busy_file(state_dir, after_b)
+    resp
+}
+
+fn handle_daemon_conn(
+    move conn: std.os.Fd,
+    st: DaemonState,
+    state_dir: str,
+    pool: view std.sync.Mutex<DaemonPool>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let line_opt = read_ipc_line(conn, 5000u64)
+    let resp = match line_opt {
+        .Some(line) => {
+            if try { validate_daemon_request_json(line)? } is .Err(e) {
+                daemon_err(e.code, e.message)
+            } else {
+                let dec_res = try { std.json.decode<DaemonRequest>(line)? }
+                match move dec_res {
+                    .Ok(req) => handle_pooled_request(req, st, state_dir, pool, stop_flag),
+                    .Err(_) => daemon_err("bad_request", "invalid JSON request"),
+                }
+            }
+        },
+        .None => daemon_err("empty_request", "empty IPC request"),
+    }
+
+    let out_line = std.json.encode(resp)
+    let tx = std.bytes.Bytes.with_capacity(out_line.len() + 1u64)
+    tx.push_str(out_line)
+    tx.push_byte(10u8)
+    let send_res = try { std.sys.Net.send(conn, tx.view_of())? }
+    if send_res.is_err() {
+        std.sys.Net.close_quiet(move conn)
+    } else {
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
 pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     if is_kill_switch_on() {
@@ -1138,16 +1812,6 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         },
     }
 
-    let cdp_res = try { CdpClient.connect(chrome.ws_url, 5000u64)? }
-    let client = match move cdp_res {
-        .Ok(c) => move c,
-        .Err(e) => {
-            write_startup_error(state_dir, e.code, e.message)
-            ChromeInstance.shutdown(move chrome)
-            return 1u8
-        },
-    }
-
     let listener_res = try {
         std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
     }
@@ -1155,7 +1819,6 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         .Ok(fd) => move fd,
         .Err(e) => {
             write_startup_error(state_dir, "daemon_listen", "failed to bind daemon IPC socket: ${e.path}")
-            CdpClient.close(move client)
             ChromeInstance.shutdown(move chrome)
             return 1u8
         },
@@ -1187,77 +1850,82 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     if save_res is .Err(e) {
         write_startup_error(state_dir, e.code, e.message)
         std.sys.Net.close_quiet(move listener)
-        CdpClient.close(move client)
         ChromeInstance.shutdown(move chrome)
         return 1u8
     }
 
-    let sessions: Map<str, BrowserSession> = Map.new()
+    let pool = std.sync.Mutex.new(DaemonPool {
+        idle: Vec.new_linear<LiveSession>(),
+        in_use: Map.new(),
+        stateless_ops: Map.new(),
+        next_op_id: 1u64,
+    })
+    let stop_flag = std.sync.Atomic.new(false)
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0u64)
     let ttl_ms = session_ttl_ms()
-    let running = true
+    let last_reap_ms = now_ms()
 
-    while running {
-        // Poll listener with 1s timeout so we can reap idle sessions periodically
-        let has_conn = match try { poll_readable(listener, 1000u64)? } {
-            .Ok(r) => r,
-            .Err(_) => false,
-        }
-        if !has_conn {
-            reap_idle_sessions(mut client, mut sessions, ttl_ms)
-            continue
-        }
-        let conn_res = try { std.sys.Net.accept(listener)? }
-        let conn = match move conn_res {
-            .Ok(fd) => move fd,
-            .Err(_) => continue,
-        }
-
-        let line_opt = read_ipc_line(conn, 5000u64)
-        let resp = match line_opt {
-            .Some(line) => {
-                let dec_res = try { std.json.decode<DaemonRequest>(line)? }
-                match move dec_res {
-                    .Ok(req) => {
-                        let (r, should_stop) = handle_daemon_request(req, st, state_dir, mut client, mut sessions)
-                        if should_stop {
-                            running = false
-                        }
-                        r
-                    },
-                    .Err(_) => daemon_err("bad_request", "invalid JSON request"),
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            let wt = fork {
+                while true {
+                    match try { conn_ch.recv()? } {
+                        .Ok(conn) => handle_daemon_conn(move conn, st, state_dir, pool, stop_flag),
+                        .Err(_) => break,
+                    }
                 }
-            },
-            .None => daemon_err("empty_request", "empty IPC request"),
+            }
+            workers.push_linear(move wt)
+            wi = wi + 1u64
         }
 
-        let out_line = std.json.encode(resp)
-        let tx = std.bytes.Bytes.with_capacity(out_line.len() + 1u64)
-        tx.push_str(out_line)
-        tx.push_byte(10u8)
-        let send_res = try { std.sys.Net.send(conn, tx.view_of())? }
-        if send_res.is_err() {
-            std.sys.Net.close_quiet(move conn)
-        } else {
-            std.sys.Net.close_quiet(move conn)
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            let has_conn = match try { poll_readable(listener, 250u64)? } {
+                .Ok(r) => r,
+                .Err(_) => false,
+            }
+            if !has_conn {
+                let now = now_ms()
+                if now >= last_reap_ms + 1000u64 {
+                    pool_reap_idle_sessions(pool, ttl_ms)
+                    last_reap_ms = now
+                }
+                continue
+            }
+            let conn_res = try { std.sys.Net.accept(listener)? }
+            let conn = match move conn_res {
+                .Ok(fd) => move fd,
+                .Err(_) => continue,
+            }
+            match conn_ch.try_send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                },
+                .Err(.Closed { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    break
+                },
+            }
         }
-
-        if running {
-            reap_idle_sessions(mut client, mut sessions, ttl_ms)
+        std.sync.Channel.close(conn_ch)
+        for wt in move workers {
+            std.tasks.Task.join_ok(move wt)
         }
     }
 
-    // Graceful cleanup: close all sessions, remove state file, close CDP + Chrome
-    let all_sids: Vec<str> = Vec.new()
-    for k in sessions.keys_view() {
-        all_sids.push(k.clone())
-    }
-    for sid in all_sids {
-        if sessions.remove(sid) is .Some(sess) {
-            session_close(mut client, sess)
-        }
+    // Close any undrained connections and all remaining live sessions, listener, and Chrome
+    std.sync.Channel.close_drain(move conn_ch, { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    })
+    let final_pool = std.sync.Mutex.into_inner(move pool)
+    let DaemonPool { idle: final_idle, in_use: _, stateless_ops: _, next_op_id: _ } = move final_pool
+    for ls in move final_idle {
+        close_live_session(move ls)
     }
     std.sys.Net.close_quiet(move listener)
-    CdpClient.close(move client)
     ChromeInstance.shutdown(move chrome)
     clear_daemon_busy(state_dir)
     remove_daemon_state(state_dir)

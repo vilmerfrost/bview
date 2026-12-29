@@ -701,21 +701,95 @@ pub fn session_hover(
     selector.clone()
 }
 
+fn step_valid_fields(act: str) -> Option<Vec<str>> {
+    if act == "click" || act == "hover" {
+        .Some(["action", "selector", "timeout_ms", "url"])
+    } else if act == "fill" {
+        .Some(["action", "selector", "value", "timeout_ms", "url"])
+    } else if act == "press" || act == "type" {
+        .Some(["action", "value", "timeout_ms", "url"])
+    } else if act == "wait" {
+        .Some(["action", "selector", "text", "timeout_ms", "url"])
+    } else {
+        .None
+    }
+}
+
+fn decode_strict_pre_check_step(cur: std.json.Cursor, idx: u64) -> PreCheckStep fails { BviewError } {
+    let kind = match try { cur.kind()? } {
+        .Ok(k) => k,
+        .Err(e) => fail berr("invalid_steps", "step[${idx}]: malformed JSON (${e.format()})"),
+    }
+    if !(kind is .Object) {
+        fail berr("invalid_steps", "step[${idx}]: expected JSON object with 'action' (valid actions: click, fill, hover, press, type, wait)")
+    }
+    let raw_act = match try { cur.str_or("action", "")? } {
+        .Ok(a) => a,
+        .Err(_) => "",
+    }
+    let act = ascii_lower(raw_act.trim())
+    let .Some(valid) = step_valid_fields(act) else {
+        fail berr("invalid_steps", "step[${idx}]: unsupported or missing action '${redact_text(raw_act)}' (valid actions: click, fill, hover, press, type, wait)")
+    }
+    validate_json_object_keys(cur, valid, "step[${idx}] action '${act}'")?
+    let raw_bytes = match try { cur.raw()? } {
+        .Ok(r) => std.text.from_utf8_lossy(r),
+        .Err(e) => fail berr("invalid_steps", "step[${idx}]: failed to read step JSON (${e.format()})"),
+    }
+    let st: PreCheckStep = try { std.json.decode<PreCheckStep>(raw_bytes)? } catch {
+        e => fail berr("invalid_steps", "step[${idx}]: failed to decode step: ${e.format()}")
+    }
+    if act == "click" || act == "hover" {
+        if st.selector.trim().is_empty() {
+            fail berr("invalid_steps", "step[${idx}] action '${act}' requires non-empty 'selector' (valid fields: ${format_valid_fields(valid)})")
+        }
+    } else if act == "fill" {
+        if st.selector.trim().is_empty() {
+            fail berr("invalid_steps", "step[${idx}] action 'fill' requires non-empty 'selector' (valid fields: ${format_valid_fields(valid)})")
+        }
+        if st.value.is_empty() {
+            fail berr("invalid_steps", "step[${idx}] action 'fill' requires non-empty 'value' (valid fields: ${format_valid_fields(valid)})")
+        }
+    } else if act == "press" || act == "type" {
+        if st.value.is_empty() {
+            fail berr("invalid_steps", "step[${idx}] action '${act}' requires non-empty 'value' (valid fields: ${format_valid_fields(valid)})")
+        }
+    } else if act == "wait" {
+        if st.selector.trim().is_empty() && st.text.trim().is_empty() {
+            fail berr("invalid_steps", "step[${idx}] action 'wait' requires non-empty 'selector' or 'text' (valid fields: ${format_valid_fields(valid)})")
+        }
+    }
+    st
+}
+
 pub fn parse_pre_check_steps(raw: str) -> Vec<PreCheckStep> fails { BviewError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() {
         return Vec.new()
     }
     if trimmed.starts_with("[") {
-        let dec: Vec<PreCheckStep> = try { std.json.decode<Vec<PreCheckStep>>(trimmed)? } catch {
-            e => fail berr("invalid_steps", "failed to decode --steps JSON array: ${e.format()}")
+        let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+        buf.push_str(trimmed)
+        let cur = std.json.Cursor.new(buf.view_of())
+        let out: Vec<PreCheckStep> = Vec.new()
+        let iter = cur
+        let idx: u64 = 0u64
+        while true {
+            let elem_opt = match try { iter.next_elem()? } {
+                .Ok(o) => o,
+                .Err(e) => fail berr("invalid_steps", "failed to parse --steps JSON array: ${e.format()}"),
+            }
+            let .Some(el) = elem_opt else { break }
+            out.push(decode_strict_pre_check_step(el, idx)?)
+            idx = idx + 1u64
         }
-        return dec
+        return out
     }
     if trimmed.starts_with("{") {
-        let one: PreCheckStep = try { std.json.decode<PreCheckStep>(trimmed)? } catch {
-            e => fail berr("invalid_steps", "failed to decode --steps JSON object: ${e.format()}")
-        }
+        let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+        buf.push_str(trimmed)
+        let cur = std.json.Cursor.new(buf.view_of())
+        let one = decode_strict_pre_check_step(cur, 0u64)?
         return [one]
     }
     // Compact shorthand: "click:#tab-roles,wait:150"
@@ -732,21 +806,27 @@ pub fn parse_pre_check_steps(raw: str) -> Vec<PreCheckStep> fails { BviewError }
         let act = ascii_lower(str_slice_copy(p, 0u64, col).trim())
         let arg = str_slice_copy(p, col + 1u64, p.len()).trim()
         if act == "click" || act == "hover" {
+            if arg.is_empty() { fail berr("invalid_steps", "${act} shorthand requires non-empty selector") }
             out.push(PreCheckStep { action: act, selector: arg })
         } else if act == "wait" {
+            if arg.is_empty() { fail berr("invalid_steps", "wait shorthand requires non-empty selector or ms") }
             out.push(PreCheckStep { action: "wait", selector: arg })
-        } else if act == "press" {
-            out.push(PreCheckStep { action: "press", value: arg })
+        } else if act == "press" || act == "type" {
+            if arg.is_empty() { fail berr("invalid_steps", "${act} shorthand requires non-empty value") }
+            out.push(PreCheckStep { action: act, value: arg })
         } else if act == "fill" {
             if try { arg.find("=")? } is .Ok(eq) {
                 let sel = str_slice_copy(arg, 0u64, eq).trim()
                 let val = str_slice_copy(arg, eq + 1u64, arg.len())
+                if sel.is_empty() || val.is_empty() {
+                    fail berr("invalid_steps", "fill shorthand requires non-empty selector and value (fill:selector=value)")
+                }
                 out.push(PreCheckStep { action: "fill", selector: sel, value: val })
             } else {
                 fail berr("invalid_steps", "fill shorthand requires fill:selector=value")
             }
         } else {
-            fail berr("invalid_steps", "unsupported step action '${act}'")
+            fail berr("invalid_steps", "unsupported step action '${act}' (valid actions: click, fill, hover, press, type, wait)")
         }
     }
     out
@@ -793,8 +873,10 @@ pub fn execute_pre_check_steps(
             let _ = session_hover(mut client, mut sess, st.selector)?
             ran_any = true
         } else if act == "press" {
-            let key = if !st.value.is_empty() { st.value.clone() } else { st.selector.clone() }
-            session_press(mut client, mut sess, key)?
+            session_press(mut client, mut sess, st.value)?
+            ran_any = true
+        } else if act == "type" {
+            session_type(mut client, mut sess, st.value)?
             ran_any = true
         } else if act == "wait" {
             let _ = session_wait_opts(mut client, mut sess, WaitOptions {
@@ -2165,6 +2247,9 @@ pub fn session_fill_opts(
     opts: ClickOpts,
     value: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if value.is_empty() {
+        fail berr("invalid_args", "fill requires non-empty 'value'")
+    }
     let (target_sel, resolve_fn) = resolve_action_target(mut sess, opts.selector, opts.ref_id, opts.by_ref)?
     let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return __bvOut('NOT_FILLABLE'); el.focus(); if (!el.isConnected) return __bvOut('DETACHED'); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return __bvOut('OK'); })()"
     let _ = run_action_js(mut client, sess, js, "fill", target_sel, opts.by_ref, opts.timeout_ms)?
@@ -2189,6 +2274,9 @@ pub fn session_type(
     mut sess: BrowserSession,
     text: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if text.is_empty() {
+        fail berr("invalid_args", "type requires non-empty 'value'")
+    }
     let params = "{\"text\":${json_quote(text)}}"
     let _ = client.call(sess.cdp_session_id, "Input.insertText", params, 5000u64)?
     sess.last_used_ms = now_ms()
@@ -2199,6 +2287,9 @@ pub fn session_press(
     mut sess: BrowserSession,
     key: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if key.is_empty() {
+        fail berr("invalid_args", "press requires non-empty key in field 'value'")
+    }
     let code_num: i64 = if key == "Enter" {
         13i64
     } else if key == "Tab" {
@@ -2320,6 +2411,9 @@ pub fn session_eval(
     js: str,
     timeout_ms: u64,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if js.trim().is_empty() {
+        fail berr("invalid_args", "eval requires non-empty JavaScript expression in field 'value'")
+    }
     if sess.blind_locked {
         if is_blind_eval_blocked_expr(js) {
             fail berr("blind_locked", "eval blocked on blind-locked session: cannot access passwords, cookies, or auth storage")
@@ -2580,4 +2674,22 @@ test "multi-viewport annotate filename formatting and read-only guard" {
     assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Approve all", label: "Approve all" })
     assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Delete all", label: "Delete all" })
     assert is_readonly_click_blocked(ClickInspectInfo { found: true, tag: "button", role: "tab", visible_label: "Publish all", label: "Publish all" })
+}
+
+test "strict pre-check steps reject unknown fields and empty values" {
+    let ok_steps = parse_pre_check_steps("[{\"action\":\"click\",\"selector\":\"#tab\"},{\"action\":\"fill\",\"selector\":\"#q\",\"value\":\"hi\"},{\"action\":\"press\",\"value\":\"Enter\"}]")?
+    assert ok_steps.len() == 3u64 && ok_steps[2].value == "Enter"
+
+    // Wrong field "key" on press MUST be rejected and name valid fields
+    let bad_press_key = try { parse_pre_check_steps("[{\"action\":\"press\",\"key\":\"Enter\"}]")? }
+    assert bad_press_key is .Err(e1) && e1.code == "unknown_field" && e1.message.contains("key") && e1.message.contains("value")
+
+    // Wrong field "text" on fill MUST be rejected
+    let bad_fill_text = try { parse_pre_check_steps("[{\"action\":\"fill\",\"selector\":\"#q\",\"text\":\"hi\"}]")? }
+    assert bad_fill_text is .Err(e2) && e2.code == "unknown_field" && e2.message.contains("text") && e2.message.contains("value")
+
+    // Empty value on press/fill/type MUST be rejected
+    assert (try parse_pre_check_steps("[{\"action\":\"press\",\"value\":\"\"}]")).is_err()
+    assert (try parse_pre_check_steps("[{\"action\":\"fill\",\"selector\":\"#q\",\"value\":\"\"}]")).is_err()
+    assert (try parse_pre_check_steps("[{\"action\":\"type\",\"value\":\"\"}]")).is_err()
 }

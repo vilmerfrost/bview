@@ -111,6 +111,109 @@ const EXTRACT_ROLE_PROBE_JS: str = r#"(() => {
   });
 })()"#
 
+pub fn probe_role_page_snapshot(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    role: str,
+    u: str,
+    timeout_ms: u64,
+    settle_ms: u64,
+) -> RolePageSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if !session_is_alive(mut client, sess) {
+        fail berr("session_lost", "session '${sess.session_id}' browser target closed")
+    }
+    session_navigate_settled(mut client, mut sess, u, timeout_ms, settle_ms)?
+    let probe_raw = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_ROLE_PROBE_JS, 5000u64)?
+    let probe_opt: Option<RoleDomProbe> = try { std.json.decode<RoleDomProbe>(probe_raw)? }
+    let probe = match move probe_opt {
+        .Some(p) => move p,
+        .None => RoleDomProbe { title: sess.last_title.clone(), final_url: sess.last_final_url.clone(), body_head: "", controls: Vec.new(), headings: Vec.new() },
+    }
+    let req_path = url_path_only(u)
+    let fin_path = url_path_only(probe.final_url)
+    let redirected = !fin_path.is_empty() && fin_path != req_path
+    let low_body = ascii_lower(probe.body_head)
+    let low_fin = ascii_lower(fin_path)
+    let denied = sess.last_http_status == 401i64
+        || sess.last_http_status == 403i64
+        || (redirected && (low_fin.contains("login") || low_fin.contains("forbidden") || low_fin.contains("unauthorized")))
+        || low_body.contains("access denied")
+        || low_body.contains("403 forbidden")
+        || low_body.contains("unauthorized")
+    RolePageSnapshot {
+        role: role.clone(),
+        session_id: sess.session_id.clone(),
+        url: clean_network_url(u),
+        final_url: clean_network_url(probe.final_url),
+        redirected,
+        http_status: sess.last_http_status,
+        ready: sess.last_network_error.is_empty() && sess.last_settle_ready,
+        access_denied: denied,
+        title: redact_text(probe.title),
+        control_count: probe.controls.len(),
+        controls: move probe.controls,
+        headings: move probe.headings,
+    }
+}
+
+pub fn build_role_page_diff(u: str, move snaps: Vec<RolePageSnapshot>) -> RolePageDiff {
+    let denied_roles: Vec<str> = Vec.new()
+    let status_diffs: Vec<str> = Vec.new()
+    for sn in snaps {
+        if sn.access_denied {
+            denied_roles.push(sn.role.clone())
+        }
+    }
+    let first_st = if snaps.is_empty() { 0i64 } else { snaps[0].http_status }
+    let status_varies = false
+    for sn in snaps {
+        if sn.http_status != first_st || sn.access_denied != snaps[0].access_denied || sn.redirected != snaps[0].redirected {
+            status_varies = true
+        }
+    }
+    if status_varies {
+        for sn in snaps {
+            let d_tag = if sn.access_denied { " denied" } else { "" }
+            let r_tag = if sn.redirected { " -> ${url_path_only(sn.final_url)}" } else { "" }
+            status_diffs.push("${sn.role}: HTTP ${sn.http_status}${d_tag}${r_tag}")
+        }
+    }
+    let only_in_roles: Map<str, Vec<str>> = Map.new()
+    let any_ctrl_diff = false
+    let si: u64 = 0u64
+    while si < snaps.len() {
+        let cur = snaps[si]
+        let exclusives: Vec<str> = Vec.new()
+        for ctrl in cur.controls {
+            let missing_elsewhere = false
+            let sj: u64 = 0u64
+            while sj < snaps.len() {
+                if sj != si && !snaps[sj].controls.contains(ctrl) {
+                    missing_elsewhere = true
+                    break
+                }
+                sj = sj + 1u64
+            }
+            if missing_elsewhere {
+                exclusives.push(redact_text(ctrl))
+                any_ctrl_diff = true
+            }
+        }
+        if !exclusives.is_empty() {
+            only_in_roles.insert(cur.role.clone(), move exclusives)
+        }
+        si = si + 1u64
+    }
+    RolePageDiff {
+        url: clean_network_url(u),
+        has_differences: status_varies || any_ctrl_diff,
+        access_denied_roles: move denied_roles,
+        status_diffs: move status_diffs,
+        only_in_roles: move only_in_roles,
+        role_snapshots: move snaps,
+    }
+}
+
 pub fn run_role_diff(
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
