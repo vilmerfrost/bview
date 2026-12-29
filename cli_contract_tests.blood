@@ -20,6 +20,7 @@ test "cli_contract_bview" {
             assert help.contains("Playwright/manual browser checks") && help.contains("check http://127.0.0.1:8080/")
             for sub in "open nav check map click fill press type eval wait console network screenshot sessions close diff watch up down status doctor discover ignore audit audit-cancel audit-status role-diff load login login-status auth-clone clean torture-check mcp version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
+                assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
             let bad: Vec<(Vec<str>, str)> = [
                 (["check", "--unknown"], "--unknown"),

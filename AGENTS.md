@@ -34,4 +34,4 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Keep MCP `tools/list` below `6.5 KB` (the unit test enforces `6,144 B`); do not add tool descriptions for new flags.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
 
-Build with `blood build --release -o bview` before the release test run. The `cli_contract_bview` test exercises that binary when present.
+Build with `blood build --release -o bview` before the release test run. The `cli_contract_bview` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.
