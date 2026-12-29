@@ -371,7 +371,7 @@ pub fn validate_json_object_keys(
 
 pub fn daemon_request_all_fields() -> Vec<str> {
     [
-        "token", "cmd", "session_id", "url", "viewport", "viewports", "selector", "ref_id", "by_ref", "files", "value",
+        "token", "cmd", "session_id", "url", "viewport", "viewports", "selector", "ref_id", "by_ref", "files", "value", "press",
         "timeout_ms", "settle_ms", "warn_ms", "out_path", "annotate_path", "full_page", "include_elements",
         "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "all_network", "clear_errors",
         "read_only", "grant", "config_path", "expect_selector", "from_session", "to_sessions", "wait_text",
@@ -391,7 +391,7 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
     } else if cmd == "upload" {
         ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "files", "timeout_ms"]
     } else if cmd == "fill" {
-        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "value", "timeout_ms"]
+        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "value", "press", "timeout_ms"]
     } else if cmd == "wait" {
         ["token", "cmd", "session_id", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
     } else if cmd == "open" || cmd == "nav" {
@@ -924,12 +924,12 @@ pub struct ViewportCheckResult {
 
 @derive(std.Json, std.Eq)
 pub struct CheckSummary {
-    pub total_bugs: u64,
-    pub clipped: u64,
-    pub horizontal_overflow: u64,
-    pub overlap: u64,
-    pub occluded: u64,
-    pub broken_image: u64,
+    pub total_bugs: u64 = 0u64,
+    pub clipped: u64 = 0u64,
+    pub horizontal_overflow: u64 = 0u64,
+    pub overlap: u64 = 0u64,
+    pub occluded: u64 = 0u64,
+    pub broken_image: u64 = 0u64,
     pub empty_image: u64 = 0u64,
     pub empty_placeholder: u64 = 0u64,
     pub row_misalignment: u64 = 0u64,
@@ -945,42 +945,15 @@ pub struct CheckSummary {
     pub still_fetching: u64 = 0u64,
     pub slow_page: u64 = 0u64,
     pub slow_request: u64 = 0u64,
-    pub zero_size_interactive: u64,
-    pub console_error: u64,
-    pub js_exception: u64,
-    pub http_error: u64,
-    pub network_failed: u64,
+    pub zero_size_interactive: u64 = 0u64,
+    pub console_error: u64 = 0u64,
+    pub js_exception: u64 = 0u64,
+    pub http_error: u64 = 0u64,
+    pub network_failed: u64 = 0u64,
 }
 
 pub fn empty_summary() -> CheckSummary {
-    CheckSummary {
-        total_bugs: 0u64,
-        clipped: 0u64,
-        horizontal_overflow: 0u64,
-        overlap: 0u64,
-        occluded: 0u64,
-        broken_image: 0u64,
-        empty_image: 0u64,
-        empty_placeholder: 0u64,
-        row_misalignment: 0u64,
-        touching_controls: 0u64,
-        uneven_spacing: 0u64,
-        duplicate_truncated_label: 0u64,
-        duplicate_item_label: 0u64,
-        low_contrast: 0u64,
-        clipped_focus_outline: 0u64,
-        missing_a11y_name: 0u64,
-        small_target: 0u64,
-        stuck_loading: 0u64,
-        still_fetching: 0u64,
-        slow_page: 0u64,
-        slow_request: 0u64,
-        zero_size_interactive: 0u64,
-        console_error: 0u64,
-        js_exception: 0u64,
-        http_error: 0u64,
-        network_failed: 0u64,
-    }
+    CheckSummary {}
 }
 
 priv fn compute_check_status_full(ready: bool, settle_capped: bool, network_error: str, summary: CheckSummary) -> str {
@@ -1144,6 +1117,8 @@ pub struct DaemonRequest {
     @std.Json(omit_empty)
     pub files: Vec<str> = [],
     pub value: str = "",
+    @std.Json(omit_empty)
+    pub press: str = "",
     pub timeout_ms: u64 = 10000u64,
     pub settle_ms: u64 = 5000u64,
     pub warn_ms: u64 = 3000u64,

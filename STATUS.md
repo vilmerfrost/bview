@@ -1,7 +1,14 @@
 # bview Status
 
-**Current Version:** `1.5.2` (Blood `0.0.26`)
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + parallel sessions, strict JSON and native file uploads (39 Chrome checks)
+**Current Version:** `1.5.3` (Blood `0.0.26`)
+**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + parallel sessions, strict JSON and native file uploads (40 Chrome checks)
+
+### 1.5.3
+
+- Cold starts read exactly the Chrome version body. Cross-site frames settle. Busy tabs survive probes and JavaScript dialogs are dismissed and logged.
+- Browser actions report rejected input, disabled targets and evaluation errors. Click returns the URL. Wait timeouts identify the condition and URL. Screenshots distinguish `shipping_city` from `user_pin`.
+- CLI and MCP resolve paths before IPC. Failed JSON checks exit 1. MCP fill accepts an optional key press. Summary counters default to zero on decode. Blood 0.0.26 requires integer fields to stay present on encode.
+- The daemon reaps dead Chrome and exits after 30 idle minutes. Cleanup respects startup locks. Async status and cancellation check the worker identity.
 
 ## Completed Capabilities
 
@@ -110,7 +117,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`32/32` unit tests passing)
+- `blood test`: PASS (`35/35` unit tests passing)
 - `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
-- `./bview torture-check --all` runs 39 real headless Chrome checks.
+- `./bview torture-check --all` runs 40 real headless Chrome checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

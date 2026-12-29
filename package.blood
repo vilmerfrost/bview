@@ -1,6 +1,6 @@
 Package {
     name: "bview"
-    version: "1.5.2"
+    version: "1.5.3"
     entry: "bview.main"
     ffi: Ffi {}
     deps: [

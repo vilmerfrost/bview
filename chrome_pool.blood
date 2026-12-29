@@ -290,6 +290,8 @@ fn build_chrome_args(user_data_dir: str) -> Vec<str> needs { std.sys.Env } {
         "--no-default-browser-check",
         "--disable-gpu",
         "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-features=OptimizationHints,OptimizationGuideModelDownloading",
         "--disable-background-timer-throttling",
         "--disable-renderer-backgrounding",
         "--disable-backgrounding-occluded-windows",
@@ -731,35 +733,33 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
     } catch {
         e => fail berr("daemon_spawn", "failed to start bview daemon: ${e.path}")
     }
+    // Keep ownership through startup. kill(pid, 0) also succeeds for zombies.
     let daemon_pid = child.pid()
-    let det_res = std.sys.IoChild.detach(move child)
-    match move det_res {
-        .Ok(_) => (),
-        .Err(de) => {
-            let std.sys.IoDetachError { child: failed_child, error: _ } = move de
-            std.sys.IoChild.abort(move failed_child)
-            fail berr("daemon_detach", "failed to detach bview daemon")
-        },
-    }
-
     // Wait up to 12s for daemon state.json + responsive status RPC,
     // failing fast (<1s) if the daemon or Chrome exits early with a startup error!
     let deadline_ns = std.sys.Clock.now() + 12000u64 * 1000000u64
     while std.sys.Clock.now() < deadline_ns {
         if read_startup_error(state_dir) is .Some(se) {
+            std.sys.IoChild.abort(move child)
             fs_remove_quiet(err_path)
             fs_remove_quiet(log_path)
             fail berr(se.code, se.message)
         }
-        if load_daemon_state(state_dir) is .Some(st) {
+        if load_daemon_state(state_dir) is .Some(st) && st.daemon_pid == daemon_pid {
             let ping = empty_daemon_request(st.token, "status")
             let res = try { daemon_rpc(st, ping, 1000u64)? }
             if res.is_ok() {
+                if std.sys.IoChild.detach(move child) is .Err(de) {
+                    let std.sys.IoDetachError { child: failed_child, error: _ } = move de
+                    std.sys.IoChild.abort(move failed_child)
+                    fail berr("daemon_detach", "failed to detach bview daemon")
+                }
                 fs_remove_quiet(log_path)
                 return st
             }
         }
-        if !pid_is_alive(daemon_pid) {
+        if try { child.try_wait()? } is .Ok(.Some(_)) {
+            std.sys.IoChild.abort(move child)
             // Brief grace wait so startup-error.json is flushed if daemon just exited
             std.time.sleep(std.time.millis(20i64))
             if read_startup_error(state_dir) is .Some(se) {
@@ -778,6 +778,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         }
         std.time.sleep(std.time.millis(20i64))
     }
+    std.sys.IoChild.abort(move child)
     let snippet = read_log_snippet(log_path, 360u64)
     fs_remove_quiet(log_path)
     let msg = if snippet.is_empty() {
@@ -906,7 +907,7 @@ fn cleanup_stale_or_orphan_daemons(state_dir: str) -> (u64, u64, bool) needs { s
                 .Err(_) => continue,
             }
             let sd_dir = str_slice_copy(line, sd_pos, line.len()).trim()
-            if sd_dir.is_empty() {
+            if sd_dir != state_dir || !line.ends_with(" __daemon --state-dir ${state_dir}") || startup_in_progress(sd_dir) {
                 continue
             }
             // A daemon is orphaned if its state_dir has no state.json, OR its state.json points to a different PID, OR its Chrome is dead!
@@ -972,7 +973,7 @@ fn collect_live_chrome_pids(chrome_pid: u32, user_data_dir: str) -> Vec<u32> nee
         let pid = p64.to_u32()
         let ppid = pp64.to_u32()
         let matches = (chrome_pid > 0u32 && (pid == chrome_pid || ppid == chrome_pid))
-            || (!user_data_dir.is_empty() && cmd_str.contains(user_data_dir))
+            || (!user_data_dir.is_empty() && (cmd_str.contains("--user-data-dir=${user_data_dir} ") || cmd_str.ends_with("--user-data-dir=${user_data_dir}")))
         if matches && !pids.contains(pid) {
             pids.push(pid)
         }
@@ -1000,7 +1001,7 @@ fn has_active_async_audit_job() -> bool needs { std.sys.Env, std.sys.Fs, std.sys
         let txt_opt: Option<str> = try { std.sys.Fs.read_text(jpath)? }
         if txt_opt is .Some(txt) {
             if try { std.json.decode<AuditJobStatus>(txt)? } is .Ok(jst) {
-                if jst.status == "running" && jst.worker_pid > 0u32 && pid_is_alive(jst.worker_pid) {
+                if jst.status == "running" && audit_worker_alive(jst.worker_pid, jst.run_dir) {
                     return true
                 }
             }
@@ -1026,19 +1027,50 @@ fn kill_remaining_chrome_pids(chrome_pid: u32, user_data_dir: str) needs { std.s
     }
 }
 
+fn startup_in_progress(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(state_dir, "start.lock")
+    // The owner may still be writing pid.txt.
+    fs_exists_ok(dir) && !start_lock_owner_dead(dir)
+}
+
+fn profile_owner(name: str) -> Option<u32> {
+    let parts = name.split("-")
+    if parts.len() != 4u64 || parts[0] != "bview" || parts[1] != "chrome" || parts[3].is_empty() { return .None }
+    let pid: Option<u64> = try { std.num.parse_u64(parts[2])? }
+    if pid is .Some(p) && p > 0u64 && p <= 2147483647u64 { return .Some(p.to_u32()) }
+    .None
+}
+
+fn cleanup_dead_profiles() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.temp_dir()
+    let entries = match try { std.sys.Fs.list(base)? } {
+        .Ok(v) => move v,
+        .Err(_) => return,
+    }
+    for ent in entries {
+        if ent.kind != std.sys.FileKind.Dir { continue }
+        if profile_owner(ent.name) is .Some(owner) && !pid_is_alive(owner) {
+            let path = std.path.join(base, ent.name)
+            kill_remaining_chrome_pids(0u32, path)
+            fs_remove_tree_quiet(path)
+        }
+    }
+}
+
 pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let cleaned_d: u64 = 0u64
     let cleaned_c: u64 = 0u64
     let stale_rem = false
-    let skipped_busy = false
-    if cleanup {
+    let skipped_busy = cleanup && startup_in_progress(state_dir)
+    if cleanup { cleanup_dead_profiles() }
+    if cleanup && !skipped_busy {
         let (cd, cc, sr) = cleanup_stale_or_orphan_daemons(state_dir)
         cleaned_d = cd
         cleaned_c = cc
         stale_rem = sr
 
         // Also cleanly shut down a live IDLE 0-session daemon (when no active op or async audit job is running!)
-        if load_daemon_state(state_dir) is .Some(st) {
+        if load_daemon_state(state_dir) is .Some(st) && !startup_in_progress(state_dir) {
             let busy_now = read_daemon_busy(state_dir).is_some() || has_active_async_audit_job()
             if busy_now {
                 skipped_busy = true
@@ -1094,6 +1126,9 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
             }
         }
         c_pids = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir)
+        if (try { http_get_loopback(st.chrome_port, "/json/version", 400u64)? }).is_err() {
+            running = false
+        }
     }
     let ks = is_kill_switch_on()
     let os_name = if std.os.macos() {
@@ -1106,7 +1141,7 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
     let pool_state = if running { "running" } else { "ready_on_demand" }
     let c_cnt = c_pids.len()
     DoctorReport {
-        ok: found && !ks,
+        ok: found && !ks && (running || st_opt.is_none()),
         os: os_name,
         chrome_found: found,
         chrome_bin: bin,

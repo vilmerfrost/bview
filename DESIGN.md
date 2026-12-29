@@ -16,7 +16,7 @@
 | `mcp.blood` | Dedicated newline-delimited stdio JSON-RPC 2.0 MCP server (`bview mcp`) exposing 21 tools with a `tools/list` reply under 6,144 bytes for a one-digit ID. |
 | `recovery.blood` | Recovery JSON for failed click, fill, upload and check actions: error codes, sign-in detection, ref-preserving re-map and pure-Blood ranking of the top 3 `suggested_refs`. |
 | `visual.blood` | Visual baselines (`--save-baseline`, `--baseline DIR`, `--diff-only`): pure-Blood pixel verdict, exact bounding box, outline and crop. Chrome's WebP encoder writes the one image, in a blank tab so the page's Content-Security-Policy cannot block it. |
-| `torture.blood` | Built-in loopback HTTP/1.1 fixture server and 39-case real headless Chrome verification suite (`bview torture-check --all`). |
+| `torture.blood` | Built-in loopback HTTP/1.1 fixture server and 40-case real headless Chrome verification suite (`bview torture-check --all`). |
 | `main.blood` | CLI parser, human & `--json` output formatters, kill-switch fast-path (`exit 78`), and daemon auto-start dispatch. |
 
 ## Isolation & Concurrency Model
@@ -24,6 +24,9 @@
 1. **Single Shared Chrome, N Isolated Contexts:** One `--headless=new` browser process runs bound to `127.0.0.1:<ephemeral>`. Each logical session allocates an independent `Target.createBrowserContext({ disposeOnDetach: true })`, yielding completely isolated cookies, `localStorage`, `sessionStorage`, viewport metrics, and console/network event ring buffers.
 2. **Parallel Multi-Viewport Sweeps:** `bview check <url> --viewports desktop,iphone15` opens independent browser-level WebSocket connections to the shared Chrome debugger endpoint across `std.tasks.par_map`, giving zero head-of-line blocking across concurrent viewports and agents.
 3. **Zero-Orphan Lifecycle:** Every standalone `ChromeInstance` and daemon shutdown sequence calls `Browser.close` over CDP, waits briefly for graceful exit, aborts the process group (`own_group: true`) if still alive, and removes the temporary `--user-data-dir`.
+4. **Daemon lifetime.** The launcher retains its child until the first successful status RPC. The daemon checks Chrome with `try_wait` on its 250 ms poll loop. Idle shutdown requires 30 minutes without work, sessions or a running audit. Cleanup respects `start.lock` and removes dead owners' profiles after terminating matching Chrome processes. Component and optimization model downloads are disabled.
+5. **CDP completion.** The version probe stops at the declared HTTP body length. Document responses leave the network wait set because a cross-site frame can finish in another session. Page readiness still requires a complete document. Dialog dismissal uses a new command ID without a nested receive loop. The original caller keeps its reply.
+6. **Action results.** Clients resolve filesystem paths before IPC. A fill and its optional MCP key press share a single session checkout. A probe timeout preserves the target. An evaluation exception fails the action. Async cancellation verifies a running job and matches its worker command and run directory before signalling.
 
 ## Pure-Blood Geometry Engine & Zero-FP Rules
 

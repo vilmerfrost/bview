@@ -1,7 +1,7 @@
 namespace bview
 
 // Adversarial Torture Suite (`bview torture-check --all`)
-// Pure-Blood loopback HTTP fixture server + 39 real headless Chrome verification checks.
+// Pure-Blood loopback HTTP fixture server + 40 real headless Chrome verification checks.
 
 @derive(std.Json)
 pub struct TortureCaseResult {
@@ -436,20 +436,6 @@ fn send_http_response(fd: std.os.Fd, r: FixtureResp) needs { std.sys.Net } {
     }
 }
 
-fn parse_content_length(hdr_str: str) -> u64 {
-    for raw_line in hdr_str.lines() {
-        let low = ascii_lower(raw_line.trim())
-        if low.starts_with("content-length:") {
-            let v = str_slice_copy(low, 15u64, low.len()).trim()
-            let n_opt: Option<u64> = try { std.num.parse_u64(v)? }
-            if n_opt is .Some(n) {
-                return n
-            }
-        }
-    }
-    0u64
-}
-
 fn send_http_bytes_response(fd: std.os.Fd, status: str, content_type: str, body: [u8]) needs { std.sys.Net } {
     let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
     let buf = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
@@ -501,7 +487,7 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
                     hdr_b.push_byte(rv[k])
                     k = k + 1u64
                 }
-                let cl = parse_content_length(std.text.from_utf8_lossy(hdr_b.view_of()))
+                let cl = http_content_length(std.text.from_utf8_lossy(hdr_b.view_of())) ?? 0u64
                 if rx.len() >= pos + 4u64 + cl {
                     break
                 }
@@ -534,6 +520,9 @@ fn handle_fixture_conn(conn: std.os.Fd, bloated_html: str) needs { std.sys.Net, 
 
     if target.starts_with("/w2c-") {
         send_http_response(conn, w2c_fixture(target, req_str))
+    } else if target == "/cross-frame" {
+        let html = "<!doctype html><iframe title='Example'></iframe><script>document.querySelector('iframe').src='http://localhost:'+location.port+'/audit-p1'</script>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
     } else if target.starts_with("/isolation") {
         let agent = "0"
         if try { target.find("agent=")? } is .Ok(pos) {
@@ -3807,21 +3796,24 @@ fn check_21_busy_daemon_resume_and_page_by_page_persistence(
         std.sys.Net.close_quiet(move fl)
     }
 
-    // 3. `bview doctor --cleanup` detects & stops half-dead/stale daemon cleanly!
+    // The daemon must reap a dead Chrome without manual cleanup.
     let cleanup_ok = false
     if load_daemon_state(state_dir) is .Some(st_before) {
         kill_quiet(st_before.chrome_pid, std.sys.SIGKILL)
-        std.time.sleep(std.time.millis(120i64))
-        let (_, doc_out, _) = run_bview_cli(self_bin, ["doctor", "--cleanup", "--state-dir", state_dir.clone(), "--json"], env_list)
-        if try { std.json.decode<DoctorReport>(doc_out.trim())? } is .Ok(drep) {
-            cleanup_ok = drep.stale_state_removed && drep.cleaned_daemons >= 1u64 && !pid_is_alive(st_before.daemon_pid)
+        let deadline = now_ms() + 3000u64
+        while fs_exists_ok(state_file_path(state_dir)) && now_ms() < deadline {
+            std.time.sleep(std.time.millis(25i64))
+        }
+        let (restart, _, _) = run_bview_cli(self_bin, ["up", "--state-dir", state_dir.clone(), "--json"], env_list)
+        if load_daemon_state(state_dir) is .Some(next) {
+            cleanup_ok = restart == 0 && next.daemon_pid != st_before.daemon_pid && !fs_exists_ok(st_before.user_data_dir)
         }
     }
 
     let elapsed = t.elapsed_ms()
     let passed = busy_ok && persist_ok && resume_ok && async_ok && cleanup_ok
     let detail = if passed {
-        "busy daemon returned status=busy (same pid=${orig_pid}, 0 dupes), page-by-page persistence OK, --resume retried ONLY page 2 (hits 1/2/1), --async + audit-status 3/3 done, doctor --cleanup stopped stale daemon"
+        "busy daemon returned status=busy (same pid=${orig_pid}, 0 dupes), page-by-page persistence OK, --resume retried ONLY page 2 (hits 1/2/1), --async + audit-status 3/3 done, dead Chrome reaped and pool restarted"
     } else {
         "busy=${busy_ok} persist=${persist_ok} resume=${resume_ok} async=${async_ok} cleanup=${cleanup_ok}"
     }
@@ -6296,6 +6288,99 @@ fn check_39_upload(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.
     TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail: "css=${css} ref=${by_ref} mcp_multi=${multi} steps=${step} rejections=${negative} shorthand=${shorthand} stale=${stale}" }
 }
 
+// Check 40 exercises the same CLI and MCP paths used by callers of a warm daemon.
+fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let name = "browser_actions_and_lifecycle"
+    let .Ok(dir) = try { make_isolated_profile_dir("bview-actions")? } else {
+        return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "temporary directory failed" }
+    }
+    let state = std.path.join(dir, "state")
+    defer {
+        let _ = stop_daemon(state)
+        fs_remove_tree_quiet(dir)
+    }
+    let .Ok(bin) = try { std.sys.Process.self_path()? } else {
+        return TortureCaseResult { name, passed: false, elapsed_ms: t.elapsed_ms(), detail: "self path failed" }
+    }
+    let env_list: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "BVIEW_OFF" { env_list.push("${pair.0}=${pair.1}") }
+    }
+    let w = W2cEnv { bin, state_dir: state.clone(), runs_dir: dir.clone(), base_url: base_url.clone(), env_list }
+    let (rc, _) = w2c_cli(w, ["up"])
+    let cold_ms = t.elapsed_ms()
+    // Time the keep-alive read separately from OS scheduling and Chrome launch.
+    let probe = std.time.Timer.start()
+    let cold = false
+    if rc == 0 && load_daemon_state(state) is .Some(st) {
+        if try { http_get_loopback(st.chrome_port, "/json/version", 1000u64)? } is .Ok(body) {
+            cold = body.contains("webSocketDebuggerUrl") && probe.elapsed_ms() < 500u64
+        }
+    }
+    let probe_ms = probe.elapsed_ms()
+    let lock = std.path.join(state, "start.lock")
+    let locked = try_acquire_start_lock(lock)
+    let stale = std.path.join(std.sys.temp_dir(), "bview-chrome-2147483647-${std.sys.Process.pid()}")
+    let created = (try { std.sys.Fs.create_dir_mode(stale, 0o700u32)? }).is_ok()
+    let (_, doctor) = w2c_cli(w, ["doctor", "--cleanup"])
+    let protected = locked && doctor.contains("\"skipped_busy\":true") && load_daemon_state(state).is_some() && created && !fs_exists_ok(stale)
+    fs_remove_tree_quiet(lock)
+
+    let (fc, frame) = w2c_cli(w, ["check", "${base_url}/cross-frame", "--settle-ms", "1500"])
+    let framed = fc == 0 && frame.contains("\"status\":\"pass\"")
+    let (red, report) = w2c_cli(w, ["check", "${base_url}/s5-banner-page"])
+    let verdict = red == 1 && report.contains("\"ok\":false") && report.contains("CONSOLE_ERROR")
+    let _ = w2c_cli(w, ["open", "${base_url}/audit-p1"])
+    let _ = w2c_cli(w, ["eval", r#"document.body.innerHTML = `<form onsubmit="window.sent=this.city.value;return false"><input name=city id=city></form>
+      <input id=shipping_city value=Oslo><input id=user_pin value=1234><input type=number id=num>
+      <fieldset disabled><button id=no>No</button></fieldset>
+      <button id=ask onclick="window.answer=confirm('Continue?');location.hash='done'">Ask</button>`; 1"#])
+    let (no_focus, _) = w2c_cli(w, ["type", "x"])
+    let (disabled, d) = w2c_cli(w, ["click", "#no"])
+    let (bad_fill, f) = w2c_cli(w, ["fill", "#num", "12abc"])
+    let (typo, _) = w2c_cli(w, ["press", "Enterr"])
+    let (thrown, e) = w2c_cli(w, ["eval", "throw Error('intentional')"])
+    let (syntax, _) = w2c_cli(w, ["eval", "1 +"])
+    let rejected = no_focus == 1 && disabled == 1 && d.contains("DISABLED_ELEMENT") && bad_fill == 1 && f.contains("VALUE_REJECTED")
+        && typo == 1 && thrown == 1 && e.contains("eval_exception") && syntax == 1
+    let (clicked, result) = w2c_cli(w, ["click", "#ask"])
+    let (_, logs) = w2c_cli(w, ["console"])
+    let (_, answer) = w2c_cli(w, ["eval", "window.answer"])
+    let dialog = clicked == 0 && result.contains("${base_url}/audit-p1#done") && logs.contains("Dismissed confirm: Continue?") && answer.contains("false")
+    let (timeout, reason) = w2c_cli(w, ["wait", "--text", "absent", "--timeout-ms", "120"])
+    let waited = timeout == 1 && reason.contains("text=absent") && reason.contains("/audit-p1#done")
+    let _ = w2c_cli(w, ["fill", "#city", "Bet"])
+    let _ = w2c_cli(w, ["press", "a"])
+    let _ = w2c_cli(w, ["press", "Enter"])
+    let (_, sent) = w2c_cli(w, ["eval", "window.sent"])
+    let (_, err) = w2c_mcp_call(state, "bview_fill", "{\"selector\":\"#city\",\"value\":\"Delta\",\"press\":\"Enter\"}")
+    let (_, sent2) = w2c_cli(w, ["eval", "window.sent"])
+    let keys = sent.contains("Beta") && !err && sent2.contains("Delta")
+    let shot = std.sys.Command {
+        program: w.bin.clone(), args: ["screenshot", "shot.png", "--state-dir", state.clone(), "--json"],
+        cwd: dir.clone(), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Null, timeout_ns: 10000000000u64,
+    }
+    let saved: Option<std.sys.Output> = try { std.sys.Process.run(shot)? }
+    let (_, fields) = w2c_cli(w, ["eval", "shipping_city.type + ':' + user_pin.type"])
+    let screenshot = saved.is_some() && fs_exists_ok(std.path.join(dir, "shot.png")) && fields.contains("text:password")
+    let _ = w2c_cli(w, ["eval", "setTimeout(()=>{const end=performance.now()+2600;while(performance.now()<end){}},0);1"])
+    std.time.sleep(std.time.millis(60i64))
+    let (_, retained) = w2c_cli(w, ["eval", "window.sent"])
+    let busy = retained.contains("Delta")
+    let (_, job) = w2c_cli(w, ["audit", "${base_url}/s51-slow-page", "--async"])
+    let lost = false
+    if try { std.json.decode<AuditJobStatus>(job)? } is .Ok(j) && audit_worker_alive(j.worker_pid, j.run_dir) {
+        kill_quiet(j.worker_pid, std.sys.SIGKILL)
+        std.time.sleep(std.time.millis(80i64))
+        let (exit, status) = w2c_cli(w, ["audit-status", j.run_dir.clone()])
+        lost = exit == 1 && status.contains("\"status\":\"error\"") && status.contains("worker exited")
+    }
+    let passed = cold && protected && framed && verdict && rejected && dialog && waited && keys && screenshot && busy && lost
+    let detail = "cold=${cold_ms}ms version=${probe_ms}ms locked=$protected frame=$framed verdict=$verdict rejected=$rejected dialog=$dialog wait=$waited keys=$keys screenshot=$screenshot busy=$busy lost=$lost"
+    TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail }
+}
+
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
@@ -6373,7 +6458,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
         cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
         cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url))
         cases.push(check_38_v151_strict_json_validation_and_parallel_sessions(base_url))
-    cases.push(check_39_upload(base_url))
+        cases.push(check_39_upload(base_url))
+        cases.push(check_40_browser_actions(base_url))
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -6390,7 +6476,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 39u64,
+        ok: passed == total && total == 40u64,
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

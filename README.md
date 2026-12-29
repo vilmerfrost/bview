@@ -3,9 +3,16 @@
   <img src="logo/wordmark-light.svg" alt="bview" height="56">
 </picture>
 
-## Version 1.5.2
+## Version 1.5.3
 
 Start with `bview check http://127.0.0.1:8080/ --a11y --json`. A check needs a URL or an existing session. Use `bview check --help` for options. The CLI validates targets before it starts a browser.
+
+**Script change in 1.5.3** — `check --json` exits 1 when the report has `ok:false`. Capture stdout on failure to keep the report. Relative paths in CLI and MCP requests start in the caller's working directory, including screenshots, audit sources, resumes, ignore files and reports.
+
+- `click` returns the resulting `url` and refuses disabled controls. A timed-out `wait` names the unmet condition and URL.
+- `press` sends character text and Enter submits forms. Unknown keys, a rejected fill, typing without editable focus and JavaScript exceptions fail the action. MCP `bview_fill` accepts `{"selector":"#search","value":"example","press":"Enter"}` to fill and submit in one call.
+- Chrome dialogs are dismissed and logged in `console`. A busy page keeps its session. The daemon exits when Chrome dies or after 30 minutes idle without sessions or jobs. `doctor --cleanup` skips startup locks and sweeps abandoned Chrome profiles.
+- `audit-status` reports a lost worker as an error. `audit-cancel` leaves finished jobs unchanged.
 
 Use `bview COMMAND --help` for usage. Invalid flags, repeated single-value options, unknown JSON fields (on daemon requests, MCP tool arguments, or `--steps` objects), empty required `value` fields (`press`/`fill`/`type`/`eval`), and missing inputs are strictly rejected with exact valid field lists (zero silent false greens). Multiple isolated `--session ID`s execute concurrently in parallel against one shared daemon via per-session CDP connections and per-session locks.
 
@@ -162,7 +169,7 @@ Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.7 MB` / `4
 - **50-user HTTP/1.1 Keep-Alive load test:** **`24,986–36,182 req/s`**, `p50=0.96–1.40 ms`, `p95=1.16–2.45 ms`, `p99=1.31–3.35 ms`, **`13.1 MB` RSS**; Keep-Alive reused `4` TCP connections for `618` requests across 2 URLs; distinct `active_req_per_sec` vs `wall_req_per_sec` on slow tails + 9 extended latency histogram buckets (`<=50ms`..`>10s`)
 - **Async auth audits, token-gated routes, cancellation & lifecycle cleanup:** `--async` preserves authenticated `session_id` via shared CDP browser context, exempts token-gated routes (`/invite`, `/reset-password`, `/verify`, `/logout`, etc.) as `status: "redirected"` without aborting, trips `status: "auth_lost"` on first non-exempt failure or 2 consecutive non-exempt login redirects, `bview audit-cancel` stops active jobs in `59 ms`, `bview_login` accepts `url` directly, and `bview doctor --cleanup` stops idle `0`-session daemons (`daemon=false, chrome_procs=0`) while skipping busy daemons (`skipped_busy: true`)
 - **Signal precision & expanded read-only guard:** `0` false alarms on `23.98 px` rounded targets, `>= 2 px` focus clearance, negative `z-index` `::before`/`::after` ink-stamp `<mark>` backgrounds, shared category badges (`"Remote & Fleet"`) on sibling cards with distinct `<h3>` titles, stacked vertical `<li>`/`<div>`/`<tr>` list rows with parent 1px borders, open `role="listbox"` dropdowns, uniform CSS grids, and bordered switch rows; catches live `.focus()` cut-off focus rings, standalone buttons touching adjacent cards at `1280 px+`, and below-fold (`y >= 1900 px`) `3×` nested `<span class="badge">Untagged</span>` or `<button>` thumbnail cards (`DUPLICATE_ITEM_LABEL`)
-- **Adversarial torture suite for 1.5.2** includes 39 checks on macOS `arm64` and Linux `x86_64`.
+- **Adversarial torture suite for 1.5.3** includes 40 checks on macOS `arm64` and Linux `x86_64`.
 
 See [DESIGN.md](DESIGN.md), [BENCHMARKS.md](BENCHMARKS.md), and [STATUS.md](STATUS.md) for architecture and full measurements.
 

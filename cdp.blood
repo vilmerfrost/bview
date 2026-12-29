@@ -154,6 +154,15 @@ fn poll_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } 
     ready > 0u64
 }
 
+fn http_content_length(headers: str) -> Option<u64> {
+    for line in headers.lines() {
+        if ascii_lower(line).starts_with("content-length:") {
+            return try { std.num.parse_u64(str_slice_copy(line, 15u64, line.len()).trim())? }
+        }
+    }
+    .None
+}
+
 pub fn http_get_loopback(port: u16, path: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BviewError } {
     let ts = std.os.Timespec {
         sec: (timeout_ms / 1000u64).to_i64() + 1i64,
@@ -176,6 +185,9 @@ pub fn http_get_loopback(port: u16, path: str, timeout_ms: u64) -> str needs { s
     }
 
     let resp = std.bytes.Bytes.with_capacity(4096u64)
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let body_at: Option<u64> = .None
+    let size: Option<u64> = .None
     let start_ns = std.sys.Clock.now()
     let deadline_ns = start_ns + timeout_ms * 1000000u64
     while true {
@@ -191,22 +203,26 @@ pub fn http_get_loopback(port: u16, path: str, timeout_ms: u64) -> str needs { s
             .Ok(got) => got,
             .Err(_) => 0u64,
         }
-        if n == 0u64 {
-            break
+        if n == 0u64 { break }
+        if body_at.is_none() {
+            if find_bytes(resp.view_of(), 0u64, crlfcrlf.view_of()) is .Some(pos) {
+                body_at = .Some(pos + 4u64)
+                size = http_content_length(std.text.from_utf8_lossy(resp.view_of()[0u64..pos]))
+            }
         }
+        // Chrome can keep /json/version open even with Connection: close.
+        if body_at is .Some(at) && size is .Some(len) && resp.len() - at >= len { break }
     }
 
-    let crlfcrlf = std.bytes.Bytes.new()
-    crlfcrlf.push_str("\r\n\r\n")
-    let sep = find_bytes(resp.view_of(), 0u64, crlfcrlf.view_of())
-    let body_start: u64 = match sep {
-        .Some(pos) => pos + 4u64,
-        .None => fail berr("http_malformed", "incomplete HTTP response from 127.0.0.1:${port}"),
+    let .Some(body_start) = body_at else {
+        fail berr("http_malformed", "incomplete HTTP response from 127.0.0.1:${port}")
     }
     let view = resp.view_of()
-    let body_bytes = std.bytes.Bytes.with_capacity(view.len() - body_start)
+    let length = size ?? (view.len() - body_start)
+    if length > view.len() - body_start { fail berr("http_malformed", "short HTTP response body") }
+    let body_bytes = std.bytes.Bytes.with_capacity(length)
     let i: u64 = body_start
-    while i < view.len() {
+    while i < body_start + length {
         body_bytes.push_byte(view[i])
         i = i + 1u64
     }
@@ -891,7 +907,7 @@ fn extract_console_args_text(params: std.json.Cursor) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
+fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { BviewError } {
     let bytes = std.bytes.Bytes.with_capacity(msg.len())
     bytes.push_str(msg)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -911,6 +927,17 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
 
     if method == "Page.loadEventFired" {
         bucket.load_count = bucket.load_count + 1u64
+    } else if method == "Page.javascriptDialogOpening" {
+        // Send without waiting here. A nested call could consume the original reply.
+        let id = client.next_id
+        client.next_id = id + 1u64
+        ws_send_text(client.ws, "{\"id\":$id,\"sessionId\":${json_quote(sid)},\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":false}}")?
+        let kind = cur_str_or(params, "type", "dialog")
+        let message = redact_text(cur_str_or(params, "message", ""))
+        bucket.push_console(ConsoleEntry {
+            level: "info", text: "Dismissed $kind: $message",
+            url: redact_text(cur_str_or(params, "url", "")), line: 0i64, is_exception: false,
+        })
     } else if method == "Runtime.consoleAPICalled" {
         let level = cur_str_or(params, "type", "log")
         let raw_text = extract_console_args_text(params)
@@ -1024,6 +1051,9 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock } {
                 bucket.slowest_request_url = clean_url.clone()
             }
             bucket.last_net_activity_ms = cur_ms
+            // Cross-site frames can finish on a different CDP session. Keep
+            // timing data for documents that do finish on this connection.
+            if rtype == "Document" { let _ = bucket.in_flight.remove(req_id) }
             let still_unfinished = !from_cache && bucket.in_flight.contains(req_id)
             bucket.push_network_with_id(req_id, NetworkEntry {
                 url: clean_url,
@@ -1187,7 +1217,7 @@ pub fn CdpClient.call(
                 return "{}"
             }
         } else {
-            handle_cdp_event(mut client, msg)
+            handle_cdp_event(mut client, msg)?
         }
     }
     "{}"
@@ -1208,7 +1238,7 @@ pub fn CdpClient.drain_events(
         let slice_ms = if rem_ms > 25u64 { 25u64 } else { rem_ms }
         let msg_opt = ws_recv_text(mut client.ws, slice_ms)?
         match msg_opt {
-            .Some(msg) => handle_cdp_event(mut client, msg),
+            .Some(msg) => handle_cdp_event(mut client, msg)?,
             .None => {
                 if client.ws.closed {
                     break
@@ -1235,7 +1265,7 @@ pub fn CdpClient.wait_for_load(
         let slice_ms = if rem_ms > 50u64 { 50u64 } else { rem_ms }
         let msg_opt = ws_recv_text(mut client.ws, slice_ms)?
         if msg_opt is .Some(msg) {
-            handle_cdp_event(mut client, msg)
+            handle_cdp_event(mut client, msg)?
         } else if client.ws.closed {
             return false
         }
@@ -1250,10 +1280,17 @@ pub fn json_get_str_field(json_text: str, key: str) -> Option<str> {
     cur_opt_str(c, key)
 }
 
-pub fn json_get_eval_str(result_json: str) -> Option<str> {
+pub fn json_get_eval_str(result_json: str) -> Option<str> fails { BviewError } {
     let b = std.bytes.Bytes.with_capacity(result_json.len())
     b.push_str(result_json)
     let c = std.json.Cursor.new(b.view_of())
+    if cur_opt_field(c, "exceptionDetails") is .Some(details) {
+        let reason = cur_str_or(details, "text", "JavaScript exception")
+        if cur_opt_field(details, "exception") is .Some(ex) {
+            reason = cur_str_or(ex, "description", reason)
+        }
+        fail berr("eval_exception", redact_text(reason))
+    }
     let .Some(rc) = cur_opt_field(c, "result") else { return .None }
     let .Some(vc) = cur_opt_field(rc, "value") else { return .None }
     let kind = cur_kind(vc)

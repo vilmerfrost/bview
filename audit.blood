@@ -737,7 +737,7 @@ fn update_job_and_busy_progress(
     err_msg: str,
     pages: Vec<AuditPageResult>,
     move report_opt: Option<AuditReport>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let progress = "${pages_done} of ${pages_total} pages done"
     let now = now_ms()
     let el = if now >= started_ms { now - started_ms } else { 0u64 }
@@ -746,10 +746,8 @@ fn update_job_and_busy_progress(
         .Some(r) => r.html_report_path.clone(),
         .None => "",
     }
-    let worker_pid: u32 = match try { read_audit_job_status(run_dir)? } {
-        .Ok(prev) if prev.worker_pid > 0u32 => prev.worker_pid,
-        _ => if daemon_pid == 0u32 { std.sys.Process.pid() } else { 0u32 },
-    }
+    // A resumed job must never inherit the previous worker's PID.
+    let worker_pid = if daemon_pid == 0u32 { std.sys.Process.pid() } else { 0u32 }
     let jst = AuditJobStatus {
         ok: status != "error" && status != "auth_lost",
         audit_job_id: run_id.clone(),
@@ -780,7 +778,30 @@ fn update_job_and_busy_progress(
     }
 }
 
-pub fn read_audit_job_status(job_id_or_dir: str) -> AuditJobStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BviewError } {
+// A PID alone can refer to a zombie or a different process after reuse.
+fn audit_worker_alive(pid: u32, run_dir: str) -> bool needs { std.sys.Process } {
+    if !pid_is_alive(pid) || run_dir.is_empty() { return false }
+    let cmd = std.sys.Command {
+        program: "/bin/ps", args: ["-ww", "-p", "${pid}", "-o", "stat=", "-o", "command="],
+        cwd: "", stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Null,
+        timeout_ns: 1000000000u64,
+    }
+    let result: Option<std.sys.Output> = try { std.sys.Process.run(cmd)? }
+    let .Some(out) = result else { return false }
+    let row = out.stdout.trim()
+    !row.starts_with("Z") && row.contains(" __audit_job --resume ${run_dir} --state-dir ")
+}
+
+fn audit_receipt(job_file: str) -> AuditJobStatus needs { std.sys.Fs } fails { BviewError } {
+    let text: str = try { std.sys.Fs.read_text(job_file)? } catch {
+        _ => fail berr("job_read", "failed to read job status: ${job_file}")
+    }
+    try { std.json.decode<AuditJobStatus>(text)? } catch {
+        _ => fail berr("job_decode", "failed to parse job status JSON: ${job_file}")
+    }
+}
+
+pub fn read_audit_job_status(job_id_or_dir: str) -> AuditJobStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { BviewError } {
     let trimmed = job_id_or_dir.trim()
     if trimmed.is_empty() {
         fail berr("invalid_job_id", "audit-status requires a job_id or run_dir")
@@ -794,11 +815,14 @@ pub fn read_audit_job_status(job_id_or_dir: str) -> AuditJobStatus needs { std.s
     if !fs_exists_ok(job_file) {
         fail berr("job_not_found", "audit job not found: ${trimmed}")
     }
-    let text: str = try { std.sys.Fs.read_text(job_file)? } catch {
-        _ => fail berr("job_read", "failed to read job status: ${job_file}")
-    }
-    let st: AuditJobStatus = try { std.json.decode<AuditJobStatus>(text)? } catch {
-        _ => fail berr("job_decode", "failed to parse job status JSON: ${job_file}")
+    let st = audit_receipt(job_file)?
+    if st.status == "running" && st.worker_pid > 0u32 && !audit_worker_alive(st.worker_pid, st.run_dir) {
+        // The worker can publish its terminal result between the read and ps.
+        let latest = audit_receipt(job_file)?
+        if latest.status != "running" || latest.worker_pid != st.worker_pid { return latest }
+        st.ok = false
+        st.status = "error"
+        st.error = "audit worker exited before completion"
     }
     if st.status == "running" && st.started_ms > 0u64 {
         let now = now_ms()
@@ -821,6 +845,12 @@ pub fn cancel_audit_job(job_id_or_dir: str) -> AuditCancelReport needs { std.sys
         std.path.join(default_runs_dir(), trimmed)
     }
     let st = read_audit_job_status(run_dir)?
+    if st.status != "running" {
+        return AuditCancelReport {
+            ok: st.ok, audit_job_id: st.audit_job_id, status: st.status,
+            worker_pid: st.worker_pid, killed: false, run_dir, elapsed_ms: t.elapsed_ms(),
+        }
+    }
     // Drop cancel.flag immediately so any in-flight loop aborts cleanly
     let cancel_flag = std.path.join(run_dir, "cancel.flag")
     match try { std.sys.write_text(cancel_flag, "cancelled\n")? } {
@@ -829,18 +859,24 @@ pub fn cancel_audit_job(job_id_or_dir: str) -> AuditCancelReport needs { std.sys
     }
     let killed = false
     let wpid = st.worker_pid
-    if wpid > 0u32 && pid_is_alive(wpid) {
+    if wpid > 0u32 && audit_worker_alive(wpid, st.run_dir) {
         kill_quiet(wpid, std.os.SIGTERM)
         let wait_deadline = std.sys.Clock.now() + 45u64 * 1000000u64
         while std.sys.Clock.now() < wait_deadline && pid_is_alive(wpid) {
             std.time.sleep(std.time.millis(5i64))
         }
-        if pid_is_alive(wpid) {
+        if audit_worker_alive(wpid, st.run_dir) {
             kill_quiet(wpid, std.sys.SIGKILL)
         }
         killed = true
     }
-    let updated = st
+    let updated = audit_receipt(std.path.join(run_dir, "job.json"))?
+    if updated.status != "running" || updated.worker_pid != wpid {
+        return AuditCancelReport {
+            ok: updated.ok, audit_job_id: updated.audit_job_id, status: updated.status,
+            worker_pid: updated.worker_pid, killed, run_dir, elapsed_ms: t.elapsed_ms(),
+        }
+    }
     updated.ok = true
     updated.status = "cancelled"
     updated.progress = "cancelled (${updated.pages_done} of ${updated.pages_total} pages done)"

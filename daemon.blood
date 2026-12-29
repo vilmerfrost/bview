@@ -4,6 +4,10 @@ namespace bview
 // Manages ONE shared headless Chrome, isolated browser contexts per session_id,
 // idle TTL reaping, and line-delimited JSON IPC over 127.0.0.1:<ephemeral_port>.
 
+fn daemon_idle_expired(last_active_ms: u64, now: u64, active: bool) -> bool {
+    !active && now >= last_active_ms && now - last_active_ms >= 1800000u64
+}
+
 fn session_ttl_ms() -> u64 needs { std.sys.Env } {
     match std.sys.Env.var("BVIEW_SESSION_TTL_SEC") {
         .Some(v) => {
@@ -770,7 +774,7 @@ fn handle_session_request(
     }
     let out = if cmd == "click" {
         match try { session_click_opts(mut client, mut sess, act_opts)? } {
-            .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)}}"),
+            .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)},\"url\":${json_quote(redact_text(sess.last_seen_url))}}"),
             .Err(e) => {
                 let want = ref_target(sess, "click", act_opts.selector, act_opts.ref_id, act_opts.by_ref)
                 session_failure(mut client, mut sess, want, e)
@@ -786,6 +790,10 @@ fn handle_session_request(
         }
     } else if cmd == "fill" {
         match try { session_fill_opts(mut client, mut sess, act_opts, req.value)? } {
+            .Ok(sel) if !req.press.is_empty() => match try { session_press(mut client, mut sess, req.press)? } {
+                .Ok(_) => daemon_ok("{\"filled\":true,\"selector\":${json_quote(sel)},\"pressed\":true,\"key\":${json_quote(req.press)}}"),
+                .Err(e) => daemon_err(e.code, e.message),
+            },
             .Ok(sel) => daemon_ok("{\"filled\":true,\"selector\":${json_quote(sel)}}"),
             .Err(e) => {
                 let want = ref_target(sess, "fill", act_opts.selector, act_opts.ref_id, act_opts.by_ref)
@@ -1811,6 +1819,7 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
     fs_remove_quiet(startup_error_file_path(state_dir))
 
+    cleanup_dead_profiles()
     let chrome_res = try { ChromeInstance.launch()? }
     let chrome = match move chrome_res {
         .Ok(c) => move c,
@@ -1872,6 +1881,7 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0u64)
     let ttl_ms = session_ttl_ms()
     let last_reap_ms = now_ms()
+    let last_active_ms = last_reap_ms
 
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -1894,14 +1904,22 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
                 .Ok(r) => r,
                 .Err(_) => false,
             }
+            if try { chrome.child.try_wait()? } is .Ok(.Some(_)) { break }
+            let now = now_ms()
+            if now >= last_reap_ms + 1000u64 {
+                pool_reap_idle_sessions(pool, ttl_ms)
+                last_reap_ms = now
+            }
             if !has_conn {
-                let now = now_ms()
-                if now >= last_reap_ms + 1000u64 {
-                    pool_reap_idle_sessions(pool, ttl_ms)
-                    last_reap_ms = now
+                let active = pool.with { mut p => !p.idle.is_empty() || !p.in_use.is_empty() || !p.stateless_ops.is_empty() }
+                if daemon_idle_expired(last_active_ms, now, active) {
+                    if !has_active_async_audit_job() { break }
+                    last_active_ms = now
                 }
+                if active { last_active_ms = now }
                 continue
             }
+            last_active_ms = now
             let conn_res = try { std.sys.Net.accept(listener)? }
             let conn = match move conn_res {
                 .Ok(fd) => move fd,
@@ -1935,7 +1953,9 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
     std.sys.Net.close_quiet(move listener)
     ChromeInstance.shutdown(move chrome)
-    clear_daemon_busy(state_dir)
-    remove_daemon_state(state_dir)
+    if load_daemon_state_raw(state_dir) is .Some(current) && current.daemon_pid == st.daemon_pid {
+        clear_daemon_busy(state_dir)
+        remove_daemon_state(state_dir)
+    }
     0u8
 }

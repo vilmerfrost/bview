@@ -25,7 +25,7 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bview" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bview")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bview 1.5.2"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bview 1.5.3"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("Playwright/manual browser checks") && help.contains("check http://127.0.0.1:8080/")
             for sub in "open nav check map click fill upload press type eval wait console network screenshot sessions close diff watch up down status doctor discover ignore audit audit-cancel audit-status role-diff load login login-status auth-clone clean torture-check mcp version".split(" ") {
@@ -44,6 +44,76 @@ test "cli_contract_bview" {
                 assert error.contains(name) && error.contains("Try bview ")
             }
         }
+    }
+}
+
+test "v153 CDP framing, evaluate failures and key text" {
+    assert http_content_length("HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 12\r\n") == .Some(12u64)
+    assert http_content_length("Content-Length: 0") == .Some(0u64)
+    assert http_content_length("X-Content-Length: 42").is_none()
+    assert http_content_length("Content-Length: unknown").is_none()
+    assert (try json_get_eval_str(r#"{"exceptionDetails":{"text":"SyntaxError"}}"#)).is_err()
+    assert json_get_eval_str(r#"{"result":{"type":"undefined"}}"#)?.is_none()
+    let (_, code, enter) = key_event_data("Enter")?
+    assert code == 13 && enter == "\r"
+    let (_, _, space) = key_event_data("Space")?
+    let (_, _, letter) = key_event_data("å")?
+    let (_, _, tab) = key_event_data("Tab")?
+    assert space == " " && letter == "å" && tab.is_empty()
+    assert (try key_event_data("Enterr")).is_err()
+    assert std.json.decode<CheckSummary>("{}")? == empty_summary()
+    assert !daemon_idle_expired(10, 1800009, false)
+    assert daemon_idle_expired(10, 1800010, false)
+    assert !daemon_idle_expired(10, 1800010, true)
+}
+
+test "v153 caller paths and automatic report modes" {
+    provide { std.sys.Host } {
+        let req = empty_daemon_request("", "audit")
+        req.out_path = "image.png"
+        req.from_repo = "."
+        req.resume_dir = "saved"
+        req.ignore_path = "rules"
+        req.annotate_path = "auto"
+        req.html_report_path = "summary.html"
+        resolve_request_paths(mut req)
+        assert req.from_repo == std.sys.Fs.resolve(".")?
+        assert req.out_path == std.path.join(req.from_repo, "image.png")
+        assert req.resume_dir == std.path.join(req.from_repo, "saved")
+        assert req.ignore_path == std.path.join(req.from_repo, "rules")
+        assert req.html_report_path == std.path.join(req.from_repo, "summary.html")
+        assert req.annotate_path == "auto"
+        for mode in ["auto", "true", "false", "__auto__"] {
+            req.html_report_path = mode.clone()
+            resolve_request_paths(mut req)
+            assert req.html_report_path == mode
+        }
+    }
+}
+
+test "v153 dead and reused audit PIDs preserve terminal receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bview-job")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("job.json")?
+        let st = AuditJobStatus {
+            ok: true, audit_job_id: "test", run_dir: tmp.path().clone(), status: "done",
+            worker_pid: std.sys.Process.pid(), progress: "complete", pages_done: 1, pages_total: 1,
+        }
+        std.sys.write_text(path, std.json.encode(st))?
+        let done = cancel_audit_job(tmp.path())?
+        assert done.status == "done" && !done.killed && !std.sys.Fs.exists(tmp.join("cancel.flag")?)?
+        assert std.sys.Fs.read_text(path)? == std.json.encode(st)
+        st.status = "running"
+        std.sys.write_text(path, std.json.encode(st))?
+        let reused = read_audit_job_status(tmp.path())?
+        assert !reused.ok && reused.status == "error"
+        st.worker_pid = 2147483647u32
+        std.sys.write_text(path, std.json.encode(st))?
+        assert read_audit_job_status(tmp.path())?.status == "error"
+        assert profile_owner("bview-chrome-123-abc") == .Some(123u32)
+        assert profile_owner("bview-chrome-0-abc").is_none()
+        assert profile_owner("bview-chrome-not-a-pid").is_none()
     }
 }
 

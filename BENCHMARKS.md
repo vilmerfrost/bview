@@ -1,5 +1,11 @@
 # bview Benchmarks
 
+## 1.5.3 startup and MCP
+
+Three isolated `bview up --json` runs per build on Apple Silicon took 1,310, 1,180 and 1,230 ms on 1.5.2 and 410, 280 and 290 ms on 1.5.3. Each run used a fresh Chrome profile. Linux x86_64 took 1,460, 1,440 and 1,550 ms on 1.5.2. Two sets of 1.5.3 runs took 540, 350 and 360 ms, then 760, 460 and 710 ms. The full MCP `tools/list` reply with ID 1 and newline grew from 6,034 to 6,052 bytes, within the 6,144-byte budget.
+
+## Earlier measurements
+
 All numbers below were measured directly on Apple Silicon macOS with the Blood `0.0.25` release build (`blood build --release -o ./bview`) driving real `--headless=new` Chrome over loopback `127.0.0.1`.
 
 ## Footprint & Core Latency

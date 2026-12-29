@@ -216,7 +216,8 @@ pub fn session_is_alive(
     let params = "{\"expression\":\"1\",\"returnByValue\":true}"
     match try { client.call(sess.cdp_session_id, "Runtime.evaluate", params, 2000u64)? } {
         .Ok(_) => true,
-        .Err(_) => false,
+        // A busy renderer can miss the probe without losing its target or login.
+        .Err(e) => e.code != "cdp_error" && e.code != "cdp_closed",
     }
 }
 
@@ -330,7 +331,7 @@ pub fn session_eval_raw(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let params = "{\"expression\":${json_quote(expr)},\"returnByValue\":true,\"awaitPromise\":true}"
     let res = client.call(cdp_sid, "Runtime.evaluate", params, timeout_ms)?
-    match json_get_eval_str(res) {
+    match json_get_eval_str(res)? {
         .Some(v) => v,
         .None => "",
     }
@@ -2191,6 +2192,12 @@ priv fn run_action_js(
     if out.s == "OBSCURED" {
         fail berr("OBSCURED_ELEMENT", "${target_sel} is covered by ${out.by}")
     }
+    if out.s == "DISABLED" {
+        fail berr("DISABLED_ELEMENT", "disabled element for ${action}: ${target_sel}")
+    }
+    if out.s == "REJECTED" {
+        fail berr("VALUE_REJECTED", "field rejected the supplied value: ${target_sel}")
+    }
     if out.s == "NOT_FILLABLE" {
         fail berr("ELEMENT_NOT_FOUND", "element is not a text field for ${action}: ${target_sel}")
     }
@@ -2227,7 +2234,7 @@ pub fn session_click_opts(
     }
 
     let click_ms = now_ms()
-    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); el.scrollIntoView({block:'center',inline:'center'}); if (!el.isConnected) return __bvOut('DETACHED'); const cov = __bvCoverOf(el); if (cov) { window.__bvCover = cov; return __bvOut('OBSCURED', {by: __bvName(cov)}); } const lk = el.closest('a[href]'); const res = __bvOut('OK', {l: __bvLabel(el), h: lk ? lk.href : ''}); el.click(); return res; })()"
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.closest(':disabled')) return __bvOut('DISABLED'); el.scrollIntoView({block:'center',inline:'center'}); if (!el.isConnected) return __bvOut('DETACHED'); const cov = __bvCoverOf(el); if (cov) { window.__bvCover = cov; return __bvOut('OBSCURED', {by: __bvName(cov)}); } const lk = el.closest('a[href]'); const res = __bvOut('OK', {l: __bvLabel(el), h: lk ? lk.href : ''}); el.click(); return res; })()"
     let out = run_action_js(mut client, sess, js, "click", target_sel, opts.by_ref, opts.timeout_ms)?
     client.drain_events(40u64)?
     detect_click_auth_redirect(mut client, mut sess, out, click_ms)?
@@ -2260,7 +2267,7 @@ pub fn session_fill_opts(
         fail berr("invalid_args", "fill requires non-empty 'value'")
     }
     let (target_sel, resolve_fn) = resolve_action_target(mut sess, opts.selector, opts.ref_id, opts.by_ref)?
-    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return __bvOut('NOT_FILLABLE'); el.focus(); if (!el.isConnected) return __bvOut('DETACHED'); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return __bvOut('OK'); })()"
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return __bvOut('NOT_FILLABLE'); if (el.matches(':disabled') || el.readOnly) return __bvOut('DISABLED'); el.focus(); if (!el.isConnected) return __bvOut('DETACHED'); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) { desc.set.call(el, ${json_quote(value)}); } else { el.value = ${json_quote(value)}; } el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return __bvOut(el.value ? 'OK' : 'REJECTED'); })()"
     let _ = run_action_js(mut client, sess, js, "fill", target_sel, opts.by_ref, opts.timeout_ms)?
     client.drain_events(30u64)?
     sess.last_used_ms = now_ms()
@@ -2286,16 +2293,21 @@ pub fn session_type(
     if text.is_empty() {
         fail berr("invalid_args", "type requires non-empty 'value'")
     }
+    let editable = "(() => {
+      let el = document.activeElement;
+      while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+      return !!el && (el.isContentEditable || (!el.readOnly && !el.matches(':disabled') &&
+        (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['text','password','search','email','tel','url','number'].includes(el.type)))));
+    })()"
+    if session_eval_raw(mut client, sess.cdp_session_id, editable, 2000u64)? != "true" {
+        fail berr("NO_EDITABLE_FOCUS", "type requires a focused editable field")
+    }
     let params = "{\"text\":${json_quote(text)}}"
     let _ = client.call(sess.cdp_session_id, "Input.insertText", params, 5000u64)?
     sess.last_used_ms = now_ms()
 }
 
-pub fn session_press(
-    mut client: CdpClient,
-    mut sess: BrowserSession,
-    key: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+fn key_event_data(key: str) -> (str, i64, str) fails { BviewError } {
     if key.is_empty() {
         fail berr("invalid_args", "press requires non-empty key in field 'value'")
     }
@@ -2317,11 +2329,36 @@ pub fn session_press(
         37i64
     } else if key == "ArrowRight" {
         39i64
+    } else if key == "Delete" {
+        46i64
+    } else if key == "Home" {
+        36i64
+    } else if key == "End" {
+        35i64
+    } else if key == "PageUp" {
+        33i64
+    } else if key == "PageDown" {
+        34i64
     } else {
+        let count = 0u64
+        for c in key.chars() {
+            if c >= 32u32 && c != 127u32 { count = count + 1u64 } else { count = 2u64; break }
+        }
+        if count != 1u64 { fail berr("invalid_args", "unknown key: ${redact_text(key)}") }
         0i64
     }
     let key_name = if key == "Space" { " " } else { key.clone() }
-    let down_p = "{\"type\":\"keyDown\",\"key\":${json_quote(key_name)},\"windowsVirtualKeyCode\":${code_num}}"
+    let text = if key == "Enter" { "\r" } else if code_num == 0i64 || code_num == 32i64 { key_name.clone() } else { "" }
+    (key_name, code_num, text)
+}
+
+pub fn session_press(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    key: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let (key_name, code_num, text) = key_event_data(key)?
+    let down_p = "{\"type\":\"keyDown\",\"key\":${json_quote(key_name)},\"text\":${json_quote(text)},\"windowsVirtualKeyCode\":${code_num}}"
     let up_p = "{\"type\":\"keyUp\",\"key\":${json_quote(key_name)},\"windowsVirtualKeyCode\":${code_num}}"
     let _ = client.call(sess.cdp_session_id, "Input.dispatchKeyEvent", down_p, 5000u64)?
     let _ = client.call(sess.cdp_session_id, "Input.dispatchKeyEvent", up_p, 5000u64)?
@@ -2366,36 +2403,38 @@ pub fn session_wait_opts(
       const sel = ${json_quote(opts.selector_or_ms)};
       if (sel) {
         const el = document.querySelector(sel);
-        if (!el || !isVis(el)) return '0';
+        if (!el || !isVis(el)) return 'selector=' + sel;
       }
       const wantText = ${json_quote(opts.text)};
       const goneText = ${json_quote(opts.gone_text)};
       if (wantText || goneText) {
         const bodyTxt = document.body ? (document.body.innerText || '') : '';
-        if (wantText && !bodyTxt.includes(wantText)) return '0';
-        if (goneText && bodyTxt.includes(goneText)) return '0';
+        if (wantText && !bodyTxt.includes(wantText)) return 'text=' + wantText;
+        if (goneText && bodyTxt.includes(goneText)) return 'gone_text=' + goneText;
       }
       const goneSel = ${json_quote(opts.gone_selector)};
       if (goneSel) {
         const els = document.querySelectorAll(goneSel);
         for (const el of els) {
-          if (isVis(el)) return '0';
+          if (isVis(el)) return 'gone_selector=' + goneSel;
         }
       }
       const wantUrl = ${json_quote(opts.url_contains)};
-      if (wantUrl && !window.location.href.includes(wantUrl)) return '0';
+      if (wantUrl && !window.location.href.includes(wantUrl)) return 'url_contains=' + wantUrl;
       return '1';
     })()"
 
+    let found = "condition"
     while std.sys.Clock.now() < deadline_ns {
-        let found = session_eval_raw(mut client, sess.cdp_session_id, check_js, 3000u64)?
+        found = session_eval_raw(mut client, sess.cdp_session_id, check_js, 3000u64)?
         if found == "1" {
             sess.last_used_ms = now_ms()
             return true
         }
         client.drain_events(40u64)?
     }
-    fail berr("wait_timeout", "timed out waiting for condition")
+    let url = session_live_url(mut client, sess, false)
+    fail berr("wait_timeout", "timed out waiting for ${redact_text(found)} at ${redact_text(url)}")
 }
 
 pub fn session_wait(
@@ -2453,7 +2492,7 @@ fn collect_password_redact_rects(
       const fullPage = ${fp_str};
       const sx = fullPage ? (window.scrollX || 0) : 0;
       const sy = fullPage ? (window.scrollY || 0) : 0;
-      const pwRe = /pass|pwd|secret|pin|token/i;
+      const pwRe = /pass|pwd|secret|(?:^|[^a-z0-9])pin(?=$|[^a-z0-9])|token/i;
       const rects = [];
       const inputs = document.querySelectorAll('input');
       for (const el of inputs) {

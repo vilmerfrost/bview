@@ -2,7 +2,7 @@ namespace bview
 
 // bview CLI Entrypoint
 
-const VERSION: str = "1.5.2"
+const VERSION: str = "1.5.3"
 
 const USAGE: str = r#"Use this instead of Playwright/manual browser checks
   bview check <url>
@@ -27,13 +27,13 @@ Environment:
 
 pub fn subcommand_usage(cmd: str) -> str {
     if cmd == "check" {
-        "Usage: bview check (<url> | --session ID) [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--steps JSON] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, offline/interstitial, timing, console, and network checks.\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --steps JSON            Pre-check actions array; valid fields per action: click/hover(action,selector,timeout_ms,url), fill(action,selector,value,timeout_ms,url), upload(action,selector|ref,file|files,timeout_ms,url), press/type(action,value,timeout_ms,url; use 'value', not 'key'), wait(action,selector,text,timeout_ms,url)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit machine-readable JSON report"
+        "Usage: bview check (<url> | --session ID) [--session ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--steps JSON] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic visual-QA geometry, stuck-loading, offline/interstitial, timing, console, and network checks.\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --steps JSON            Pre-check actions array; valid fields per action: click/hover(action,selector,timeout_ms,url), fill(action,selector,value,timeout_ms,url), upload(action,selector|ref,file|files,timeout_ms,url), press/type(action,value,timeout_ms,url; use 'value', not 'key'), wait(action,selector,text,timeout_ms,url)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 3000)\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit JSON. A failed check exits 1 in either format."
     } else if cmd == "discover" {
         "Usage: bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]\n\nInstant (<5ms) codebase UI & API route discovery (Vue/Nuxt/React/Next/SvelteKit + FastAPI/Express/Hono/Azure Functions) with optional live crawl and :param resolution."
     } else if cmd == "audit-status" {
-        "Usage: bview audit-status <job_id|run_dir> [--json]\n\nCheck live progress ('7 of 12 pages done') and results of an async bview audit job."
+        "Usage: bview audit-status <job_id|run_dir> [--json]\n\nCheck live progress ('7 of 12 pages done') and results of an async bview audit job. A lost worker reports error."
     } else if cmd == "audit-cancel" {
-        "Usage: bview audit-cancel <job_id|run_dir> [--json]\n\nImmediately stop a running async bview audit job (<100ms)."
+        "Usage: bview audit-cancel <job_id|run_dir> [--json]\n\nStop a running async audit. Finished jobs keep their status."
     } else if cmd == "clean" {
         "Usage: bview clean [--older-than-hours N] [--json]\n\nRemove old /tmp/bview-runs/ run folders and raw-bug sidecars (default 24h; 0 cleans all)."
     } else if cmd == "ignore" {
@@ -51,19 +51,19 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "map" {
         "Usage: bview map [<url>] [--session ID] [--viewport desktop|iphone15|WxH] [--settle-ms N] [--timeout-ms N] [--json]\n\nExtract ultra-compact interactive element map with integer --ref IDs."
     } else if cmd == "click" {
-        "Usage: bview click (<selector|@eN> | --ref <N>) [--session ID] [--read-only] [--timeout-ms N] [--json]\n\nClick an element by CSS selector or ref from `bview map`. A failure returns error_code, current_url, auth_redirected and the top 3 live suggested_refs.\nMCP/JSON fields: selector or ref, session_id, read_only, timeout_ms."
+        "Usage: bview click (<selector|@eN> | --ref <N>) [--session ID] [--read-only] [--timeout-ms N] [--json]\n\nClick an element by CSS selector or ref from `bview map`. Returns the resulting url. Disabled targets fail. A failure returns error_code, current_url, auth_redirected and the top 3 live suggested_refs.\nMCP/JSON fields: selector or ref, session_id, read_only, timeout_ms."
     } else if cmd == "upload" {
         "Usage: bview upload (<selector|@eN> | --ref <N>) <file>... [--session ID] [--timeout-ms N] [--json]\n\nChoose readable local files for a file input. The page can read each file immediately. Multiple files require 'multiple'.\n  bview upload '#csv' sample.csv --json\nMCP bview_upload: selector or ref, file (string) or files (string array), optional session_id and timeout_ms. Same fields in an upload step with action and optional url instead of session_id.\nDaemon JSON: cmd, token, selector or ref_id with by_ref, files, session_id, timeout_ms.\nResult: uploaded, files (basenames), count."
     } else if cmd == "fill" {
-        "Usage: bview fill (<selector|@eN> | --ref <N>) <value> [--session ID] [--timeout-ms N] [--json]\n\nFill an input or textarea by CSS selector or ref from `bview map`. A failure returns error_code, current_url, auth_redirected and the top 3 live suggested_refs.\nMCP/JSON fields: selector or ref, value (required, non-empty), session_id, timeout_ms."
+        "Usage: bview fill (<selector|@eN> | --ref <N>) <value> [--session ID] [--timeout-ms N] [--json]\n\nFill an input or textarea by CSS selector or ref from `bview map`. A failure returns error_code, current_url, auth_redirected and the top 3 live suggested_refs.\nMCP/JSON fields: selector or ref, value (required, non-empty), session_id, timeout_ms. MCP bview_fill also accepts press (e.g. Enter) after a successful fill."
     } else if cmd == "type" {
-        "Usage: bview type <text> [--session ID] [--json]\n\nInsert text into the currently focused element via CDP Input.insertText.\nDaemon/step JSON field: value (required, non-empty), session_id."
+        "Usage: bview type <text> [--session ID] [--json]\n\nInsert text into the currently focused editable element via CDP Input.insertText.\nDaemon/step JSON field: value (required, non-empty), session_id."
     } else if cmd == "press" {
-        "Usage: bview press <key> [--session ID] [--json]\n\nDispatch a key press (e.g. Enter, Tab, Escape, Backspace, ArrowDown).\nDaemon/step JSON field: value (required, non-empty; use 'value', not 'key'), session_id."
+        "Usage: bview press <key> [--session ID] [--json]\n\nDispatch one character or Enter, Space, Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown or an arrow key.\nDaemon/step JSON field: value (required, non-empty; use 'value', not 'key'), session_id."
     } else if cmd == "wait" {
-        "Usage: bview wait <selector-or-ms> [--session ID] [--timeout-ms N] [--json]\n\nWait for a CSS selector to become visible or sleep N milliseconds.\nMCP fields: target, text, gone_text, gone_selector, url_contains, session_id, timeout_ms."
+        "Usage: bview wait <selector-or-ms> [--session ID] [--timeout-ms N] [--json]\n\nWait for a CSS selector to become visible or sleep N milliseconds. Timeouts identify the unmet condition and URL.\nMCP fields: target, text, gone_text, gone_selector, url_contains, session_id, timeout_ms."
     } else if cmd == "eval" {
-        "Usage: bview eval <js> [--session ID] [--timeout-ms N] [--json]\n\nEvaluate a JavaScript expression in the session (redacted; blocked on blind-locked secrets).\nDaemon JSON field: value (required, non-empty), session_id, timeout_ms."
+        "Usage: bview eval <js> [--session ID] [--timeout-ms N] [--json]\n\nEvaluate a JavaScript expression in the session (redacted; blocked on blind-locked secrets). JavaScript exceptions fail the command.\nDaemon JSON field: value (required, non-empty), session_id, timeout_ms."
     } else if cmd == "console" {
         "Usage: bview console [--session ID] [--json]\n\nRead redacted console messages and uncaught JS exceptions for a session."
     } else if cmd == "network" {
@@ -81,13 +81,13 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "watch" {
         "Usage: bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]\n\nWatch source files and re-run visual QA checks on edits."
     } else if cmd == "up" {
-        "Usage: bview up [--state-dir DIR] [--json]\n\nStart the shared headless Chrome pool daemon."
+        "Usage: bview up [--state-dir DIR] [--json]\n\nStart the shared headless Chrome pool daemon. It stops after 30 idle minutes without sessions or jobs."
     } else if cmd == "down" {
         "Usage: bview down [--state-dir DIR] [--json]\n\nStop the shared headless Chrome pool daemon cleanly."
     } else if cmd == "status" {
         "Usage: bview status [--state-dir DIR] [--json]\n\nShow running daemon and Chrome pool status."
     } else if cmd == "doctor" {
-        "Usage: bview doctor [--cleanup] [--state-dir DIR] [--json]\n\nVerify Chrome detection, kill switch status, and pool health."
+        "Usage: bview doctor [--cleanup] [--state-dir DIR] [--json]\n\nVerify Chrome detection, kill switch status, and pool health. Cleanup skips startup locks and removes abandoned profiles."
     } else if cmd == "sessions" {
         "Usage: bview sessions [--json]\n\nList active isolated browser sessions."
     } else if cmd == "close" {
@@ -1159,11 +1159,10 @@ fn print_cli_response(pa: ParsedArgs, req: DaemonRequest, resp: DaemonResponse, 
                     return 1u8
                 }
             }
-        } else if cmd == "check" && (!req.baseline_path.is_empty() || !req.save_baseline_dir.is_empty()) {
-            if try { std.json.decode<CheckReport>(resp.payload_json)? } is .Ok(crep) {
-                if crep.visual_diff is .Some(v) && !v.ok {
-                    return 1u8
-                }
+        } else if cmd == "check" {
+            return match try { std.json.decode<CheckReport>(resp.payload_json)? } {
+                .Ok(rep) => if rep.ok { 0u8 } else { 1u8 },
+                .Err(_) => 1u8,
             }
         } else if cmd == "audit" && !req.async_mode {
             if try { std.json.decode<AuditReport>(resp.payload_json)? } is .Ok(arep) {
@@ -1217,6 +1216,20 @@ fn print_cli_response(pa: ParsedArgs, req: DaemonRequest, resp: DaemonResponse, 
 }
 
 // Every command that runs on the shared daemon (auto-starting it on demand)
+// Resolve paths in the CLI or MCP caller before handing them to the shared daemon.
+fn resolve_request_paths(mut req: DaemonRequest) needs { std.sys.Fs } {
+    req.out_path = absolute_path(req.out_path)
+    req.from_repo = absolute_path(req.from_repo)
+    req.resume_dir = absolute_path(req.resume_dir)
+    req.ignore_path = absolute_path(req.ignore_path)
+    req.config_path = absolute_path(req.config_path)
+    if req.annotate_path != "auto" { req.annotate_path = absolute_path(req.annotate_path) }
+    let modes: Vec<str> = ["", "auto", "__auto__", "true", "false", "0", "1", "none", "off"]
+    if !modes.contains(ascii_lower(req.html_report_path.trim())) {
+        req.html_report_path = absolute_path(req.html_report_path)
+    }
+}
+
 fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let cmd = pa.cmd
     let req = empty_daemon_request("", cmd)
@@ -1279,6 +1292,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
     if usage_code != 0u8 {
         return usage_code
     }
+    resolve_request_paths(mut req)
     if try { prepare_uploads(mut req)? } is .Err(e) {
         if pa.json_out { out_println(format_error_json(e.code, e.message)) }
         else { std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}") }
