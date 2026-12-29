@@ -147,6 +147,10 @@ Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.7 MB` / `4
 
 See [DESIGN.md](DESIGN.md), [BENCHMARKS.md](BENCHMARKS.md), and [STATUS.md](STATUS.md) for architecture and full measurements.
 
+## Local usage log
+
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, URLs, paths or output, and nothing leaves the machine. The background pool and async audit workers add their own lines (`daemon`, `audit-job`) when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it.
+
 ## Build & Verify
 
 ```sh

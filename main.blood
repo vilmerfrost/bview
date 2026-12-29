@@ -1531,25 +1531,97 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     cli_daemon_command(pa)
 }
 
+priv shareable service StdoutBytes {
+    fn add(n: u64);
+    fn total() -> u64;
+}
+
+priv layer StdoutBytes.Live: StdoutBytes {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn add(n: u64) { let _ = count.fetch_add(n, .Relaxed) }
+    fn total() -> u64 { count.load(.Relaxed) }
+}
+
+/// Counts the bytes of each successful stdout write. Everything else passes through unchanged.
+priv layer CountedStdio: std.sys.Stdio needs { std.sys.Stdio, StdoutBytes } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    ..
+}
+
+/// The telemetry label for a subcommand: always a constant, never the caller's text.
+fn telemetry_cmd(cmd: str) -> str {
+    if cmd == "-h" || cmd == "--help" || cmd == "help" { return "help" }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" { return "version" }
+    if cmd == "__daemon" { return "daemon" }
+    if cmd == "__audit_job" { return "audit-job" }
+    for known in ["check", "discover", "audit", "audit-status", "audit-cancel", "role-diff", "clean", "ignore",
+        "open", "nav", "map", "click", "fill", "type", "press", "wait", "eval", "console", "network", "screenshot",
+        "diff", "watch", "load", "login", "login-status", "auth-clone", "sessions", "close", "up", "down", "status",
+        "doctor", "mcp", "torture-check"] {
+        if cmd == known { return known.clone() }
+    }
+    ""
+}
+
+fn run_cli(raw_args: Vec<str>, mut span: btelemetry.Span) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h") {
+        out_println(USAGE)
+        return 0u8
+    }
+    let state_dir = default_state_dir()
+    let parsed = try { parse_cli_args(raw_args, state_dir)? }
+    match move parsed {
+        .Ok(pa) => {
+            // Flags may come before the subcommand, so the parsed one wins over the first word.
+            let cmd = telemetry_cmd(pa.cmd)
+            if !cmd.is_empty() { span.cmd = move cmd }
+            let code = dispatch_cli(pa)
+            if code == 2u8 { std.sys.Stdio.eprintln("Try bview check http://127.0.0.1:8080/ --json") }
+            code
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}\nTry bview check http://127.0.0.1:8080/ --json")
+            2u8
+        },
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
         let raw_args = std.os.args()
-        if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-h") {
-            out_println(USAGE)
-            return 0u8
+        let span = btelemetry.begin("bview", if raw_args.is_empty() { "" } else { telemetry_cmd(raw_args[0]) })
+        let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
+            let status = run_cli(raw_args, mut span)
+            (status, StdoutBytes.total())
         }
-        let state_dir = default_state_dir()
-        let parsed = try { parse_cli_args(raw_args, state_dir)? }
-        match move parsed {
-            .Ok(pa) => {
-                let code = dispatch_cli(pa)
-                if code == 2u8 { std.sys.Stdio.eprintln("Try bview check http://127.0.0.1:8080/ --json") }
-                code
-            },
-            .Err(e) => {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}\nTry bview check http://127.0.0.1:8080/ --json")
-                2u8
-            },
+        btelemetry.finish_with_bytes(span, out_bytes, code)
+        code
+    }
+}
+
+test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
+    assert telemetry_cmd("") == "" && telemetry_cmd("check") == "check" && telemetry_cmd("__daemon") == "daemon"
+    assert telemetry_cmd("-V") == "version" && telemetry_cmd("https://private.example") == ""
+    provide { std.sys.Stdio.Capture } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            out_println("four")
+            out_println("é")
+            std.sys.Stdio.eprintln("not counted")
+            assert StdoutBytes.total() == 8
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "four\né\n"
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            out_println("lost")
+            assert StdoutBytes.total() == 0
         }
     }
 }

@@ -2,13 +2,23 @@ namespace bview
 
 // Exercise the release entry point, including its exit status and diagnostics.
 // Build with blood build --release -o bview before running release checks.
-priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let output = std.sys.Process.run_status(std.sys.Command {
-        program: "./bview", args: args.clone(), cwd: "",
+priv fn cli_run(args: Vec<str>, home: str, telemetry: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=$home"]
+    for setting in telemetry { env.push(setting.clone()) }
+    std.sys.Process.run_status(std.sys.Command {
+        program: "./bview", args: args.clone(), cwd: "", env: .Some(env),
         stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000u64,
     })?
-    let code = match output.status { .Code { code } => code, _ => 255u8 }
-    assert code == expected
+}
+
+priv fn cli_code(output: std.sys.Output) -> u8 {
+    match output.status { .Code { code } => code, _ => 255u8 }
+}
+
+// Contract probes opt out, so they never write to the developer's own telemetry log.
+priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let output = cli_run(args, std.sys.Env.var("HOME") ?? "", ["BLOODTOOLS_TELEMETRY=0"])?
+    assert cli_code(output) == expected
     if expected == 0u8 { std.text.from_utf8_lossy(output.stdout) } else { std.text.from_utf8_lossy(output.stderr) }
 }
 
@@ -32,6 +42,40 @@ test "cli_contract_bview" {
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?
                 assert error.contains(name) && error.contains("Try bview ")
+            }
+        }
+    }
+}
+
+test "cli_telemetry_bview" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./bview")? {
+            let tmp = std.r#test.TempDir.with_prefix("bview-telemetry")?
+            defer std.r#test.TempDir.close(move tmp)?
+            // None of these starts Chrome or the daemon.
+            let cases: Vec<(Vec<str>, str, u8)> = [
+                ([], "", 0u8),
+                (["--help"], "help", 0u8),
+                (["--json", "check", "--help"], "check", 0u8),
+                (["discover", tmp.path().clone(), "--json"], "discover", 0u8),
+                (["check", "--private"], "check", 2u8),
+            ]
+            for i in 0..cases.len() {
+                let (args, cmd, code) = cases[i]
+                let log = tmp.join("events-$i")?
+                let off = cli_run(args, tmp.path(), ["BLOODTOOLS_TELEMETRY_FILE=$log", "BLOODTOOLS_TELEMETRY=0"])?
+                assert !std.sys.Fs.exists(log)?
+                let on = cli_run(args, tmp.path(), ["BLOODTOOLS_TELEMETRY_FILE=$log"])?
+                assert cli_code(on) == code && cli_code(off) == code && on.stderr == off.stderr
+                // The discover report carries its own elapsed time.
+                if cmd != "discover" { assert on.stdout == off.stdout }
+                let line = std.sys.Fs.read_text(log)?
+                std.sys.Stdio.eprintln("telemetry ${line.trim()}")
+                assert line.ends_with("}\n") && line.lines().len() == 1 && !line.contains("private")
+                let event = std.json.decode<btelemetry.TelemetryEvent>(line)?
+                assert event.tool == "bview" && event.cmd == cmd && event.exit == code
+                assert !event.project.is_empty() && event.us > 0 && event.rss_kb > 0
+                assert event.out_bytes == on.stdout.len() && event.est_tokens == (event.out_bytes + 3) / 4
             }
         }
     }

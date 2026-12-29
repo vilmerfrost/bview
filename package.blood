@@ -2,8 +2,15 @@ Package {
     name: "bview"
     version: "1.5.0"
     entry: "bview.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep {
+            name: "btelemetry"
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            caps: [.Clock, .Env, .Fs]
+            allow_ffi: true
+        }
     ]
 }
