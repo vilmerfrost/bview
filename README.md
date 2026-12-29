@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/vilmerfrost/bview.svg)](https://bloodpkg.org/pkg/vilmerfrost/bview/)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
   <img src="logo/wordmark-light.svg" alt="bview" height="56">
