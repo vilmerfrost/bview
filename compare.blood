@@ -1,0 +1,673 @@
+namespace bview
+
+// Candidate-vs-Control Comparison, Role-Scoped Assertions, DOMRect Clipping Explanations,
+// and Compact Per-Viewport Finding Counts (F78).
+
+pub fn round_1dp(v: f64) -> f64 {
+    ((v * 10.0).to_i64().to_f64()) / 10.0
+}
+
+pub fn make_rect_bounds(x: f64, y: f64, w: f64, h: f64) -> RectBounds {
+    RectBounds {
+        x: round_1dp(x),
+        y: round_1dp(y),
+        w: round_1dp(w),
+        h: round_1dp(h),
+        right: round_1dp(x + w),
+        bottom: round_1dp(y + h),
+    }
+}
+
+pub fn build_clipping_explanation(el: GeomElem, vw: f64, vh: f64, axis: str) -> ClippingExplanation {
+    let sw = el.scroll_w.to_i64()
+    let cw = el.client_w.to_i64()
+    let sh = el.scroll_h.to_i64()
+    let ch = el.client_h.to_i64()
+    let ov_x = if sw > cw { sw - cw } else { 0i64 }
+    let ov_y = if sh > ch { sh - ch } else { 0i64 }
+    let has_parent = !el.clip_parent_selector.is_empty() && el.clip_parent_w > 0.0 && el.clip_parent_h > 0.0
+    let (bkind, bsel, brect) = if has_parent {
+        ("parent", el.clip_parent_selector.clone(), make_rect_bounds(el.clip_parent_x, el.clip_parent_y, el.clip_parent_w, el.clip_parent_h))
+    } else if el.w > vw || (el.x + el.w) > vw {
+        ("viewport", "viewport", make_rect_bounds(0.0, 0.0, vw, vh))
+    } else {
+        ("self", el.selector.clone(), make_rect_bounds(el.x, el.y, el.client_w, el.client_h))
+    }
+    ClippingExplanation {
+        selector: el.selector.clone(),
+        clipped_axis: axis.clone(),
+        scroll_width: sw,
+        client_width: cw,
+        scroll_height: sh,
+        client_height: ch,
+        element_rect: make_rect_bounds(el.x, el.y, el.w, el.h),
+        bound_kind: bkind,
+        bound_selector: bsel,
+        bound_rect: brect,
+        overflow_x_px: ov_x,
+        overflow_y_px: ov_y,
+    }
+}
+
+pub fn build_overflow_explanation(el: GeomElem, vw: f64, vh: f64) -> ClippingExplanation {
+    let right = el.x + el.w
+    let ov_x: i64 = if right > vw {
+        (right - vw).to_i64()
+    } else if el.x < 0.0 {
+        (0.0 - el.x).to_i64()
+    } else {
+        0i64
+    }
+    let sw = if el.scroll_w > el.w { el.scroll_w.to_i64() } else { el.w.to_i64() }
+    ClippingExplanation {
+        selector: el.selector.clone(),
+        clipped_axis: "x",
+        scroll_width: sw,
+        client_width: vw.to_i64(),
+        scroll_height: el.scroll_h.to_i64(),
+        client_height: el.client_h.to_i64(),
+        element_rect: make_rect_bounds(el.x, el.y, el.w, el.h),
+        bound_kind: "viewport",
+        bound_selector: "viewport",
+        bound_rect: make_rect_bounds(0.0, 0.0, vw, vh),
+        overflow_x_px: ov_x,
+        overflow_y_px: 0i64,
+    }
+}
+
+pub fn build_doc_overflow_explanation(doc_scroll_w: f64, vw: f64, vh: f64) -> ClippingExplanation {
+    let dsw = doc_scroll_w.to_i64()
+    let vwi = vw.to_i64()
+    let ov_x = if dsw > vwi { dsw - vwi } else { 0i64 }
+    ClippingExplanation {
+        selector: "html",
+        clipped_axis: "x",
+        scroll_width: dsw,
+        client_width: vwi,
+        scroll_height: vh.to_i64(),
+        client_height: vh.to_i64(),
+        element_rect: make_rect_bounds(0.0, 0.0, doc_scroll_w, vh),
+        bound_kind: "viewport",
+        bound_selector: "viewport",
+        bound_rect: make_rect_bounds(0.0, 0.0, vw, vh),
+        overflow_x_px: ov_x,
+        overflow_y_px: 0i64,
+    }
+}
+
+pub fn format_clipping_detail_suffix(c: ClippingExplanation) -> str {
+    let er = c.element_rect
+    let br = c.bound_rect
+    let btag = if c.bound_selector.is_empty() { c.bound_kind.clone() } else { "${c.bound_kind}(${c.bound_selector})" }
+    "axis=${c.clipped_axis}, rect=[${er.x.to_i64()},${er.y.to_i64()},${er.w.to_i64()}x${er.h.to_i64()}] vs ${btag}=[${br.x.to_i64()},${br.y.to_i64()},${br.w.to_i64()}x${br.h.to_i64()}]"
+}
+
+// Parse `--assert-role <role>[:<name>]` into (role_lower, optional_name).
+pub fn parse_role_assertion_spec(raw: str) -> (str, str) fails { BviewError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail berr("invalid_args", "--assert-role requires <role> or <role>:<name>")
+    }
+    if try { trimmed.find(":")? } is .Ok(col) {
+        let role = ascii_lower(str_slice_copy(trimmed, 0u64, col).trim())
+        let name = str_slice_copy(trimmed, col + 1u64, trimmed.len()).trim()
+        if role.is_empty() {
+            fail berr("invalid_args", "invalid --assert-role '${raw}': missing role name before ':'")
+        }
+        return (role, name)
+    }
+    (ascii_lower(trimmed), "")
+}
+
+@derive(std.Json)
+struct RoleAssertProbeSpec {
+    raw: str,
+    kind: str,
+    role: str,
+    name: str,
+    selector: str,
+}
+
+const EVAL_ROLE_ASSERTIONS_JS_PREFIX: str = r#"((specs, scopeSel) => {
+  function isVis(el) {
+    if (!el || el.nodeType !== 1) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+      cur = cur.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  function cssPath(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) return '#' + CSS.escape(el.id);
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    return el.tagName.toLowerCase() + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/)[0] : '');
+  }
+  function implicitRole(el) {
+    const r = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (r) return r;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'button') return 'button';
+    if (tag === 'a' && el.hasAttribute('href')) return 'link';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'header') return 'banner';
+    if (tag === 'main') return 'main';
+    if (tag === 'footer') return 'contentinfo';
+    if (tag === 'aside') return 'complementary';
+    if (tag === 'dialog') return 'dialog';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'ul' || tag === 'ol') return 'list';
+    if (tag === 'li') return 'listitem';
+    if (tag === 'img') return 'img';
+    if (tag === 'table') return 'table';
+    if (tag === 'form') return 'form';
+    if (tag === 'section' && (el.getAttribute('aria-label') || el.getAttribute('aria-labelledby'))) return 'region';
+    if (tag === 'input') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t !== 'hidden') return 'textbox';
+    }
+    return '';
+  }
+  function accName(el) {
+    const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+    const al = norm(el.getAttribute('aria-label'));
+    if (al) return al;
+    const alb = norm(el.getAttribute('aria-labelledby'));
+    if (alb) {
+      const parts = alb.split(/\s+/).map(id => { const t = document.getElementById(id); return t ? norm(t.innerText || t.textContent) : ''; }).filter(Boolean);
+      if (parts.length) return parts.join(' ');
+    }
+    if (el.id) {
+      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (lab) { const lt = norm(lab.innerText || lab.textContent); if (lt) return lt; }
+    }
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password') {
+      return norm(el.getAttribute('placeholder') || el.getAttribute('name') || 'password');
+    }
+    const txt = norm(el.innerText || el.textContent);
+    if (txt) return txt.slice(0, 120);
+    return norm(el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || el.value || '');
+  }
+  let root = document;
+  let scopeMissing = false;
+  if (scopeSel) {
+    try {
+      const found = document.querySelector(scopeSel);
+      if (!found || !isVis(found)) scopeMissing = true;
+      else root = found;
+    } catch (_) {
+      return JSON.stringify(specs.map(sp => ({
+        assertion: sp.raw, role: sp.role, name: sp.name, scope: scopeSel,
+        passed: false, matched_count: 0, selector: '', detail: 'invalid scope selector: ' + scopeSel
+      })));
+    }
+  }
+  const out = [];
+  for (const sp of specs) {
+    if (scopeMissing) {
+      out.push({
+        assertion: sp.raw, role: sp.role, name: sp.name, scope: scopeSel,
+        passed: false, matched_count: 0, selector: '', detail: 'scope "' + scopeSel + '" not found or hidden'
+      });
+      continue;
+    }
+    if (sp.kind === 'selector') {
+      try {
+        const nodes = Array.from(root.querySelectorAll(sp.selector)).filter(isVis);
+        const passed = nodes.length > 0;
+        const firstSel = passed ? cssPath(nodes[0]) : sp.selector;
+        out.push({
+          assertion: sp.raw, role: 'selector', name: sp.selector, scope: scopeSel,
+          passed: passed, matched_count: nodes.length, selector: firstSel,
+          detail: passed ? ('matched ' + nodes.length + ' visible element(s)') : ('no visible element matched selector "' + sp.selector + '"' + (scopeSel ? ' inside ' + scopeSel : ''))
+        });
+      } catch (_) {
+        out.push({
+          assertion: sp.raw, role: 'selector', name: sp.selector, scope: scopeSel,
+          passed: false, matched_count: 0, selector: sp.selector, detail: 'invalid CSS selector: ' + sp.selector
+        });
+      }
+      continue;
+    }
+    const candidates = Array.from(root.querySelectorAll('*'));
+    const wantRole = sp.role.toLowerCase();
+    const wantName = sp.name.toLowerCase();
+    const matched = [];
+    for (const el of candidates) {
+      if (!isVis(el)) continue;
+      if (implicitRole(el) !== wantRole) continue;
+      if (wantName) {
+        const an = accName(el).toLowerCase();
+        if (!an.includes(wantName)) continue;
+      }
+      matched.push(el);
+    }
+    const passed = matched.length > 0;
+    const firstSel = passed ? cssPath(matched[0]) : '';
+    const scopeTxt = scopeSel ? (' inside ' + scopeSel) : '';
+    const nameTxt = sp.name ? (' named "' + sp.name + '"') : '';
+    out.push({
+      assertion: sp.raw, role: sp.role, name: sp.name, scope: scopeSel,
+      passed: passed, matched_count: matched.length, selector: firstSel,
+      detail: passed ? ('matched ' + matched.length + ' visible ' + sp.role + ' element(s)' + scopeTxt) : ('missing visible role="' + sp.role + '"' + nameTxt + scopeTxt)
+    });
+  }
+  return JSON.stringify(out);
+})"#
+
+pub fn run_role_scoped_assertions(
+    mut client: CdpClient,
+    cdp_sid: str,
+    assert_roles: Vec<str>,
+    assert_selectors: Vec<str>,
+    scope_selector: str,
+    viewport_name: str,
+    page_url: str,
+) -> (Vec<RoleAssertionResult>, Vec<Bug>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if assert_roles.is_empty() && assert_selectors.is_empty() {
+        return (Vec.new(), Vec.new())
+    }
+    let specs: Vec<RoleAssertProbeSpec> = Vec.new()
+    for raw in assert_roles {
+        let (role, name) = parse_role_assertion_spec(raw)?
+        specs.push(RoleAssertProbeSpec {
+            raw: raw.clone(),
+            kind: "role",
+            role,
+            name,
+            selector: "",
+        })
+    }
+    for sel in assert_selectors {
+        let s = sel.trim()
+        if s.is_empty() {
+            fail berr("invalid_args", "--assert-selector requires a non-empty CSS selector")
+        }
+        specs.push(RoleAssertProbeSpec {
+            raw: "selector:${s}",
+            kind: "selector",
+            role: "selector",
+            name: s.clone(),
+            selector: s,
+        })
+    }
+    let js = "${EVAL_ROLE_ASSERTIONS_JS_PREFIX}(${std.json.encode(specs)}, ${json_quote(scope_selector.trim())})"
+    let raw_out = session_eval_raw(mut client, cdp_sid, js, 5000u64)?
+    let results: Vec<RoleAssertionResult> = try {
+        std.json.decode<Vec<RoleAssertionResult>>(raw_out)?
+    } catch {
+        e => fail berr("assert_decode", "failed to decode role assertion results: ${e.format()}")
+    }
+    let bugs: Vec<Bug> = Vec.new()
+    let page_path = url_path_only(page_url)
+    for r in results {
+        if !r.passed {
+            let sel = if !r.selector.is_empty() {
+                r.selector.clone()
+            } else if !r.scope.is_empty() {
+                "${r.scope} (${r.assertion})"
+            } else {
+                r.assertion.clone()
+            }
+            bugs.push(Bug {
+                kind: "ASSERTION_FAILED",
+                severity: "high",
+                viewport: viewport_name.clone(),
+                page: page_path.clone(),
+                selector: sel,
+                label: redact_text(r.assertion),
+                detail: redact_text(r.detail),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            })
+        }
+    }
+    (move results, move bugs)
+}
+
+fn is_a11y_bug_kind(kind: str) -> bool {
+    kind == "LOW_CONTRAST"
+        || kind == "CLIPPED_FOCUS_OUTLINE"
+        || kind == "MISSING_A11Y_NAME"
+        || kind == "SMALL_TARGET"
+}
+
+fn is_overflow_bug_kind(kind: str) -> bool {
+    kind == "CLIPPED" || kind == "HORIZONTAL_OVERFLOW"
+}
+
+fn is_console_bug_kind(kind: str) -> bool {
+    kind == "CONSOLE_ERROR" || kind == "JS_EXCEPTION"
+}
+
+fn is_network_bug_kind(kind: str) -> bool {
+    kind == "HTTP_ERROR" || kind == "NETWORK_FAILED"
+}
+
+pub fn compute_per_viewport_counts(
+    viewports: Vec<str>,
+    bugs: Vec<Bug>,
+    fixed_bugs: Vec<Bug>,
+    has_comparison: bool,
+) -> Vec<ViewportFindingCounts> {
+    let vp_list: Vec<str> = Vec.new()
+    for v in viewports {
+        if !vp_list.contains(v) {
+            vp_list.push(v.clone())
+        }
+    }
+    for b in bugs {
+        if !b.viewport.is_empty() && !vp_list.contains(b.viewport) {
+            vp_list.push(b.viewport.clone())
+        }
+    }
+    for fb in fixed_bugs {
+        if !fb.viewport.is_empty() && !vp_list.contains(fb.viewport) {
+            vp_list.push(fb.viewport.clone())
+        }
+    }
+    let out: Vec<ViewportFindingCounts> = Vec.new()
+    for vp in vp_list {
+        let c = ViewportFindingCounts { viewport: vp.clone() }
+        for b in bugs {
+            if b.viewport != vp {
+                continue
+            }
+            if has_comparison {
+                if b.diff_status == "pre_existing" {
+                    c.pre_existing = c.pre_existing + 1u64
+                } else {
+                    c.new = c.new + 1u64
+                }
+            } else {
+                c.new = c.new + 1u64
+            }
+            if is_a11y_bug_kind(b.kind) {
+                c.a11y = c.a11y + 1u64
+            }
+            if is_overflow_bug_kind(b.kind) {
+                c.overflow = c.overflow + 1u64
+            }
+            if is_console_bug_kind(b.kind) {
+                c.console_errors = c.console_errors + 1u64
+            }
+            if is_network_bug_kind(b.kind) {
+                c.network_errors = c.network_errors + 1u64
+            }
+        }
+        for fb in fixed_bugs {
+            if fb.viewport == vp {
+                c.fixed = c.fixed + 1u64
+            }
+        }
+        out.push(move c)
+    }
+    out
+}
+
+// Host-independent fingerprint so base preview (port A / base URL) matches PR preview (port B / PR URL).
+pub fn bug_comparison_fingerprint(b: Bug) -> str {
+    let vp = ascii_lower(b.viewport.trim())
+    if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
+        return "${b.kind}|${vp}|${url_path_only(b.selector)}|${ascii_lower(b.label.trim())}"
+    }
+    if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" {
+        return "${b.kind}|${vp}|${ascii_lower(b.detail.trim())}"
+    }
+    if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {
+        return "${b.kind}|${vp}|${url_path_only(b.selector)}"
+    }
+    "${b.kind}|${vp}|${normalize_bug_selector(b.selector)}"
+}
+
+// Reconstruct comparable Bug list from a loaded CheckReport (uses inline bugs[], raw_bugs_path, or grouped_bugs[]).
+pub fn extract_comparable_bugs(rep: CheckReport) -> Vec<Bug> needs { std.sys.Fs } {
+    if !rep.bugs.is_empty() {
+        return rep.bugs.clone()
+    }
+    if !rep.raw_bugs_path.is_empty() && fs_exists_ok(rep.raw_bugs_path) {
+        let raw_opt: Option<str> = try { std.sys.Fs.read_text(rep.raw_bugs_path)? }
+        if raw_opt is .Some(raw) {
+            if try { std.json.decode<Vec<Bug>>(raw)? } is .Ok(loaded) {
+                if !loaded.is_empty() {
+                    return loaded
+                }
+            }
+        }
+    }
+    let out: Vec<Bug> = Vec.new()
+    for g in rep.grouped_bugs {
+        let vps: Vec<str> = if g.viewports.is_empty() { ["desktop"] } else { g.viewports.clone() }
+        for vp in vps {
+            out.push(Bug {
+                kind: g.kind.clone(),
+                severity: g.severity.clone(),
+                viewport: vp.clone(),
+                page: g.page.clone(),
+                selector: g.sample_selector.clone(),
+                label: g.label.clone(),
+                detail: g.sample_detail.clone(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                clipping: g.clipping.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn load_control_report_from_file(path: str) -> CheckReport needs { std.sys.Fs } fails { BviewError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail berr("invalid_args", "--control-file requires a JSON report path")
+    }
+    let content = try { std.sys.Fs.read_text(trimmed)? } catch {
+        _ => fail berr("control_file_missing", "cannot read control report file: ${trimmed}")
+    }
+    let rep: CheckReport = try { std.json.decode<CheckReport>(content)? } catch {
+        e => fail berr("invalid_control_file", "invalid control CheckReport JSON in ${trimmed}: ${e.format()}")
+    }
+    if rep.bugs.is_empty() {
+        rep.bugs = extract_comparable_bugs(rep)
+    }
+    rep
+}
+
+// Tag every candidate finding as "new" or "pre_existing", collect "fixed" control findings,
+// recompute per_viewport counts, and set the honest PR verdict so pre-existing bugs never fail a PR!
+pub fn compare_candidate_vs_control(
+    mut candidate: CheckReport,
+    control: CheckReport,
+    control_source: str,
+) {
+    let ctrl_keys = Set.new<str>()
+    for cb in control.bugs {
+        let _ = ctrl_keys.insert(bug_comparison_fingerprint(cb))
+    }
+
+    let cand_keys = Set.new<str>()
+    let new_raw: Vec<Bug> = Vec.new()
+    let pre_raw: Vec<Bug> = Vec.new()
+    let tagged_bugs: Vec<Bug> = Vec.new()
+    for b in candidate.bugs {
+        let fp = bug_comparison_fingerprint(b)
+        let _ = cand_keys.insert(fp.clone())
+        let item = b.clone()
+        if ctrl_keys.contains(fp) {
+            item.diff_status = "pre_existing"
+            pre_raw.push(item.clone())
+        } else {
+            item.diff_status = "new"
+            new_raw.push(item.clone())
+        }
+        tagged_bugs.push(move item)
+    }
+
+    let fixed_raw: Vec<Bug> = Vec.new()
+    for cb in control.bugs {
+        let fp = bug_comparison_fingerprint(cb)
+        if !cand_keys.contains(fp) {
+            let fitem = cb.clone()
+            fitem.diff_status = "fixed"
+            fixed_raw.push(move fitem)
+        }
+    }
+
+    let new_grouped = group_bugs(new_raw)
+    let ni: u64 = 0u64
+    while ni < new_grouped.len() {
+        let g = new_grouped[ni].clone()
+        g.diff_status = "new"
+        new_grouped[ni] = move g
+        ni = ni + 1u64
+    }
+    let pre_grouped = group_bugs(pre_raw)
+    let pi: u64 = 0u64
+    while pi < pre_grouped.len() {
+        let g = pre_grouped[pi].clone()
+        g.diff_status = "pre_existing"
+        pre_grouped[pi] = move g
+        pi = pi + 1u64
+    }
+    let fixed_grouped = group_bugs(fixed_raw)
+    let fi: u64 = 0u64
+    while fi < fixed_grouped.len() {
+        let g = fixed_grouped[fi].clone()
+        g.diff_status = "fixed"
+        fixed_grouped[fi] = move g
+        fi = fi + 1u64
+    }
+
+    // Rebuild candidate.grouped_bugs so new findings appear first, then pre_existing, each with explicit diff_status.
+    let merged_grouped: Vec<GroupedBug> = Vec.new()
+    for g in new_grouped { merged_grouped.push(g.clone()) }
+    for g in pre_grouped { merged_grouped.push(g.clone()) }
+
+    let new_cnt = new_grouped.len()
+    let pre_cnt = pre_grouped.len()
+    let fix_cnt = fixed_grouped.len()
+    let verdict = if new_cnt > 0u64 {
+        "new_regressions"
+    } else if pre_cnt > 0u64 {
+        "pass_no_new_regressions"
+    } else {
+        "clean"
+    }
+
+    candidate.bugs = move tagged_bugs
+    candidate.grouped_bugs = move merged_grouped
+    candidate.unique_bug_count = candidate.grouped_bugs.len()
+    candidate.per_viewport = compute_per_viewport_counts(candidate.viewports, candidate.bugs, fixed_raw, true)
+    candidate.comparison = .Some(ControlComparison {
+        control_source: clean_network_url(control_source),
+        verdict: verdict.clone(),
+        new_count: new_cnt,
+        pre_existing_count: pre_cnt,
+        fixed_count: fix_cnt,
+        new_bugs: move new_grouped,
+        pre_existing_bugs: move pre_grouped,
+        fixed_bugs: move fixed_grouped,
+    })
+
+    // Honest PR verdict: pre-existing issues on control NEVER fail the candidate check!
+    if candidate.ready && candidate.network_error.is_empty() && !candidate.settle_capped {
+        if new_cnt == 0u64 {
+            candidate.ok = true
+            candidate.status = "pass"
+        } else {
+            candidate.ok = false
+            candidate.status = "regression"
+        }
+    }
+}
+
+test "candidate vs control tags new, pre_existing, fixed and never blames PR for pre_existing" {
+    let pre_bug = Bug {
+        kind: "CLIPPED",
+        severity: "high",
+        viewport: "iphone15",
+        page: "/",
+        selector: "#site-header>nav:nth-of-type(1)",
+        label: "Menu",
+        detail: "content clipped",
+        x: 0.0, y: 0.0, w: 390.0, h: 48.0,
+    }
+    let fixed_bug = Bug {
+        kind: "LOW_CONTRAST",
+        severity: "high",
+        viewport: "desktop",
+        page: "/",
+        selector: "#old-badge",
+        label: "Beta",
+        detail: "contrast 2.1:1",
+        x: 10.0, y: 10.0, w: 40.0, h: 20.0,
+    }
+    let ctrl = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4001/",
+        viewports: ["desktop", "iphone15"], bugs: [pre_bug.clone(), fixed_bug],
+        summary: empty_summary(), raw_dom_bytes: 1000u64, compact_bytes: 200u64, bytes_saved_pct: 80.0, elapsed_ms: 50u64,
+    }
+
+    // Case 1: Candidate has ONLY the pre-existing header clip (and fixed the badge) -> MUST PASS!
+    let cand_clean = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4002/",
+        viewports: ["desktop", "iphone15"], bugs: [pre_bug.clone()],
+        summary: summarize_bugs([pre_bug.clone()]), raw_dom_bytes: 1000u64, compact_bytes: 200u64, bytes_saved_pct: 80.0, elapsed_ms: 50u64,
+    }
+    compare_candidate_vs_control(mut cand_clean, ctrl, "http://127.0.0.1:4001/")
+    assert cand_clean.ok && cand_clean.status == "pass"
+    assert cand_clean.comparison is .Some(cmp1)
+        && cmp1.verdict == "pass_no_new_regressions"
+        && cmp1.new_count == 0u64
+        && cmp1.pre_existing_count == 1u64
+        && cmp1.fixed_count == 1u64
+    assert cand_clean.per_viewport.len() == 2u64
+    assert cand_clean.per_viewport[1].viewport == "iphone15"
+        && cand_clean.per_viewport[1].new == 0u64
+        && cand_clean.per_viewport[1].pre_existing == 1u64
+        && cand_clean.per_viewport[1].overflow == 1u64
+
+    // Case 2: Candidate introduces a NEW overflow on desktop -> MUST FAIL with status="regression" and new=1!
+    let new_bug = Bug {
+        kind: "HORIZONTAL_OVERFLOW",
+        severity: "high",
+        viewport: "desktop",
+        page: "/",
+        selector: "#pr-banner",
+        label: "New PR Banner",
+        detail: "extends beyond viewport",
+        x: 0.0, y: 80.0, w: 1800.0, h: 60.0,
+    }
+    let cand_reg = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4002/",
+        viewports: ["desktop", "iphone15"], bugs: [pre_bug, new_bug],
+        summary: empty_summary(), raw_dom_bytes: 1000u64, compact_bytes: 200u64, bytes_saved_pct: 80.0, elapsed_ms: 50u64,
+    }
+    compare_candidate_vs_control(mut cand_reg, ctrl, "http://127.0.0.1:4001/")
+    assert !cand_reg.ok && cand_reg.status == "regression"
+    assert cand_reg.comparison is .Some(cmp2)
+        && cmp2.verdict == "new_regressions"
+        && cmp2.new_count == 1u64
+        && cmp2.pre_existing_count == 1u64
+        && cmp2.new_bugs[0].diff_status == "new"
+        && cmp2.pre_existing_bugs[0].diff_status == "pre_existing"
+
+    let (r1, n1) = parse_role_assertion_spec("button:Save Changes")?
+    assert r1 == "button" && n1 == "Save Changes"
+    let (r2, n2) = parse_role_assertion_spec("navigation")?
+    assert r2 == "navigation" && n2 == ""
+}

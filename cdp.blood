@@ -72,6 +72,7 @@ pub struct CdpEventBucket {
     pub finished_ids: Vec<str>,
     pub hold_rules: Vec<HoldRule>,
     pub held: Vec<HeldResponse>,
+    pub aborted_network: Vec<NetworkEntry>,
 }
 
 pub fn CdpEventBucket.new() -> CdpEventBucket {
@@ -96,6 +97,7 @@ pub fn CdpEventBucket.new() -> CdpEventBucket {
         finished_ids: Vec.new(),
         hold_rules: Vec.new(),
         held: Vec.new(),
+        aborted_network: Vec.new(),
     }
 }
 
@@ -752,6 +754,13 @@ pub fn CdpClient.get_console(client: CdpClient, sid: str) -> Vec<ConsoleEntry> {
     }
 }
 
+pub fn CdpClient.get_aborted_network(client: CdpClient, sid: str) -> Vec<NetworkEntry> {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.aborted_network.clone(),
+        .None => Vec.new(),
+    }
+}
+
 pub fn CdpClient.get_network(client: CdpClient, sid: str) -> Vec<NetworkEntry> needs { std.sys.Clock } {
     match client.buckets.get_view(sid) {
         .Some(b) => {
@@ -1332,6 +1341,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                 from_cache,
                 unfinished: still_unfinished,
                 start_ms: wall_option(wall_ms),
+                is_poll,
             })
         }
     } else if method == "Network.loadingFinished" {
@@ -1374,14 +1384,32 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
             bucket.latest_ts = v
             bucket.has_latest_ts = true
         }
-        let (url, meth, dur_ms, wall_ms) = match bucket.pending.get_view(req_id) {
-            .Some(p) => (p.url.clone(), p.method.clone(), compute_cdp_dur_ms(p, ts_opt, cur_ms), p.wall_ms),
-            .None => ("", "GET", 0u64, 0u64),
+        let (url, meth, dur_ms, wall_ms, is_poll) = match bucket.pending.get_view(req_id) {
+            .Some(p) => (p.url.clone(), p.method.clone(), compute_cdp_dur_ms(p, ts_opt, cur_ms), p.wall_ms, p.is_poll),
+            .None => ("", "GET", 0u64, 0u64, false),
         }
         if !req_id.is_empty() {
             bucket.finish_request(req_id, cur_ms)
         }
-        if !canceled {
+        if canceled {
+            if bucket.aborted_network.len() >= RING_CAP {
+                bucket.aborted_network = bucket.aborted_network[1u64..bucket.aborted_network.len()].to_vec()
+            }
+            bucket.aborted_network.push(NetworkEntry {
+                url: clean_network_url(url),
+                method: meth,
+                status: 0i64,
+                ok: false,
+                error_text: redact_text(if err_txt.is_empty() { "net::ERR_ABORTED" } else { err_txt }),
+                resource_type: rtype,
+                duration_ms: dur_ms,
+                from_cache: false,
+                unfinished: false,
+                start_ms: wall_option(wall_ms),
+                is_poll,
+                aborted: true,
+            })
+        } else {
             // Mark any existing responseReceived entry as finished, otherwise push failed entry
             let found_existing = false
             let ni = bucket.network.len()
@@ -1392,6 +1420,8 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                     e.duration_ms = dur_ms
                     e.unfinished = false
                     e.ok = false
+                    e.is_poll = e.is_poll || is_poll
+                    e.aborted = is_abort_error_text(err_txt)
                     if e.error_text.is_empty() {
                         e.error_text = redact_text(err_txt)
                     }
@@ -1412,6 +1442,8 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                     from_cache: false,
                     unfinished: false,
                     start_ms: wall_option(wall_ms),
+                    is_poll,
+                    aborted: is_abort_error_text(err_txt),
                 })
             }
         }

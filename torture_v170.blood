@@ -1,0 +1,426 @@
+namespace bview
+
+// Torture checks for bview 1.7.0 (F78, F80, D44):
+// #47: Candidate-vs-control comparison (--control-url, --control-file, compare) + role-scoped assertions + per_viewport counts
+// #48: DOMRect clipping & overflow explanations (selector, clipped_axis, scrollWidth > clientWidth, element_rect vs parent/viewport rect)
+// #49: Noise classification buckets (status_0_aborted, polling_noise, favicon_missing, console_warning, page_exception always red)
+// #50: Split timings (browser_startup_ms vs navigation_ms vs app_ready_ms on cold start vs warm pool reuse)
+// #51: Owned session reuse (--session-owner) + selective cleanup (doctor --cleanup --session-owner without killing another agent's browser)
+
+const V170_CONTROL_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Base</title>
+<style>body{margin:0;font-family:sans-serif;background:#fff;color:#111}
+#site-header{width:320px;overflow:hidden}
+#hdr-btn{display:inline-block;width:64px;height:36px;overflow:hidden;white-space:nowrap;border:1px solid #222;background:#fff;color:#111}
+#old-badge{display:inline-block;color:#d8d8d8;background:#ffffff;font-size:14px;padding:6px 10px}
+#checkout{margin:20px;padding:16px;border:1px solid #ccc}
+#buy-btn{min-width:120px;min-height:40px;background:#111;color:#fff;border:0;padding:8px 16px}</style></head>
+<body>
+<header id="site-header"><button id="hdr-btn">Preexisting Long Header Menu Label</button></header>
+<main><span id="old-badge">Legacy Low Contrast</span>
+<section id="checkout"><h1>Checkout</h1><button id="buy-btn">Complete Order</button></section>
+</main></body></html>"##
+
+// Candidate clean: keeps the pre-existing mobile header clip, fixes #old-badge contrast, keeps Checkout button.
+const V170_CANDIDATE_CLEAN_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>PR Clean</title>
+<style>body{margin:0;font-family:sans-serif;background:#fff;color:#111}
+#site-header{width:320px;overflow:hidden}
+#hdr-btn{display:inline-block;width:64px;height:36px;overflow:hidden;white-space:nowrap;border:1px solid #222;background:#fff;color:#111}
+#old-badge{display:inline-block;color:#111111;background:#ffffff;font-size:14px;padding:6px 10px}
+#checkout{margin:20px;padding:16px;border:1px solid #ccc}
+#buy-btn{min-width:120px;min-height:40px;background:#111;color:#fff;border:0;padding:8px 16px}</style></head>
+<body>
+<header id="site-header"><button id="hdr-btn">Preexisting Long Header Menu Label</button></header>
+<main><span id="old-badge">Fixed Contrast</span>
+<section id="checkout"><h1>Checkout</h1><button id="buy-btn">Complete Order</button></section>
+</main></body></html>"##
+
+// Candidate regressed: keeps pre-existing header clip AND adds a NEW horizontal overflow + drops the Checkout button.
+const V170_CANDIDATE_REGRESSED_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>PR Regressed</title>
+<style>body{margin:0;font-family:sans-serif;background:#fff;color:#111}
+#site-header{width:320px;overflow:hidden}
+#hdr-btn{display:inline-block;width:64px;height:36px;overflow:hidden;white-space:nowrap;border:1px solid #222;background:#fff;color:#111}
+#pr-wide-card{width:1900px;height:60px;background:#eee;color:#111;padding:12px}
+#checkout{margin:20px;padding:16px;border:1px solid #ccc}</style></head>
+<body>
+<header id="site-header"><button id="hdr-btn">Preexisting Long Header Menu Label</button></header>
+<main><div id="pr-wide-card">New PR Wide Banner</div>
+<section id="checkout"><h1>Checkout</h1><p>Button accidentally removed</p></section>
+</main></body></html>"##
+
+const V170_CLIP_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Clipping</title>
+<style>body{margin:0;font-family:sans-serif;background:#fff;color:#111}
+#toolbar{width:140px;height:44px;overflow:hidden;border:1px solid #ccc}
+#clip-x{width:70px;height:36px;overflow:hidden;white-space:nowrap;background:#fff;color:#111;border:1px solid #333}
+#clip-y{width:180px;height:18px;line-height:22px;overflow:hidden;margin-top:20px}
+#wide-ov{width:1680px;height:40px;margin-top:20px;background:#eef}</style></head>
+<body>
+<div id="toolbar"><button id="clip-x">Extremely Wide Save And Continue Label</button></div>
+<h2 id="clip-y">First Heading Line<br>Second Clipped Heading Line<br>Third Line</h2>
+<div id="wide-ov">Overflowing Box</div>
+</body></html>"##
+
+const V170_CLEAN_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Clean</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}
+button{min-width:100px;min-height:40px;padding:8px 16px;background:#111;color:#fff;border:0}</style></head>
+<body><main><h1>Clean Page</h1><button id="ok-btn">Save</button></main></body></html>"##
+
+// Noisy-but-healthy page: missing /favicon.ico (404), console.warn, repeated GET polling, and an AbortController canceled fetch!
+const V170_NOISY_OK_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Noisy Healthy</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}</style></head>
+<body><main><h1>Dashboard</h1><p id="status">loading</p></main>
+<script>
+console.warn('deprecated prop hint');
+const ctl = new AbortController();
+fetch('/api/cancel-me', { signal: ctl.signal }).catch(() => {});
+setTimeout(() => ctl.abort(), 30);
+let polls = 0;
+async function pollOnce() {
+  try { await (await fetch('/api/poll?_=' + (++polls))).json(); } catch (_) {}
+  if (polls === 2) document.getElementById('status').textContent = 'ready';
+}
+pollOnce().then(() => setTimeout(pollOnce, 60));
+</script></body></html>"##
+
+// Broken twin: uncaught JS exception + 500 API error -> ALWAYS red (page_exception)!
+const V170_BROKEN_EXCEPTIONS_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Broken</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}</style></head>
+<body><main><h1>Broken App</h1></main>
+<script>
+fetch('/api/fail-500');
+setTimeout(() => { throw new Error('uncaught boom in app'); }, 20);
+</script></body></html>"##
+
+// App with a 300ms async settle phase after fast HTML navigation.
+const V170_TIMING_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Timing</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}</style></head>
+<body><main><h1>Timing</h1><div id="spin" class="spinner" style="width:24px;height:24px;background:#ccc"></div><p id="done" style="display:none">App Ready</p></main>
+<script>setTimeout(() => { document.getElementById('spin').remove(); document.getElementById('done').style.display = 'block'; }, 300);</script></body></html>"##
+
+fn v170_response(target: str) -> FixtureResp {
+    let path = url_path_only(target)
+    if path == "/control" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_CONTROL_HTML }
+    }
+    if path == "/candidate-clean" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_CANDIDATE_CLEAN_HTML }
+    }
+    if path == "/candidate-regressed" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_CANDIDATE_REGRESSED_HTML }
+    }
+    if path == "/clip" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_CLIP_HTML }
+    }
+    if path == "/clean" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_CLEAN_HTML }
+    }
+    if path == "/noisy-ok" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_NOISY_OK_HTML }
+    }
+    if path == "/broken-exc" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_BROKEN_EXCEPTIONS_HTML }
+    }
+    if path == "/timing" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_TIMING_HTML }
+    }
+    if path == "/favicon.ico" {
+        return FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "missing favicon" }
+    }
+    if path == "/api/poll" || path == "/api/cancel-me" {
+        return FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"ok\":true}" }
+    }
+    if path == "/api/fail-500" {
+        return FixtureResp { status: "500 Internal Server Error", content_type: "application/json", extra_headers: "", body: "{\"error\":\"boom\"}" }
+    }
+    FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" }
+}
+
+fn serve_v170_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let ready = match try { poll_readable(conn, 100u64)? } { .Ok(r) => r, .Err(_) => false }
+    if !ready || (try { std.sys.Net.recv(conn, mut rx)? }).is_err() || rx.is_empty() { return }
+    let target = parse_http_target(std.text.from_utf8_lossy(rx.view_of()))
+    if url_path_only(target) == "/api/cancel-me" {
+        std.time.sleep(std.time.millis(250i64))
+    }
+    send_http_response(conn, v170_response(target))
+}
+
+struct V170Lab {
+    w: W2cEnv,
+    dir: str,
+}
+
+fn with_v170_lab(
+    name: str,
+    part: u64,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let res = TortureCaseResult { name: name.clone(), passed: false, elapsed_ms: 0u64, detail: "lab setup failed" }
+    if try { make_isolated_profile_dir("bview-v170")? } is .Ok(dir) {
+        let state = std.path.join(dir, "state")
+        if try { std.sys.Process.self_path()? } is .Ok(bin) && try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(listener) {
+            let port: u16 = match try { std.sys.Net.local_port(listener)? } { .Ok(p) => p, .Err(_) => 0u16 }
+            let env_list: Vec<str> = []
+            for pair in std.sys.Env.vars() {
+                if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+            }
+            env_list.push("BVIEW_RUNS_DIR=${std.path.join(dir, "runs")}")
+            let lab = V170Lab {
+                w: W2cEnv { bin, state_dir: state.clone(), runs_dir: std.path.join(dir, "runs"), base_url: "http://127.0.0.1:${port}", env_list },
+                dir: dir.clone(),
+            }
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { serve_parallel(listener, stop, .V170) }
+                let (ok, detail) = if part == 47u64 {
+                    v170_compare_part(lab)
+                } else if part == 48u64 {
+                    v170_clipping_part(lab)
+                } else if part == 49u64 {
+                    v170_noise_part(lab)
+                } else if part == 50u64 {
+                    v170_timing_part(lab)
+                } else {
+                    v170_owner_part(lab)
+                }
+                res.passed = ok
+                res.detail = detail
+                let _ = stop_daemon(state)
+                stop.store(true, std.sync.Ordering.Release)
+                std.tasks.Task.join_ok(move srv)
+            }
+            std.sys.Net.close_quiet(move listener)
+        }
+        fs_remove_tree_quiet(dir)
+    }
+    res.elapsed_ms = t.elapsed_ms()
+    res
+}
+
+fn v170_verdict(parts: Vec<(str, bool)>, evidence: str) -> (bool, str) {
+    let bad: Vec<str> = Vec.new()
+    for (name, ok) in parts { if !ok { bad.push(name.clone()) } }
+    if bad.is_empty() { (true, "${parts.len()} parts OK") } else { (false, "failed: ${std.text.join(bad, ", ")} | ${str_slice_copy(evidence, 0u64, 700u64)}") }
+}
+
+fn v170_compare_part(lab: V170Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let w = lab.w.clone()
+    let ctrl_url = "${w.base_url}/control"
+    let cand_clean = "${w.base_url}/candidate-clean"
+    let cand_reg = "${w.base_url}/candidate-regressed"
+
+    // 1. Live --control-url via `compare`: candidate keeps pre-existing header clip, fixes low-contrast badge, keeps Checkout button -> MUST PASS (exit 0)!
+    let (clean_rc, clean_out) = w2c_cli(w, [
+        "compare", ctrl_url.clone(), cand_clean.clone(),
+        "--viewports", "desktop,iphone15", "--a11y",
+        "--assert-role", "button:Complete Order", "--scope", "#checkout",
+        "--settle-ms", "200",
+    ])
+    let clean_ok = false
+    if try { std.json.decode<CheckReport>(clean_out)? } is .Ok(rep) {
+        clean_ok = clean_rc == 0u8
+            && rep.ok
+            && rep.status == "pass"
+            && rep.per_viewport.len() == 2u64
+            && rep.per_viewport[0].new == 0u64
+            && rep.per_viewport[1].new == 0u64
+            && rep.per_viewport[1].pre_existing >= 1u64
+            && rep.assertions.len() >= 1u64 && rep.assertions[0].passed
+            && rep.comparison is .Some(cmp)
+                && cmp.verdict == "pass_no_new_regressions"
+                && cmp.new_count == 0u64
+                && cmp.pre_existing_count >= 1u64
+                && cmp.fixed_count >= 1u64
+    }
+
+    // 2. Save control JSON to disk and compare with `--control-file` on regressed candidate -> MUST FAIL (exit 1) with new_count >= 1 & failed role assertion!
+    let (_, ctrl_json) = w2c_cli(w, ["check", ctrl_url, "--viewports", "desktop,iphone15", "--a11y", "--full-bugs", "--settle-ms", "200"])
+    let ctrl_path = std.path.join(lab.dir, "control.json")
+    let wrote = (try { std.sys.write_text(ctrl_path, ctrl_json)? }).is_ok()
+    let (reg_rc, reg_out) = w2c_cli(w, [
+        "check", cand_reg, "--control-file", ctrl_path,
+        "--viewports", "desktop,iphone15", "--a11y",
+        "--assert-role", "button:Complete Order", "--scope", "#checkout",
+        "--settle-ms", "200",
+    ])
+    let reg_ok = false
+    if try { std.json.decode<CheckReport>(reg_out)? } is .Ok(rep) {
+        reg_ok = reg_rc == 1u8
+            && !rep.ok
+            && rep.status == "regression"
+            && rep.summary.assertion_failed >= 1u64
+            && rep.comparison is .Some(cmp)
+                && cmp.verdict == "new_regressions"
+                && cmp.new_count >= 1u64
+                && cmp.pre_existing_count >= 1u64
+    }
+
+    v170_verdict([
+        ("clean candidate passes with pre-existing header clip", clean_ok),
+        ("control file saved", wrote),
+        ("regressed candidate fails with new bugs + failed role assert", reg_ok),
+    ], "clean_rc=${clean_rc} ${clean_out} || reg_rc=${reg_rc} ${reg_out}")
+}
+
+fn check_47_v170_candidate_vs_control_and_role_assertions() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_candidate_vs_control_and_role_assertions", 47u64)
+}
+
+fn v170_clipping_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process } {
+    let w = lab.w.clone()
+    let (clip_rc, clip_out) = w2c_cli(w, ["check", "${w.base_url}/clip", "--viewports", "desktop", "--full-bugs", "--settle-ms", "200"])
+    let has_x = false
+    let has_y = false
+    let has_ov = false
+    if try { std.json.decode<CheckReport>(clip_out)? } is .Ok(rep) {
+        for b in rep.bugs {
+            if b.kind == "CLIPPED" && b.selector == "#clip-x" {
+                if b.clipping is .Some(c) {
+                    has_x = c.clipped_axis == "x" && c.scroll_width > c.client_width && c.bound_kind == "parent" && c.bound_selector == "#toolbar" && c.overflow_x_px > 0i64 && b.detail.contains("axis=x")
+                }
+            }
+            if b.kind == "CLIPPED" && b.selector == "#clip-y" {
+                if b.clipping is .Some(c) {
+                    has_y = c.clipped_axis == "y" && c.scroll_height > c.client_height && c.overflow_y_px > 0i64 && b.detail.contains("axis=y")
+                }
+            }
+            if b.kind == "HORIZONTAL_OVERFLOW" && b.selector == "#wide-ov" {
+                if b.clipping is .Some(c) {
+                    has_ov = c.clipped_axis == "x" && c.bound_kind == "viewport" && c.element_rect.right > c.bound_rect.right && c.overflow_x_px > 0i64
+                }
+            }
+        }
+    }
+    let (clean_rc, clean_out) = w2c_cli(w, ["check", "${w.base_url}/clean", "--viewports", "desktop", "--settle-ms", "200"])
+    let clean_ok = clean_rc == 0u8 && clean_out.contains("\"ok\":true") && !clean_out.contains("CLIPPED") && !clean_out.contains("HORIZONTAL_OVERFLOW")
+    v170_verdict([
+        ("clip page fails", clip_rc == 1u8),
+        ("horizontal clip has parent DOMRect + axis=x", has_x),
+        ("vertical clip has axis=y + scrollHeight > clientHeight", has_y),
+        ("horizontal overflow has viewport DOMRect", has_ov),
+        ("clean twin has 0 clipping/overflow", clean_ok),
+    ], "${clip_out} || ${clean_out}")
+}
+
+fn check_48_v170_domrect_clipping_explanations() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_domrect_clipping_explanations", 48u64)
+}
+
+fn v170_noise_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process } {
+    let w = lab.w.clone()
+    let (noisy_rc, noisy_out) = w2c_cli(w, ["check", "${w.base_url}/noisy-ok", "--viewports", "desktop", "--wait-text", "ready", "--settle-ms", "3000"])
+    let noisy_ok = false
+    if try { std.json.decode<CheckReport>(noisy_out)? } is .Ok(rep) {
+        let n = rep.noise
+        noisy_ok = noisy_rc == 0u8
+            && rep.ok
+            && n.favicon_missing >= 1u64
+            && n.console_warning >= 1u64
+            && n.polling_noise >= 1u64
+            && n.status_0_aborted >= 1u64
+            && n.page_exception == 0u64
+    }
+    let (broken_rc, broken_out) = w2c_cli(w, ["check", "${w.base_url}/broken-exc", "--viewports", "desktop", "--settle-ms", "400"])
+    let broken_ok = false
+    if try { std.json.decode<CheckReport>(broken_out)? } is .Ok(rep) {
+        broken_ok = broken_rc == 1u8
+            && !rep.ok
+            && rep.noise.page_exception >= 2u64
+            && rep.summary.js_exception >= 1u64
+            && rep.summary.http_error >= 1u64
+    }
+    v170_verdict([
+        ("benign noise buckets pass without false reds", noisy_ok),
+        ("true JS exception + 500 API error stay red in page_exception", broken_ok),
+    ], "noisy=${noisy_rc} ${noisy_out} || broken=${broken_rc} ${broken_out}")
+}
+
+fn check_49_v170_noise_classification_buckets() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_noise_classification_buckets", 49u64)
+}
+
+fn v170_timing_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process } {
+    let w = lab.w.clone()
+    let url = "${w.base_url}/timing"
+    // Cold start (no daemon running yet in this fresh state_dir!)
+    let (cold_rc, cold_out) = w2c_cli(w, ["check", url.clone(), "--viewports", "desktop", "--settle-ms", "2000"])
+    let cold_ok = false
+    if try { std.json.decode<CheckReport>(cold_out)? } is .Ok(rep) {
+        cold_ok = cold_rc == 0u8
+            && rep.ok
+            && rep.browser_startup_ms > 0u64
+            && rep.app_ready_ms >= rep.navigation_ms
+            && rep.app_ready_ms >= 250u64
+    }
+    // Warm reuse (daemon already running) -> browser_startup_ms MUST be 0!
+    let (warm_rc, warm_out) = w2c_cli(w, ["check", url, "--viewports", "desktop", "--settle-ms", "2000"])
+    let warm_ok = false
+    if try { std.json.decode<CheckReport>(warm_out)? } is .Ok(rep) {
+        warm_ok = warm_rc == 0u8
+            && rep.ok
+            && rep.browser_startup_ms == 0u64
+            && rep.app_ready_ms >= rep.navigation_ms
+            && rep.app_ready_ms >= 250u64
+    }
+    v170_verdict([
+        ("cold run splits browser_startup_ms > 0 from navigation_ms and app_ready_ms", cold_ok),
+        ("warm run reports browser_startup_ms == 0", warm_ok),
+    ], "cold=${cold_out} || warm=${warm_out}")
+}
+
+fn check_50_v170_split_startup_navigation_app_ready_timing() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_split_startup_navigation_app_ready_timing", 50u64)
+}
+
+fn v170_owner_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process } {
+    let w = lab.w.clone()
+    let url = "${w.base_url}/clean"
+    let (oa_rc, oa_out) = w2c_cli(w, ["open", url.clone(), "--session-owner", "agent-a", "--settle-ms", "200"])
+    let (ob_rc, ob_out) = w2c_cli(w, ["open", url.clone(), "--session-owner", "agent-b", "--settle-ms", "200"])
+    let sid_a = json_get_str_field(oa_out, "session_id") ?? ""
+    let sid_b = json_get_str_field(ob_out, "session_id") ?? ""
+    let distinct = !sid_a.is_empty() && !sid_b.is_empty() && sid_a != sid_b && oa_out.contains("\"owner\":\"agent-a\"") && ob_out.contains("\"owner\":\"agent-b\"")
+
+    // Safe reuse for agent-a, and cross-owner refusal when agent-b tries to touch agent-a's session!
+    let (reuse_rc, reuse_out) = w2c_cli(w, ["eval", "document.title", "--session-owner", "agent-a"])
+    let (hijack_rc, hijack_out) = w2c_cli(w, ["eval", "document.title", "--session", sid_a.clone(), "--session-owner", "agent-b"])
+    let (_, list_a) = w2c_cli(w, ["sessions", "--session-owner", "agent-a"])
+
+    // Selective cleanup for agent-a: reaps ONLY agent-a's session, leaves daemon + agent-b alive!
+    let (clean_a_rc, clean_a_out) = w2c_cli(w, ["doctor", "--cleanup", "--session-owner", "agent-a"])
+    let clean_a_ok = false
+    if try { std.json.decode<DoctorReport>(clean_a_out)? } is .Ok(da) {
+        clean_a_ok = clean_a_rc == 0u8
+            && da.session_owner == "agent-a"
+            && da.cleaned_sessions == 1u64
+            && da.remaining_sessions == 1u64
+            && da.daemon_running
+    }
+    let (b_alive_rc, b_alive_out) = w2c_cli(w, ["eval", "document.title", "--session-owner", "agent-b"])
+    let (a_gone_rc, a_gone_out) = w2c_cli(w, ["eval", "document.title", "--session", sid_a.clone(), "--session-owner", "agent-a"])
+
+    // Selective cleanup for agent-b: reaps last session AND cleanly shuts down idle daemon (0 Chrome processes)!
+    let (clean_b_rc, clean_b_out) = w2c_cli(w, ["doctor", "--cleanup", "--session-owner", "agent-b"])
+    let clean_b_ok = false
+    if try { std.json.decode<DoctorReport>(clean_b_out)? } is .Ok(db) {
+        clean_b_ok = clean_b_rc == 0u8
+            && db.session_owner == "agent-b"
+            && db.cleaned_sessions == 1u64
+            && db.remaining_sessions == 0u64
+            && !db.daemon_running
+            && db.chrome_process_count == 0u64
+    }
+
+    v170_verdict([
+        ("two owners get distinct owned sessions", oa_rc == 0u8 && ob_rc == 0u8 && distinct),
+        ("owner safely reuses own session", reuse_rc == 0u8 && reuse_out.contains("Clean")),
+        ("cross-owner access refused", hijack_rc == 1u8 && hijack_out.contains("session_owner_mismatch")),
+        ("sessions filter by owner", list_a.contains(sid_a) && !list_a.contains(sid_b)),
+        ("cleanup agent-a leaves agent-b + daemon alive", clean_a_ok && b_alive_rc == 0u8 && b_alive_out.contains("Clean") && a_gone_rc == 1u8 && a_gone_out.contains("session_lost")),
+        ("cleanup agent-b reaps last session and stops daemon with 0 chrome", clean_b_ok),
+    ], "oa=${oa_out} ob=${ob_out} hijack=${hijack_out} clean_a=${clean_a_out} clean_b=${clean_b_out}")
+}
+
+fn check_51_v170_session_owner_reuse_and_selective_cleanup() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_session_owner_reuse_and_selective_cleanup", 51u64)
+}

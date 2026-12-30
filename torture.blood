@@ -3849,7 +3849,7 @@ fn serve_timings_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std
 }
 
 @derive(Copy)
-enum ParallelApp { Timings, LiveQa }
+enum ParallelApp { Timings, LiveQa, V170 }
 
 // Answer up to six connections at the same time. A serial server would make one request wait
 // behind a slow one, and the browser would rightly report the waiting request as slow too.
@@ -3869,6 +3869,7 @@ fn serve_parallel(
                 match app {
                     .Timings => serve_timings_request(conn),
                     .LiveQa => serve_v160_request(conn),
+                    .V170 => serve_v170_request(conn),
                 }
                 std.sys.Net.close_quiet(move conn)
             }
@@ -6383,7 +6384,7 @@ fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.
 }
 
 // `--only 1,5,41` runs those checks. An empty selection means the full suite.
-pub const TORTURE_TOTAL: u64 = 46u64
+pub const TORTURE_TOTAL: u64 = 51u64
 
 pub fn parse_torture_selection(csv: str) -> Vec<u64> fails { BviewError } {
     let out: Vec<u64> = Vec.new()
@@ -6488,6 +6489,11 @@ pub fn run_torture_suite(only: Vec<u64>) -> TortureReport needs { std.sys.Env, s
         if torture_wants(only, 44u64) { cases.push(check_44_v160_network_filters()) }
         if torture_wants(only, 45u64) { cases.push(check_45_v160_race_scenarios()) }
         if torture_wants(only, 46u64) { cases.push(check_46_v160_evidence_card()) }
+        if torture_wants(only, 47u64) { cases.push(check_47_v170_candidate_vs_control_and_role_assertions()) }
+        if torture_wants(only, 48u64) { cases.push(check_48_v170_domrect_clipping_explanations()) }
+        if torture_wants(only, 49u64) { cases.push(check_49_v170_noise_classification_buckets()) }
+        if torture_wants(only, 50u64) { cases.push(check_50_v170_split_startup_navigation_app_ready_timing()) }
+        if torture_wants(only, 51u64) { cases.push(check_51_v170_session_owner_reuse_and_selective_cleanup()) }
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)

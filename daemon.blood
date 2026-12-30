@@ -233,18 +233,128 @@ fn resolve_check_paths(req: DaemonRequest) -> CheckPaths needs { std.sys.Env, st
     CheckPaths { annotate: annot, html }
 }
 
-// Shared last step of every check: timings, visual verdict, HTML report, compaction, encoding
+fn sanitize_owner_session_id(owner: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(owner.len() + 8u64)
+    out.push_str("owner-")
+    let n = owner.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < 48u64 {
+        let b = owner.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(45u8)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn enforce_session_owner(mut sess: BrowserSession, req_owner: str, allow_claim: bool) fails { BviewError } {
+    let want = req_owner.trim()
+    if want.is_empty() {
+        return
+    }
+    if sess.owner.is_empty() {
+        if allow_claim {
+            sess.owner = want
+        }
+        return
+    }
+    if sess.owner != want {
+        fail berr(
+            "session_owner_mismatch",
+            "session '${sess.session_id}' is owned by '${sess.owner}', not '${want}'",
+        )
+    }
+}
+
+fn apply_control_comparison(
+    ws_url: str,
+    req: DaemonRequest,
+    timeout: u64,
+    vps: Vec<ViewportSpec>,
+    mut rep: CheckReport,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { BviewError } {
+    let c_url = req.control_url.trim()
+    let c_file = req.control_file.trim()
+    if c_url.is_empty() && c_file.is_empty() {
+        return
+    }
+    if !c_url.is_empty() && !c_file.is_empty() {
+        fail berr("invalid_args", "cannot combine --control-url and --control-file")
+    }
+    if !c_file.is_empty() {
+        let ctrl = load_control_report_from_file(c_file)?
+        compare_candidate_vs_control(mut rep, ctrl, c_file)
+        return
+    }
+    let _ = parse_http_url(c_url)?
+    let eff_vps: Vec<ViewportSpec> = if !vps.is_empty() {
+        vps.clone()
+    } else if !rep.viewports.is_empty() {
+        let parsed: Vec<ViewportSpec> = Vec.new()
+        for vn in rep.viewports {
+            parsed.push(parse_viewport(vn)?)
+        }
+        parsed
+    } else {
+        [viewport_desktop()]
+    }
+    let ctrl = run_check_multi_viewport_opts(
+        ws_url,
+        c_url,
+        eff_vps,
+        MultiCheckOpts {
+            timeout_ms: timeout,
+            settle_ms: req.settle_ms,
+            warn_ms: req.warn_ms,
+            full_page: req.full_page,
+            detect_placeholders: req.detect_placeholders,
+            flag_ellipsis: req.flag_ellipsis,
+            a11y: req.a11y,
+            steps_json: req.steps_json.clone(),
+            ready: ready_rules_or_default(req.ready),
+            assert_roles: req.assert_roles.clone(),
+            assert_selectors: req.assert_selectors.clone(),
+            scope_selector: req.scope_selector.clone(),
+        },
+    )?
+    compare_candidate_vs_control(mut rep, ctrl, c_url)
+}
+
+// Shared last step of every check: timings, control diff, visual verdict, HTML report, compaction, encoding
 fn finish_check(
     mut client: CdpClient,
+    ws_url: str,
+    timeout: u64,
+    vps: Vec<ViewportSpec>,
     req: DaemonRequest,
     vis: VisualOpts,
     html_path: str,
     move rep: CheckReport,
     load_samples: Vec<u64>,
     ready_samples: Vec<u64>,
-) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let startup_ms = req.browser_startup_ms ?? 0u64
+    rep.browser_startup_ms = startup_ms
+    let vi: u64 = 0u64
+    while vi < rep.viewport_results.len() {
+        let vr = rep.viewport_results[vi].clone()
+        vr.browser_startup_ms = startup_ms
+        rep.viewport_results[vi] = move vr
+        vi = vi + 1u64
+    }
     if load_samples.len() > 1u64 {
         rep.run_timings = .Some(compute_run_timing_stats(load_samples, ready_samples))
+    }
+    if try { apply_control_comparison(ws_url, req, timeout, vps, mut rep)? } is .Err(e) {
+        return daemon_err(e.code, e.message)
     }
     if vis.enabled() {
         let v = finalize_visual(mut client, vis, rep.visual_items, rep.status, rep.unique_bug_count)
@@ -296,6 +406,9 @@ fn check_stateless(
                     steps_json: req.steps_json.clone(),
                     ready: ready_rules_or_default(req.ready),
                     visual: if is_last { vis.clone() } else { VisualOpts {} },
+                    assert_roles: req.assert_roles.clone(),
+                    assert_selectors: req.assert_selectors.clone(),
+                    scope_selector: req.scope_selector.clone(),
                 },
             )?
         }
@@ -314,19 +427,20 @@ fn check_stateless(
     if !why.is_empty() {
         return stateless_failure(berr("AUTH_REDIRECT", why), rep.url)
     }
-    finish_check(mut client, req, vis, paths.html, move rep, load_samples, ready_samples)
+    finish_check(mut client, ws_url, timeout, vps, req, vis, paths.html, move rep, load_samples, ready_samples)
 }
 
 // Cases B and C: check one session (existing, or created for this URL) on one or more viewports
 fn check_on_session(
     req: DaemonRequest,
+    ws_url: str,
     timeout: u64,
     vps: Vec<ViewportSpec>,
     vis: VisualOpts,
     paths: CheckPaths,
     mut client: CdpClient,
     mut sess: BrowserSession,
-) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let load_samples: Vec<u64> = Vec.new()
     let ready_samples: Vec<u64> = Vec.new()
     let requested = if req.url.is_empty() { sess.last_seen_url.clone() } else { req.url.clone() }
@@ -379,6 +493,9 @@ fn check_on_session(
                     a11y: req.a11y,
                     steps_json: "",
                     visual: vis.clone(),
+                    assert_roles: req.assert_roles.clone(),
+                    assert_selectors: req.assert_selectors.clone(),
+                    scope_selector: req.scope_selector.clone(),
                 },
             )?
         }
@@ -397,6 +514,9 @@ fn check_on_session(
                     flag_ellipsis: req.flag_ellipsis,
                     a11y: req.a11y,
                     visual: vis.clone(),
+                    assert_roles: req.assert_roles.clone(),
+                    assert_selectors: req.assert_selectors.clone(),
+                    scope_selector: req.scope_selector.clone(),
                 },
             )?
         }
@@ -408,7 +528,7 @@ fn check_on_session(
             if !late.is_empty() {
                 return session_failure(mut client, mut sess, page_target, berr("AUTH_REDIRECT", late))
             }
-            finish_check(mut client, req, vis, paths.html, move rep, load_samples, ready_samples)
+            finish_check(mut client, ws_url, timeout, vps, req, vis, paths.html, move rep, load_samples, ready_samples)
         },
         .Err(e) => session_failure(mut client, mut sess, page_target, e),
     }
@@ -444,12 +564,16 @@ fn handle_check_request(
         }
     }
     let paths = resolve_check_paths(req)
-    if req.session_id.is_empty() && !req.url.is_empty() && !vps.is_empty() {
+    if req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && !vps.is_empty() {
         return check_stateless(req, st.ws_url, timeout, vps, vis, paths, mut client)
     }
     let sid = if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
     let vp_str = if vps.is_empty() { req.viewport.clone() } else { "" }
-    let sess_res = if !req.session_id.is_empty() || req.url.is_empty() {
+    let sess_res = if !req.session_id.is_empty() && req.url.is_empty() {
+        try { require_existing_session(mut client, mut sessions, sid, vp_str)? }
+    } else if !req.session_id.is_empty() && req.session_owner.trim().is_empty() {
+        try { require_existing_session(mut client, mut sessions, sid, vp_str)? }
+    } else if req.url.is_empty() {
         try { require_existing_session(mut client, mut sessions, sid, vp_str)? }
     } else {
         try { get_or_create_session(mut client, mut sessions, sid, vp_str)? }
@@ -458,8 +582,12 @@ fn handle_check_request(
         .Ok(s) => move s,
         .Err(e) => return daemon_err(e.code, e.message),
     }
+    if try { enforce_session_owner(mut sess, req.session_owner, !req.url.is_empty())? } is .Err(e) {
+        sessions.insert(sess.session_id.clone(), move sess)
+        return daemon_err(e.code, e.message)
+    }
     apply_ready_rules(mut sess, req.ready)
-    let out = check_on_session(req, timeout, vps, vis, paths, mut client, mut sess)
+    let out = check_on_session(req, st.ws_url, timeout, vps, vis, paths, mut client, mut sess)
     sessions.insert(sess.session_id.clone(), move sess)
     out
 }
@@ -735,6 +863,10 @@ fn handle_login_request(
         .Ok(s) => move s,
         .Err(e) => return daemon_err(e.code, e.message),
     }
+    if try { enforce_session_owner(mut sess, req.session_owner, !req.url.trim().is_empty())? } is .Err(e) {
+        sessions.insert(sess.session_id.clone(), move sess)
+        return daemon_err(e.code, e.message)
+    }
     let out = match try { session_blind_login_opts(mut client, mut sess, req.grant, req.config_path, req.expect_selector)? } {
         .Ok(rep) => daemon_ok(std.json.encode(rep)),
         .Err(e) => daemon_err(e.code, e.message),
@@ -765,8 +897,10 @@ fn handle_session_request(
         .Ok(s) => move s,
         .Err(e) => return daemon_err(e.code, e.message),
     }
-
-    // `@e12` is not valid CSS, so a selector in that form is always a ref
+    if try { enforce_session_owner(mut sess, req.session_owner, false)? } is .Err(e) {
+        sessions.insert(sess.session_id.clone(), move sess)
+        return daemon_err(e.code, e.message)
+    }
     let at_ref: Option<u64> = if req.selector.trim().starts_with("@e") { parse_ref_id_str(req.selector) } else { .None }
     let act_opts = ClickOpts {
         selector: req.selector.clone(),
@@ -836,13 +970,14 @@ fn handle_session_request(
         if drain_res is .Err(e) {
             daemon_err(e.code, e.message)
         } else {
-            let entries = client.get_console(sess.cdp_session_id)
+            let entries = annotate_console_entries(client.get_console(sess.cdp_session_id))
             daemon_ok(std.json.encode(entries))
         }
     } else if cmd == "network" {
         let picked = try {
             client.drain_events(40u64)?
-            select_network_entries(client.get_network(sess.cdp_session_id), req.all_network, req.net ?? NetFilter {}, wall_now_ms())?
+            let raw_net = annotate_network_entries(client.get_network(sess.cdp_session_id))
+            select_network_entries(raw_net, req.all_network, req.net ?? NetFilter {}, wall_now_ms())?
         }
         match move picked {
             .Ok(entries) => daemon_ok(std.json.encode(entries)),
@@ -981,6 +1116,10 @@ fn handle_daemon_request(
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
+        if try { enforce_session_owner(mut sess, req.session_owner, cmd == "open")? } is .Err(e) {
+            sessions.insert(sess.session_id.clone(), move sess)
+            return (daemon_err(e.code, e.message), false)
+        }
         if req.read_only {
             sess.read_only = true
         }
@@ -1013,6 +1152,10 @@ fn handle_daemon_request(
                     last_used_ms: sess.last_used_ms,
                     blind_locked: sess.blind_locked,
                     read_only: sess.read_only,
+                    owner: sess.owner.clone(),
+                    browser_startup_ms: req.browser_startup_ms ?? 0u64,
+                    navigation_ms: sess.last_page_load_ms,
+                    app_ready_ms: sess.last_content_ready_ms,
                 }
                 daemon_ok(std.json.encode(info))
             },
@@ -1023,8 +1166,8 @@ fn handle_daemon_request(
     }
 
     if cmd == "map" {
-        // If session_id is explicitly provided (or no URL is given), require an existing live session!
-        let sess_res = if !req.session_id.is_empty() || req.url.is_empty() {
+        // If session_id is explicitly provided (without session_owner auto-creation) or no URL is given, require an existing live session!
+        let sess_res = if (!req.session_id.is_empty() && req.session_owner.trim().is_empty()) || req.url.is_empty() {
             try { require_existing_session(mut client, mut sessions, sid, req.viewport)? }
         } else {
             try { get_or_create_session(mut client, mut sessions, sid, req.viewport)? }
@@ -1032,6 +1175,10 @@ fn handle_daemon_request(
         let sess = match move sess_res {
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
+        }
+        if try { enforce_session_owner(mut sess, req.session_owner, !req.url.is_empty())? } is .Err(e) {
+            sessions.insert(sess.session_id.clone(), move sess)
+            return (daemon_err(e.code, e.message), false)
         }
         apply_ready_rules(mut sess, req.ready)
         let navigated = false
@@ -1181,6 +1328,9 @@ fn live_session_info(ls: LiveSession) -> SessionInfo needs { std.sys.Clock } {
         last_used_ms: ls.sess.last_used_ms,
         blind_locked: ls.sess.blind_locked,
         read_only: ls.sess.read_only,
+        owner: ls.sess.owner.clone(),
+        navigation_ms: ls.sess.last_page_load_ms,
+        app_ready_ms: ls.sess.last_content_ready_ms,
     }
 }
 
@@ -1288,7 +1438,7 @@ fn req_can_create_session(req: DaemonRequest) -> bool {
     let cmd = req.cmd
     if cmd == "open" { return true }
     if cmd == "nav" { return req.session_id.is_empty() }
-    if cmd == "map" || cmd == "check" { return req.session_id.is_empty() && !req.url.is_empty() }
+    if cmd == "map" || cmd == "check" { return (req.session_id.is_empty() || !req.session_owner.trim().is_empty()) && !req.url.is_empty() }
     if cmd == "login" { return !req.url.trim().is_empty() }
     false
 }
@@ -1296,13 +1446,13 @@ fn req_can_create_session(req: DaemonRequest) -> bool {
 fn req_is_stateless_pooled(req: DaemonRequest) -> bool {
     let cmd = req.cmd
     if cmd == "check" {
-        return req.session_id.is_empty() && !req.url.is_empty() && !req.viewports.is_empty()
+        return req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && !req.viewports.is_empty()
     }
     if cmd == "report" {
-        return req.session_id.is_empty() && !req.url.is_empty()
+        return req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty()
     }
     if cmd == "audit" || cmd == "scenario" {
-        return req.session_id.is_empty()
+        return req.session_id.is_empty() && req.session_owner.trim().is_empty()
     }
     if cmd == "discover" {
         return req.session_id.is_empty()
@@ -1339,7 +1489,27 @@ fn resolve_target_session_id(
         }
         return req.auth_clone.trim()
     }
-    if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
+    if !req.session_id.is_empty() {
+        return req.session_id.clone()
+    }
+    let owner = req.session_owner.trim()
+    if !owner.is_empty() {
+        let existing = pool.with { mut p =>
+            let found = ""
+            for ls in p.idle {
+                if ls.sess.owner == owner {
+                    found = ls.sid.clone()
+                    break
+                }
+            }
+            found
+        }
+        if !existing.is_empty() {
+            return existing
+        }
+        return sanitize_owner_session_id(owner)
+    }
+    "default"
 }
 
 fn handle_auth_clone_pooled(
@@ -1608,19 +1778,65 @@ fn handle_pooled_request(
         return daemon_ok(std.json.encode(info))
     }
     if cmd == "sessions" {
+        let filter_owner = req.session_owner.trim()
         let list: Vec<SessionInfo> = pool.with { mut p =>
             let out: Vec<SessionInfo> = Vec.new()
             for ls in p.idle {
-                out.push(live_session_info(ls))
+                if filter_owner.is_empty() || ls.sess.owner == filter_owner {
+                    out.push(live_session_info(ls))
+                }
             }
             for k in p.in_use.keys_view() {
                 if p.in_use.get_view(k) is .Some(m) {
-                    out.push(m.info.clone())
+                    if filter_owner.is_empty() || m.info.owner == filter_owner {
+                        out.push(m.info.clone())
+                    }
                 }
             }
             out
         }
         return daemon_ok(std.json.encode(list))
+    }
+    if cmd == "cleanup-owner" || (cmd == "close" && req.session_id.trim().is_empty() && !req.session_owner.trim().is_empty()) {
+        let owner = req.session_owner.trim()
+        if owner.is_empty() {
+            return daemon_err("invalid_args", "${cmd} requires non-empty session_owner")
+        }
+        let (reaped, remaining, busy_owner): (Vec<LiveSession>, u64, bool) = pool.with { mut p =>
+            let to_close: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+            let kept: Vec<LiveSession> = Vec.new_linear<LiveSession>()
+            while !p.idle.is_empty() {
+                if try { p.idle.pop_linear()? } is .Ok(ls) {
+                    if ls.sess.owner == owner {
+                        to_close.push_linear(move ls)
+                    } else {
+                        kept.push_linear(move ls)
+                    }
+                }
+            }
+            for k in move kept {
+                p.idle.push_linear(move k)
+            }
+            let has_busy_mine = for k in p.in_use.keys_view() {
+                if p.in_use.get_view(k) is .Some(m) && m.info.owner == owner {
+                    break true
+                }
+            } else {
+                false
+            }
+            let rem = p.idle.len() + p.in_use.len()
+            (move to_close, rem, has_busy_mine)
+        }
+        let cleaned_n = reaped.len()
+        for ls in move reaped {
+            close_live_session(move ls)
+        }
+        return daemon_ok(std.json.encode(OwnerCleanupResult {
+            session_owner: owner,
+            cleaned_sessions: cleaned_n,
+            remaining_sessions: remaining,
+            skipped_busy: busy_owner,
+        }))
     }
     if cmd == "audit-status" {
         return match try { read_audit_job_status(req.job_id)? } {
@@ -1695,6 +1911,8 @@ fn handle_pooled_request(
     let eff_req = req
     if eff_req.cmd == "login" && eff_req.session_id.trim().is_empty() && !eff_req.url.trim().is_empty() {
         eff_req.session_id = eff_sid.clone()
+    } else if eff_req.session_id.is_empty() && !eff_req.session_owner.trim().is_empty() {
+        eff_req.session_id = eff_sid.clone()
     }
     let now = now_ms()
     let (busy_hit, ls_opt, busy_file_opt): (Option<ActiveSessionMeta>, Option<LiveSession>, Option<DaemonBusyState>) = pool.with { mut p =>
@@ -1702,7 +1920,7 @@ fn handle_pooled_request(
             return (.Some(move m), .None, .None)
         }
         let popped = pop_idle_session(mut p.idle, eff_sid)
-        let info = SessionInfo { session_id: eff_sid.clone(), target_id: "", context_id: "", url: "", viewport: "", console_count: 0u64, network_count: 0u64, last_used_ms: now }
+        let info = SessionInfo { session_id: eff_sid.clone(), target_id: "", context_id: "", url: "", viewport: "", console_count: 0u64, network_count: 0u64, last_used_ms: now, owner: eff_req.session_owner.trim() }
         if popped is .Some(ls) {
             info = live_session_info(ls)
         }
@@ -1728,8 +1946,13 @@ fn handle_pooled_request(
     let (resp, returned_opt): (DaemonResponse, Option<LiveSession>) = if cmd == "close" {
         match move ls_opt {
             .Some(ls) => {
-                close_live_session(move ls)
-                (daemon_ok("{\"closed\":true,\"session_id\":${json_quote(eff_sid)}}"), .None)
+                let want_owner = eff_req.session_owner.trim()
+                if !want_owner.is_empty() && !ls.sess.owner.is_empty() && ls.sess.owner != want_owner {
+                    (daemon_err("session_owner_mismatch", "session '${eff_sid}' is owned by '${ls.sess.owner}', not '${want_owner}'"), .Some(move ls))
+                } else {
+                    close_live_session(move ls)
+                    (daemon_ok("{\"closed\":true,\"session_id\":${json_quote(eff_sid)}}"), .None)
+                }
             },
             .None => (daemon_ok("{\"closed\":false,\"session_id\":${json_quote(eff_sid)}}"), .None),
         }

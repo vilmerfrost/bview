@@ -1,0 +1,251 @@
+namespace bview
+
+// Pure-Blood Network & Console Noise Classification (F80)
+// Separates benign noise (aborted status-0, polling chatter, missing favicon, console warnings)
+// from real red failures (uncaught JS exceptions, 5xx API errors, console errors, real 4xx/offline).
+
+pub fn is_favicon_url(url: str) -> bool {
+    let p = ascii_lower(url_path_only(url))
+    p == "/favicon.ico"
+        || p.ends_with("/favicon.ico")
+        || p == "/favicon.png"
+        || p.ends_with("/favicon.png")
+        || p == "/favicon.svg"
+        || p.ends_with("/favicon.svg")
+        || p.ends_with("/apple-touch-icon.png")
+        || p.ends_with("/apple-touch-icon-precomposed.png")
+}
+
+pub fn is_abort_error_text(err_text: str) -> bool {
+    let low = ascii_lower(err_text.trim())
+    if low.is_empty() {
+        return false
+    }
+    low.contains("err_aborted")
+        || low.contains("ns_binding_aborted")
+        || low.contains("aborterror")
+        || low == "canceled"
+        || low == "cancelled"
+        || low == "aborted"
+        || low.contains("request aborted")
+        || low.contains("user aborted")
+}
+
+pub fn is_polling_url_hint(url: str) -> bool {
+    let p = ascii_lower(url_path_only(url))
+    p.contains("/poll")
+        || p.contains("/heartbeat")
+        || p.contains("/ping")
+        || p.contains("/keepalive")
+        || p.contains("/healthz")
+        || p.contains("/livez")
+}
+
+pub fn is_aborted_console_msg(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("net::err_aborted")
+        || (low.contains("aborterror") && (low.contains("aborted") || low.contains("signal")))
+}
+
+pub fn is_favicon_console_msg(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("favicon.ico") && (low.contains("404") || low.contains("failed to load resource"))
+}
+
+// Classify one network entry into a noise bucket, or "" when it is ordinary traffic / a regular non-5xx bug.
+pub fn classify_network_noise_bucket(net: NetworkEntry) -> str {
+    // True 5xx API errors are ALWAYS page_exception (red!) — even on polling routes.
+    if !net.ok && net.status >= 500i64 {
+        return "page_exception"
+    }
+    // Missing favicon 404 is benign noise, never a red PR failure.
+    if !net.ok && net.status == 404i64 && is_favicon_url(net.url) {
+        return "favicon_missing"
+    }
+    // Repeated polling requests (or aborted polling requests) belong in polling_noise.
+    if net.is_poll {
+        if net.ok || net.aborted || net.status == 0i64 || is_abort_error_text(net.error_text) {
+            return "polling_noise"
+        }
+    }
+    // Status-0 aborted / canceled requests (navigation cancel, AbortController, etc.).
+    if net.aborted || (!net.ok && net.status == 0i64 && is_abort_error_text(net.error_text)) {
+        if is_polling_url_hint(net.url) {
+            return "polling_noise"
+        }
+        return "status_0_aborted"
+    }
+    ""
+}
+
+// Classify one console entry into a noise bucket, or "" for info/log/regular console.error.
+pub fn classify_console_noise_bucket(c: ConsoleEntry) -> str {
+    if c.is_exception {
+        return "page_exception"
+    }
+    let lvl = ascii_lower(c.level.trim())
+    if lvl == "warning" || lvl == "warn" {
+        return "console_warning"
+    }
+    if lvl == "error" {
+        if is_favicon_console_msg(c.text) {
+            return "favicon_missing"
+        }
+        if is_aborted_console_msg(c.text) {
+            return "status_0_aborted"
+        }
+    }
+    ""
+}
+
+// True when a noise bucket suppresses turning this entry into a red Bug.
+pub fn is_benign_noise_bucket(bucket: str) -> bool {
+    bucket == "status_0_aborted"
+        || bucket == "polling_noise"
+        || bucket == "favicon_missing"
+        || bucket == "console_warning"
+}
+
+fn push_noise_sample(mut sum: NoiseSummary, move item: NoiseItem) {
+    if sum.samples.len() < 24u64 {
+        sum.samples.push(move item)
+    }
+}
+
+fn bump_noise_bucket(mut sum: NoiseSummary, move item: NoiseItem) {
+    let bucket = item.bucket.clone()
+    if bucket == "status_0_aborted" {
+        sum.status_0_aborted = sum.status_0_aborted + 1u64
+    } else if bucket == "polling_noise" {
+        sum.polling_noise = sum.polling_noise + 1u64
+    } else if bucket == "favicon_missing" {
+        sum.favicon_missing = sum.favicon_missing + 1u64
+    } else if bucket == "console_warning" {
+        sum.console_warning = sum.console_warning + 1u64
+    } else if bucket == "page_exception" {
+        sum.page_exception = sum.page_exception + 1u64
+    } else {
+        return
+    }
+    push_noise_sample(mut sum, move item)
+}
+
+pub fn classify_noise_summary(
+    console_logs: Vec<ConsoleEntry>,
+    network_logs: Vec<NetworkEntry>,
+    aborted_logs: Vec<NetworkEntry>,
+) -> NoiseSummary {
+    let sum = NoiseSummary {}
+    for c in console_logs {
+        let bk = classify_console_noise_bucket(c)
+        if !bk.is_empty() {
+            bump_noise_bucket(mut sum, NoiseItem {
+                bucket: bk,
+                source: "console",
+                detail: truncate_label_48(redact_text(c.text)),
+                url: clean_network_url(c.url),
+                status: 0i64,
+            })
+        }
+    }
+    for net in network_logs {
+        let bk = classify_network_noise_bucket(net)
+        if !bk.is_empty() {
+            let det = if net.status > 0i64 {
+                "${net.method} ${net.status} ${redact_text(net.error_text)}"
+            } else {
+                "${net.method} ${redact_text(net.error_text)}"
+            }
+            bump_noise_bucket(mut sum, NoiseItem {
+                bucket: bk,
+                source: "network",
+                detail: truncate_label_48(det),
+                url: clean_network_url(net.url),
+                status: net.status,
+            })
+        }
+    }
+    for ab in aborted_logs {
+        let bk = classify_network_noise_bucket(ab)
+        let eff = if bk.is_empty() { "status_0_aborted" } else { bk }
+        let det = "${ab.method} ${redact_text(ab.error_text)}"
+        bump_noise_bucket(mut sum, NoiseItem {
+            bucket: eff,
+            source: "network",
+            detail: truncate_label_48(det),
+            url: clean_network_url(ab.url),
+            status: ab.status,
+        })
+    }
+    sum
+}
+
+pub fn merge_noise_summaries(a: NoiseSummary, b: NoiseSummary) -> NoiseSummary {
+    let out = NoiseSummary {
+        status_0_aborted: a.status_0_aborted + b.status_0_aborted,
+        polling_noise: a.polling_noise + b.polling_noise,
+        favicon_missing: a.favicon_missing + b.favicon_missing,
+        console_warning: a.console_warning + b.console_warning,
+        page_exception: a.page_exception + b.page_exception,
+        samples: a.samples.clone(),
+    }
+    for s in b.samples {
+        if out.samples.len() >= 24u64 {
+            break
+        }
+        out.samples.push(s.clone())
+    }
+    out
+}
+
+pub fn annotate_console_entries(entries: Vec<ConsoleEntry>) -> Vec<ConsoleEntry> {
+    let out: Vec<ConsoleEntry> = Vec.new()
+    for e in entries {
+        let item = e.clone()
+        item.noise_bucket = classify_console_noise_bucket(item)
+        out.push(move item)
+    }
+    out
+}
+
+pub fn annotate_network_entries(entries: Vec<NetworkEntry>) -> Vec<NetworkEntry> {
+    let out: Vec<NetworkEntry> = Vec.new()
+    for e in entries {
+        let item = e.clone()
+        item.noise_bucket = classify_network_noise_bucket(item)
+        out.push(move item)
+    }
+    out
+}
+
+pub fn noise_summary_total_benign(n: NoiseSummary) -> u64 {
+    n.status_0_aborted + n.polling_noise + n.favicon_missing + n.console_warning
+}
+
+test "noise classification separates all five buckets and keeps page_exception red" {
+    let console: Vec<ConsoleEntry> = [
+        ConsoleEntry { level: "warning", text: "Vue hydration mismatch hint", url: "app.js", line: 12i64, is_exception: false },
+        ConsoleEntry { level: "error", text: "TypeError: Cannot read properties of undefined", url: "app.js", line: 44i64, is_exception: true },
+        ConsoleEntry { level: "error", text: "Failed to load resource: net::ERR_ABORTED", url: "http://127.0.0.1/api/nav", line: 0i64, is_exception: false },
+    ]
+    let net: Vec<NetworkEntry> = [
+        NetworkEntry { url: "http://127.0.0.1/favicon.ico", method: "GET", status: 404i64, ok: false, error_text: "Not Found", resource_type: "Other" },
+        NetworkEntry { url: "http://127.0.0.1/api/jobs?_=2", method: "GET", status: 200i64, ok: true, error_text: "", resource_type: "Fetch", is_poll: true },
+        NetworkEntry { url: "http://127.0.0.1/api/checkout", method: "POST", status: 500i64, ok: false, error_text: "Internal Server Error", resource_type: "Fetch" },
+        NetworkEntry { url: "http://127.0.0.1/api/search", method: "GET", status: 0i64, ok: false, error_text: "net::ERR_ABORTED", resource_type: "Fetch", aborted: true },
+    ]
+    let aborted: Vec<NetworkEntry> = [
+        NetworkEntry { url: "http://127.0.0.1/api/poll?_=3", method: "GET", status: 0i64, ok: false, error_text: "net::ERR_ABORTED", resource_type: "Fetch", is_poll: true, aborted: true },
+    ]
+    let sum = classify_noise_summary(console, net, aborted)
+    assert sum.status_0_aborted == 2u64
+    assert sum.polling_noise == 2u64
+    assert sum.favicon_missing == 1u64
+    assert sum.console_warning == 1u64
+    assert sum.page_exception == 2u64
+    assert is_benign_noise_bucket("favicon_missing")
+    assert is_benign_noise_bucket("status_0_aborted")
+    assert is_benign_noise_bucket("polling_noise")
+    assert is_benign_noise_bucket("console_warning")
+    assert !is_benign_noise_bucket("page_exception")
+}

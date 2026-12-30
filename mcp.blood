@@ -4,7 +4,7 @@ namespace bview
 // 23 tools. Only describe inputs that the name does not explain. `mcp_tool_valid_fields` is the full
 // contract: it also accepts rarely used fields that this list leaves out to stay small.
 
-const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{},"full_page":{"type":"boolean"},"runs":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"ignore":{"type":"string"},"timeout_ms":{"type":"integer"},"ready":{"type":"object"}}}},{"name":"bview_audit_status","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewports":{"type":"string"},"steps":{"description":"[{action,selector,ref,file,files,value,text,url}]"},"annotate":{"type":"string"},"html_report":{"description":"Bool or path"},"full_page":{"type":"boolean"},"detect_placeholders":{"type":"boolean"},"a11y":{"type":"boolean"},"runs":{"type":"integer"},"settle_ms":{"type":"integer"},"warn_ms":{"type":"integer"},"baseline":{"type":"string"},"save_baseline":{"type":"string"},"diff_only":{"type":"boolean"},"diff_threshold":{"type":"number"},"timeout_ms":{"type":"integer"},"ready":{"type":"object"}}},"description":"Check one page for UI bugs."},{"name":"bview_map","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"},"ready":{"type":"object"}}},"description":"Get visible text and element refs."},{"name":"bview_open","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"},"ready":{"type":"object","description":"{text,selector,api,ignore_polling}"}}}},{"name":"bview_click","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Integer or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}},"description":"Click, wait for navigation, return the new URL."},{"name":"bview_fill","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{},"value":{"type":"string"},"session_id":{"type":"string"},"press":{"type":"string"}}}},{"name":"bview_wait","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"},"route":{"type":"string"},"status":{"type":"string","description":"404, 5xx, failed"},"method":{"type":"string"},"since_ms":{"type":"integer"},"until_ms":{"type":"integer"}}}},{"name":"bview_sessions","inputSchema":{"type":"object","properties":{}}},{"name":"bview_close","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_doctor","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"}}}},{"name":"bview_login","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{},"session_id":{"type":"string"},"auth_clone":{"description":"Bool or session ID"},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_upload","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{},"file":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_scenario","description":"Hold API responses, run steps, release them in each order, compare.","inputSchema":{"type":"object","required":["scenario"],"properties":{"scenario":{"type":"object","description":"{url,hold:[{id,route}],steps,orders,watch,assert:[{text|api,status,count}]}"},"order":{"type":"string"},"session_id":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_report","description":"Write a redacted Markdown evidence card.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"out":{"type":"string"},"route":{"type":"string"},"status":{"type":"string"},"ready":{"type":"object"}}}}]}"#
+const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"bview_discover","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"base_url":{"type":"string"},"session_id":{"type":"string"},"include_mutating":{"type":"boolean"},"crawl":{"type":"boolean"},"params":{"type":"string"}}}},{"name":"bview_audit","inputSchema":{"type":"object","properties":{"urls":{"description":"CSV or array"},"from_repo":{"type":"string"},"base_url":{"type":"string"},"viewports":{"type":"string"},"session_id":{"type":"string"},"read_only":{"type":"boolean"},"require_auth":{"type":"boolean"},"steps":{},"async":{"type":"boolean"},"resume":{"type":"string"},"settle_ms":{"type":"integer"},"annotate":{"type":"string"},"html_report":{},"baseline":{"type":"string"},"ignore":{"type":"string"},"ready":{"type":"object"}}}},{"name":"bview_audit_status","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_audit_cancel","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"string"}}}},{"name":"bview_check","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"control_url":{"type":"string"},"control_file":{"type":"string"},"assert_roles":{"description":"role[:name]"},"scope":{"type":"string"},"session_id":{"type":"string"},"session_owner":{"type":"string"},"viewports":{"type":"string"},"steps":{},"annotate":{"type":"string"},"html_report":{},"a11y":{"type":"boolean"},"settle_ms":{"type":"integer"},"baseline":{"type":"string"},"diff_only":{"type":"boolean"},"ready":{"type":"object"}}},"description":"Headless QA check (not shared preview): control diff, role asserts, DOMRect clipping, noise buckets, split timings."},{"name":"bview_map","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"viewport":{"type":"string"},"include_elements":{"type":"boolean"},"settle_ms":{"type":"integer"},"ready":{"type":"object"}}},"description":"Visible text and element refs."},{"name":"bview_open","inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"session_id":{"type":"string"},"session_owner":{"type":"string"},"viewport":{"type":"string"},"read_only":{"type":"boolean"},"settle_ms":{"type":"integer"},"ready":{"type":"object","description":"{text,selector,api,ignore_polling}"}}}},{"name":"bview_click","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{"description":"Int or @eN"},"session_id":{"type":"string"},"read_only":{"type":"boolean"}}},"description":"Click and return url/navigated."},{"name":"bview_fill","inputSchema":{"type":"object","required":["value"],"properties":{"selector":{"type":"string"},"ref":{},"value":{"type":"string"},"session_id":{"type":"string"},"press":{"type":"string"}}}},{"name":"bview_wait","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"gone_text":{"type":"string"},"gone_selector":{"type":"string"},"url_contains":{"type":"string"},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_console","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"}}}},{"name":"bview_network","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"all_network":{"type":"boolean"},"route":{"type":"string"},"status":{"type":"string","description":"404,5xx,failed"},"method":{"type":"string"},"since_ms":{"type":"integer"},"until_ms":{"type":"integer"}}}},{"name":"bview_sessions","inputSchema":{"type":"object","properties":{"session_owner":{"type":"string"}}}},{"name":"bview_close","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"},"session_owner":{"type":"string"}}}},{"name":"bview_doctor","inputSchema":{"type":"object","properties":{"cleanup":{"type":"boolean"},"session_owner":{"type":"string"}}},"description":"Pool health/cleanup; session_owner reaps only that owner."},{"name":"bview_login","inputSchema":{"type":"object","required":["grant"],"properties":{"grant":{"type":"string"},"session_id":{"type":"string"},"url":{"type":"string"},"viewport":{"type":"string"},"config":{"type":"string"},"expect_selector":{"type":"string"}}}},{"name":"bview_login_status","inputSchema":{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string"}}}},{"name":"bview_auth_clone","inputSchema":{"type":"object","required":["from","to"],"properties":{"from":{"type":"string"},"to":{"type":"string"}}}},{"name":"bview_load","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"urls":{},"session_id":{"type":"string"},"auth_clone":{},"users":{"type":"integer"},"duration_ms":{"type":"integer"},"mode":{"type":"string"},"max_error_pct":{"type":"integer"},"confirm_remote":{"type":"boolean"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_role_diff","inputSchema":{"type":"object","required":["urls","sessions"],"properties":{"urls":{},"sessions":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_upload","inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"ref":{},"file":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"session_id":{"type":"string"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_scenario","description":"Hold APIs, run steps, release per order, compare.","inputSchema":{"type":"object","required":["scenario"],"properties":{"scenario":{"type":"object"},"order":{"type":"string"},"session_id":{"type":"string"},"settle_ms":{"type":"integer"},"timeout_ms":{"type":"integer"}}}},{"name":"bview_report","description":"Write redacted Markdown evidence card.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"session_id":{"type":"string"},"out":{"type":"string"},"route":{"type":"string"},"status":{"type":"string"},"ready":{"type":"object"}}}}]}"#
 
 fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
@@ -158,12 +158,43 @@ fn mcp_net_filter(args_opt: Option<std.json.Cursor>) -> Option<NetFilter> {
     if f == (NetFilter {}) { .None } else { .Some(f) }
 }
 
+fn mcp_arg_str_list(args_opt: Option<std.json.Cursor>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(c) = args_opt else { return out }
+    let .Some(fc) = cur_opt_field(c, key) else { return out }
+    let k = cur_kind(fc)
+    if k is .Str {
+        let s = (cur_as_str(fc) ?? "").trim()
+        if !s.is_empty() {
+            out.push(s)
+        }
+        return out
+    }
+    if k is .Array {
+        let it = fc
+        while true {
+            let elem_opt: Option<std.json.Cursor> = match try { it.next_elem()? } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            let .Some(el) = elem_opt else { break }
+            if cur_as_str(el) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+        }
+    }
+    out
+}
+
 fn mcp_tool_valid_fields(tool_name: str) -> Option<Vec<str>> {
     if tool_name == "bview_discover" {
-        .Some(["dir", "base_url", "session_id", "include_mutating", "crawl", "params"])
+        .Some(["dir", "base_url", "session_id", "session_owner", "include_mutating", "crawl", "params"])
     } else if tool_name == "bview_audit" {
         .Some([
-            "urls", "from_repo", "base_url", "viewports", "session_id", "read_only", "require_auth", "steps",
+            "urls", "from_repo", "base_url", "viewports", "session_id", "session_owner", "read_only", "require_auth", "steps",
             "async", "resume", "settle_ms", "warn_ms", "annotate", "html_report", "portable_html", "full_page",
             "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "baseline",
             "save_baseline", "diff_only", "diff_threshold", "ignore", "timeout_ms", "ready",
@@ -172,44 +203,45 @@ fn mcp_tool_valid_fields(tool_name: str) -> Option<Vec<str>> {
         .Some(["job_id", "run_dir"])
     } else if tool_name == "bview_check" {
         .Some([
-            "url", "session_id", "viewports", "viewport", "steps", "annotate", "html_report", "full_page",
+            "url", "control_url", "control_file", "assert_roles", "assert_selectors", "scope",
+            "session_id", "session_owner", "viewports", "viewport", "steps", "annotate", "html_report", "full_page",
             "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y", "runs", "settle_ms",
             "warn_ms", "clear_errors", "baseline", "save_baseline", "diff_only", "diff_threshold", "timeout_ms", "ready",
         ])
     } else if tool_name == "bview_map" {
-        .Some(["url", "session_id", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready"])
+        .Some(["url", "session_id", "session_owner", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready"])
     } else if tool_name == "bview_open" {
-        .Some(["url", "session_id", "viewport", "read_only", "settle_ms", "timeout_ms", "ready"])
+        .Some(["url", "session_id", "session_owner", "viewport", "read_only", "settle_ms", "timeout_ms", "ready"])
     } else if tool_name == "bview_click" {
-        .Some(["selector", "ref", "session_id", "read_only", "timeout_ms"])
+        .Some(["selector", "ref", "session_id", "session_owner", "read_only", "timeout_ms"])
     } else if tool_name == "bview_upload" {
-        .Some(["selector", "ref", "file", "files", "session_id", "timeout_ms"])
+        .Some(["selector", "ref", "file", "files", "session_id", "session_owner", "timeout_ms"])
     } else if tool_name == "bview_fill" {
-        .Some(["selector", "ref", "value", "press", "session_id", "timeout_ms"])
+        .Some(["selector", "ref", "value", "press", "session_id", "session_owner", "timeout_ms"])
     } else if tool_name == "bview_wait" {
-        .Some(["target", "text", "gone_text", "gone_selector", "url_contains", "session_id", "timeout_ms"])
+        .Some(["target", "text", "gone_text", "gone_selector", "url_contains", "session_id", "session_owner", "timeout_ms"])
     } else if tool_name == "bview_console" || tool_name == "bview_close" || tool_name == "bview_login_status" {
-        .Some(["session_id"])
+        .Some(["session_id", "session_owner"])
     } else if tool_name == "bview_network" {
-        .Some(["session_id", "all_network", "route", "status", "method", "since_ms", "until_ms"])
+        .Some(["session_id", "session_owner", "all_network", "route", "status", "method", "since_ms", "until_ms"])
     } else if tool_name == "bview_scenario" {
-        .Some(["scenario", "order", "session_id", "viewport", "settle_ms", "timeout_ms"])
+        .Some(["scenario", "order", "session_id", "session_owner", "viewport", "settle_ms", "timeout_ms"])
     } else if tool_name == "bview_report" {
         .Some([
-            "url", "session_id", "viewport", "out", "full_page", "all_network", "route", "status", "method",
+            "url", "session_id", "session_owner", "viewport", "out", "full_page", "all_network", "route", "status", "method",
             "since_ms", "until_ms", "settle_ms", "timeout_ms", "ready",
         ])
     } else if tool_name == "bview_sessions" {
-        .Some([])
+        .Some(["session_owner"])
     } else if tool_name == "bview_doctor" {
-        .Some(["cleanup"])
+        .Some(["cleanup", "session_owner"])
     } else if tool_name == "bview_login" {
-        .Some(["grant", "session_id", "url", "viewport", "config", "expect_selector"])
+        .Some(["grant", "session_id", "session_owner", "url", "viewport", "config", "expect_selector"])
     } else if tool_name == "bview_auth_clone" {
         .Some(["from", "to"])
     } else if tool_name == "bview_load" {
         .Some([
-            "url", "urls", "session_id", "auth_clone", "users", "duration_ms", "duration_sec", "ramp_ms",
+            "url", "urls", "session_id", "session_owner", "auth_clone", "users", "duration_ms", "duration_sec", "ramp_ms",
             "mode", "max_error_pct", "ignore_status", "confirm_remote", "timeout_ms",
         ])
     } else if tool_name == "bview_role_diff" {
@@ -277,7 +309,8 @@ fn dispatch_mcp_tool(
 
     if tool_name == "bview_doctor" {
         let do_cleanup = mcp_arg_bool(args_opt, "cleanup", false)
-        let rep = run_doctor_opts(state_dir, do_cleanup)
+        let owner = mcp_arg_str(args_opt, "session_owner")
+        let rep = run_doctor_owner_opts(state_dir, do_cleanup, owner)
         return (std.json.encode(rep), false)
     }
 
@@ -451,6 +484,7 @@ fn dispatch_mcp_tool(
 
     let req = empty_daemon_request("", "")
     req.session_id = mcp_arg_str(args_opt, "session_id")
+    req.session_owner = mcp_arg_str(args_opt, "session_owner")
     req.timeout_ms = mcp_arg_u64(args_opt, "timeout_ms", 10000u64)
     req.settle_ms = mcp_arg_u64(args_opt, "settle_ms", DEFAULT_SETTLE_MS)
     req.warn_ms = mcp_arg_u64(args_opt, "warn_ms", DEFAULT_WARN_MS)
@@ -469,6 +503,11 @@ fn dispatch_mcp_tool(
     if tool_name == "bview_check" {
         req.cmd = "check"
         req.url = mcp_arg_str(args_opt, "url")
+        req.control_url = mcp_arg_str(args_opt, "control_url")
+        req.control_file = mcp_arg_str(args_opt, "control_file")
+        req.assert_roles = mcp_arg_str_list(args_opt, "assert_roles")
+        req.assert_selectors = mcp_arg_str_list(args_opt, "assert_selectors")
+        req.scope_selector = mcp_arg_str(args_opt, "scope")
         req.viewport = mcp_arg_str(args_opt, "viewport")
         req.viewports = mcp_arg_str(args_opt, "viewports")
         req.annotate_path = mcp_arg_str(args_opt, "annotate")
@@ -606,11 +645,14 @@ fn dispatch_mcp_tool(
     if try { prepare_uploads(mut req)? } is .Err(e) {
         return (format_error_json(e.code, e.message), true)
     }
-    let st = match try { ensure_daemon_running(state_dir)? } {
-        .Ok(s) => move s,
+    let (st, startup_ms) = match try { ensure_daemon_running_timed(state_dir)? } {
+        .Ok(pair) => move pair,
         .Err(e) => return (format_error_json_ctx(state_dir, e.code, e.message, 0u64), true),
     }
     req.token = st.token.clone()
+    if startup_ms > 0u64 && (req.cmd == "check" || req.cmd == "open" || req.cmd == "nav" || req.cmd == "map" || req.cmd == "audit") {
+        req.browser_startup_ms = .Some(startup_ms)
+    }
     let rpc_timeout = if req.cmd == "login" {
         LOGIN_IPC_TIMEOUT_MS
     } else if req.cmd == "audit" || req.cmd == "role-diff" {
@@ -621,6 +663,8 @@ fn dispatch_mcp_tool(
         }
     } else if req.cmd == "scenario" {
         scenario_request_timeout_ms(req)
+    } else if !req.control_url.is_empty() {
+        (req.timeout_ms * (if req.runs == 0u64 { 1u64 } else { req.runs }) + req.settle_ms + 10000u64) * 2u64
     } else {
         req.timeout_ms * (if req.runs == 0u64 { 1u64 } else { req.runs }) + req.settle_ms + 10000u64
     }

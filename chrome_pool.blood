@@ -601,13 +601,14 @@ fn cleanup_startup_chrome(state_dir: str, daemon_pid: u32) needs { std.sys.Fs, s
     if pid_is_alive(st.chrome_pid) { kill_quiet(st.chrome_pid, std.sys.SIGKILL) }
 }
 
-pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { BviewError } {
+pub fn ensure_daemon_running_timed(state_dir: str) -> (DaemonState, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { BviewError } {
     if is_kill_switch_on() {
         fail berr("bypassed", "BVIEW_OFF is active")
     }
     if ping_live_daemon(state_dir)? is .Some(st) {
-        return st
+        return (st, 0u64)
     }
+    let startup_timer = std.time.Timer.start()
 
     // Fail fast (<1ms) if explicit BVIEW_CHROME_BIN does not exist
     if std.sys.Env.var("BVIEW_CHROME_BIN") is .Some(env_bin) {
@@ -629,7 +630,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
             break
         }
         if ping_live_daemon(state_dir)? is .Some(st) {
-            return st
+            return (st, startup_timer.elapsed_ms())
         }
         if read_startup_error(state_dir) is .Some(se) {
             fail berr(se.code, se.message)
@@ -644,7 +645,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
     }
     if !acquired {
         if ping_live_daemon(state_dir)? is .Some(st) {
-            return st
+            return (st, startup_timer.elapsed_ms())
         }
         fail berr("daemon_start_timeout", "timed out waiting for parallel bview daemon startup lock")
     }
@@ -652,7 +653,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
 
     // Double-check after acquiring startup lock
     if ping_live_daemon(state_dir)? is .Some(st) {
-        return st
+        return (st, startup_timer.elapsed_ms())
     }
 
     let err_path = startup_error_file_path(state_dir)
@@ -710,7 +711,8 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
                     fail berr("daemon_detach", "failed to detach bview daemon")
                 }
                 fs_remove_quiet(log_path)
-                return st
+                let cold_ms = startup_timer.elapsed_ms()
+                return (st, if cold_ms == 0u64 { 1u64 } else { cold_ms })
             }
         }
         if try { child.try_wait()? } is .Ok(.Some(_)) {
@@ -742,6 +744,11 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
         "timed out waiting for bview daemon: ${snippet}"
     }
     fail berr("daemon_start_timeout", msg)
+}
+
+pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { BviewError } {
+    let (st, _) = ensure_daemon_running_timed(state_dir)?
+    st
 }
 
 pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
@@ -1014,10 +1021,13 @@ fn cleanup_dead_profiles() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     }
 }
 
-pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+pub fn run_doctor_owner_opts(state_dir: str, cleanup: bool, session_owner: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let cleaned_d: u64 = 0u64
     let cleaned_c: u64 = 0u64
+    let cleaned_s: u64 = 0u64
+    let remaining_s: u64 = 0u64
     let stale_rem = false
+    let owner_clean = session_owner.trim()
     let skipped_busy = cleanup && startup_in_progress(state_dir)
     if cleanup { cleanup_dead_profiles() }
     if cleanup && !skipped_busy {
@@ -1026,36 +1036,70 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
         cleaned_c = cc
         stale_rem = sr
 
-        // Also cleanly shut down a live IDLE 0-session daemon (when no active op or async audit job is running!)
         if load_daemon_state(state_dir) is .Some(st) && !startup_in_progress(state_dir) {
-            let busy_now = read_daemon_busy(state_dir).is_some() || has_active_async_audit_job()
-            if busy_now {
-                skipped_busy = true
-            } else {
-                let st_req = empty_daemon_request(st.token, "status")
-                let st_res = try { daemon_rpc(st, st_req, 1500u64)? }
-                match move st_res {
+            if !owner_clean.is_empty() {
+                // Selective owner cleanup: reap ONLY this owner's sessions and NEVER kill another agent's live sessions!
+                let creq = empty_daemon_request(st.token, "cleanup-owner")
+                creq.session_owner = owner_clean.clone()
+                let cres = try { daemon_rpc(st, creq, 3000u64)? }
+                match move cres {
                     .Ok(resp) if resp.ok => {
-                        match try { std.json.decode<PoolStatus>(resp.payload_json)? } {
-                            .Ok(ps) => {
-                                if ps.session_count == 0u64 {
-                                    let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
-                                    let _ = stop_daemon(state_dir)
-                                    kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
-                                    cleaned_d = cleaned_d + 1u64
-                                    cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
-                                } else {
-                                    skipped_busy = true
-                                }
-                            },
-                            .Err(_) => {
+                        if try { std.json.decode<OwnerCleanupResult>(resp.payload_json)? } is .Ok(ocr) {
+                            cleaned_s = ocr.cleaned_sessions
+                            remaining_s = ocr.remaining_sessions
+                            if ocr.skipped_busy {
                                 skipped_busy = true
-                            },
+                            }
+                            // Only stop the daemon if zero sessions remain across ALL owners and no active job is running.
+                            if remaining_s == 0u64 && !skipped_busy && read_daemon_busy(state_dir).is_none() && !has_active_async_audit_job() {
+                                let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
+                                let _ = stop_daemon(state_dir)
+                                kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
+                                cleaned_d = cleaned_d + 1u64
+                                cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
+                            } else if remaining_s > 0u64 {
+                                skipped_busy = true
+                            }
+                        } else {
+                            skipped_busy = true
                         }
                     },
                     _ => {
                         skipped_busy = true
                     },
+                }
+            } else {
+                // Global idle cleanup: cleanly shut down a live IDLE 0-session daemon (when no active op or async audit job is running!)
+                let busy_now = read_daemon_busy(state_dir).is_some() || has_active_async_audit_job()
+                if busy_now {
+                    skipped_busy = true
+                } else {
+                    let st_req = empty_daemon_request(st.token, "status")
+                    let st_res = try { daemon_rpc(st, st_req, 1500u64)? }
+                    match move st_res {
+                        .Ok(resp) if resp.ok => {
+                            match try { std.json.decode<PoolStatus>(resp.payload_json)? } {
+                                .Ok(ps) => {
+                                    remaining_s = ps.session_count
+                                    if ps.session_count == 0u64 {
+                                        let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
+                                        let _ = stop_daemon(state_dir)
+                                        kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
+                                        cleaned_d = cleaned_d + 1u64
+                                        cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
+                                    } else {
+                                        skipped_busy = true
+                                    }
+                                },
+                                .Err(_) => {
+                                    skipped_busy = true
+                                },
+                            }
+                        },
+                        _ => {
+                            skipped_busy = true
+                        },
+                    }
                 }
             }
         }
@@ -1119,7 +1163,14 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
         cleaned_chrome: cleaned_c,
         stale_state_removed: stale_rem,
         skipped_busy,
+        session_owner: owner_clean,
+        cleaned_sessions: cleaned_s,
+        remaining_sessions: remaining_s,
     }
+}
+
+pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    run_doctor_owner_opts(state_dir, cleanup, "")
 }
 
 pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {

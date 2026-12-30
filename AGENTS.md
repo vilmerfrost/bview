@@ -26,10 +26,17 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bview`)
-- Run `./bview torture-check --all --json` (`46/46` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
+- Run `./bview torture-check --all --json` (`51/51` torture checks) after behavioral changes and `bview doctor --cleanup --json` to confirm zero leaked Chrome or daemon processes.
 - Use a dedicated `TMPDIR`, `BVIEW_STATE_DIR` and `BVIEW_RUNS_DIR` for lifecycle tests. Preserve startup locks, active jobs and busy sessions. #21 checks automatic recovery after Chrome dies.
 - `--only 1,5,41` runs single checks and marks the report `partial`. It is for iteration, never for the shipping gate.
 - #41 checks the private Unix socket, its stale recovery and `BVIEW_IPC=tcp` with a loose state file and an aborted daemon. #42 checks `settle_reason`, polling, spinners and steps that remove the waited-for text in a session or a multi-page audit. #43 checks visible map text and navigation-aware clicks. #44 checks network filters. #45 checks race scenarios on a broken, a guarded and an aborting page. #46 checks the evidence card.
+- **v1.7.0 checks (`torture_v170.blood`, #47–#51):**
+  - #47 checks candidate-vs-control comparison (`--control-url`, `--control-file`, `bview compare`), `new`/`pre_existing`/`fixed` tagging (pre-existing issues never fail a PR!), `--assert-role` + `--scope`, and `per_viewport` counts.
+  - #48 checks structured DOMRect `clipping` explanations (`clipped_axis`, `scroll_width > client_width`, `element_rect` vs `parent`/`viewport` `bound_rect`) and clean twin.
+  - #49 checks noise classification buckets (`status_0_aborted`, `polling_noise`, `favicon_missing`, `console_warning` pass without false reds; `page_exception` uncaught JS exception + 5xx API error always stay red).
+  - #50 checks split timings (`browser_startup_ms > 0` on cold start, `0` on warm reuse; `navigation_ms` vs `app_ready_ms` separated cleanly).
+  - #51 checks owned session reuse (`--session-owner`), cross-owner refusal (`session_owner_mismatch`), and selective cleanup (`doctor --cleanup --session-owner ID` preserves other parallel agents' sessions and stops the daemon only at 0 remaining sessions).
+- **Headless `bview` QA vs interactive shared browser (`D44`):** use `bview` (hidden headless Chrome) for automated QA, PR candidate-vs-control diffs, a11y, clipping, and parallel `--session-owner` runs; use an interactive shared browser (`preview_*` / visible user tab) only when the user wants to watch/interact live or complete manual login/2FA/CAPTCHA.
 - A new `DaemonRequest` field must be an `Option`, `str` or `Vec` with `omit_empty`, because an older daemon refuses unknown keys. Add it to `daemon_request_all_fields` and `daemon_cmd_valid_fields`.
 - A flag that a command cannot apply must fail (`reject_misplaced_flags`). Never ignore it silently.
 - Test fixtures that a real page loads in parallel must answer in parallel (`serve_parallel`). A serial server makes one request wait behind another, and timing checks then flake.

@@ -380,65 +380,71 @@ pub fn daemon_request_all_fields() -> Vec<str> {
         "html_report_path", "disable_html_report", "portable_html", "require_auth", "role_sessions", "users",
         "duration_ms", "ramp_ms", "mode", "max_error_pct", "ignore_status", "confirm_remote", "load_urls",
         "auth_clone", "save_baseline_dir", "diff_only", "diff_threshold_pct", "ready", "net", "scenario_json",
+        "control_url", "control_file", "assert_roles", "assert_selectors", "scope_selector", "session_owner",
+        "browser_startup_ms",
     ]
 }
 
 pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
     if cmd == "press" || cmd == "type" || cmd == "eval" {
-        ["token", "cmd", "session_id", "value", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "value", "timeout_ms"]
     } else if cmd == "click" {
-        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "read_only", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "selector", "ref_id", "by_ref", "read_only", "timeout_ms"]
     } else if cmd == "upload" {
-        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "files", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "selector", "ref_id", "by_ref", "files", "timeout_ms"]
     } else if cmd == "fill" {
-        ["token", "cmd", "session_id", "selector", "ref_id", "by_ref", "value", "press", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "selector", "ref_id", "by_ref", "value", "press", "timeout_ms"]
     } else if cmd == "wait" {
-        ["token", "cmd", "session_id", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
     } else if cmd == "open" || cmd == "nav" {
-        ["token", "cmd", "session_id", "url", "viewport", "read_only", "settle_ms", "timeout_ms", "ready"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "read_only", "settle_ms", "timeout_ms", "ready", "browser_startup_ms"]
     } else if cmd == "map" {
-        ["token", "cmd", "session_id", "url", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready", "browser_startup_ms"]
     } else if cmd == "check" {
         [
-            "token", "cmd", "session_id", "url", "viewport", "viewports", "timeout_ms", "settle_ms", "warn_ms",
+            "token", "cmd", "session_id", "session_owner", "url", "viewport", "viewports", "timeout_ms", "settle_ms", "warn_ms",
             "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y",
             "runs", "clear_errors", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
             "diff_threshold_pct", "html_report_path", "disable_html_report", "portable_html", "ready",
+            "control_url", "control_file", "assert_roles", "assert_selectors", "scope_selector", "browser_startup_ms",
         ]
     } else if cmd == "audit" {
         [
-            "token", "cmd", "session_id", "url", "urls_csv", "viewport", "viewports", "timeout_ms", "settle_ms",
+            "token", "cmd", "session_id", "session_owner", "url", "urls_csv", "viewport", "viewports", "timeout_ms", "settle_ms",
             "warn_ms", "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis",
             "a11y", "runs", "read_only", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
             "diff_threshold_pct", "ignore_path", "async_mode", "resume_dir", "from_repo", "base_url",
             "params_csv", "html_report_path", "disable_html_report", "portable_html", "require_auth", "ready",
+            "browser_startup_ms",
         ]
     } else if cmd == "discover" {
-        ["token", "cmd", "session_id", "from_repo", "base_url", "include_mutating", "crawl", "params_csv", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "from_repo", "base_url", "include_mutating", "crawl", "params_csv", "timeout_ms"]
     } else if cmd == "role-diff" {
         ["token", "cmd", "urls_csv", "role_sessions", "settle_ms", "timeout_ms"]
     } else if cmd == "load" {
         [
-            "token", "cmd", "session_id", "url", "load_urls", "auth_clone", "users", "duration_ms", "ramp_ms",
+            "token", "cmd", "session_id", "session_owner", "url", "load_urls", "auth_clone", "users", "duration_ms", "ramp_ms",
             "mode", "max_error_pct", "ignore_status", "confirm_remote", "timeout_ms",
         ]
     } else if cmd == "login" {
-        ["token", "cmd", "session_id", "url", "viewport", "grant", "config_path", "expect_selector", "settle_ms", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "grant", "config_path", "expect_selector", "settle_ms", "timeout_ms"]
     } else if cmd == "login-status" || cmd == "console" || cmd == "close" {
-        ["token", "cmd", "session_id", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "timeout_ms"]
     } else if cmd == "network" {
-        ["token", "cmd", "session_id", "all_network", "net", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "all_network", "net", "timeout_ms"]
     } else if cmd == "screenshot" {
-        ["token", "cmd", "session_id", "viewport", "out_path", "full_page", "settle_ms", "timeout_ms", "ready"]
+        ["token", "cmd", "session_id", "session_owner", "viewport", "out_path", "full_page", "settle_ms", "timeout_ms", "ready"]
     } else if cmd == "scenario" {
-        ["token", "cmd", "session_id", "viewport", "scenario_json", "steps_json", "value", "settle_ms", "timeout_ms"]
+        ["token", "cmd", "session_id", "session_owner", "viewport", "scenario_json", "steps_json", "value", "settle_ms", "timeout_ms"]
     } else if cmd == "report" {
-        ["token", "cmd", "session_id", "url", "viewport", "out_path", "full_page", "all_network", "net", "settle_ms", "timeout_ms", "ready"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "out_path", "full_page", "all_network", "net", "settle_ms", "timeout_ms", "ready"]
     } else if cmd == "auth-clone" {
         ["token", "cmd", "from_session", "to_sessions", "timeout_ms"]
     } else if cmd == "audit-status" || cmd == "audit-cancel" {
         ["token", "cmd", "job_id", "timeout_ms"]
-    } else if cmd == "status" || cmd == "sessions" || cmd == "shutdown" {
+    } else if cmd == "sessions" || cmd == "cleanup-owner" {
+        ["token", "cmd", "session_owner", "timeout_ms"]
+    } else if cmd == "status" || cmd == "shutdown" {
         ["token", "cmd", "timeout_ms"]
     } else {
         daemon_request_all_fields()
@@ -547,6 +553,8 @@ pub struct ConsoleEntry {
     pub url: str,
     pub line: i64,
     pub is_exception: bool,
+    @std.Json(omit_empty)
+    pub noise_bucket: str = "",
 }
 
 pub fn default_runs_dir() -> str needs { std.sys.Env } {
@@ -722,6 +730,10 @@ pub struct NetworkEntry {
     // Time since the request started, set by `bview network`
     @std.Json(omit_empty)
     pub age_ms: Option<u64> = .None,
+    pub is_poll: bool = false,
+    pub aborted: bool = false,
+    @std.Json(omit_empty)
+    pub noise_bucket: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -883,6 +895,81 @@ pub struct PreCheckStep {
     pub url: str = "",
 }
 
+@derive(Copy, std.Json, std.Eq)
+pub struct RectBounds {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ClippingExplanation {
+    pub selector: str,
+    pub clipped_axis: str,
+    pub scroll_width: i64,
+    pub client_width: i64,
+    pub scroll_height: i64,
+    pub client_height: i64,
+    pub element_rect: RectBounds,
+    pub bound_kind: str,
+    @std.Json(omit_empty)
+    pub bound_selector: str = "",
+    pub bound_rect: RectBounds,
+    pub overflow_x_px: i64 = 0i64,
+    pub overflow_y_px: i64 = 0i64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RoleAssertionResult {
+    pub assertion: str,
+    pub role: str,
+    @std.Json(omit_empty)
+    pub name: str = "",
+    @std.Json(omit_empty)
+    pub scope: str = "",
+    pub passed: bool,
+    pub matched_count: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub selector: str = "",
+    pub detail: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct NoiseItem {
+    pub bucket: str,
+    pub source: str,
+    pub detail: str,
+    @std.Json(omit_empty)
+    pub url: str = "",
+    pub status: i64 = 0i64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct NoiseSummary {
+    pub status_0_aborted: u64 = 0u64,
+    pub polling_noise: u64 = 0u64,
+    pub favicon_missing: u64 = 0u64,
+    pub console_warning: u64 = 0u64,
+    pub page_exception: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub samples: Vec<NoiseItem> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct ViewportFindingCounts {
+    pub viewport: str,
+    pub new: u64 = 0u64,
+    pub pre_existing: u64 = 0u64,
+    pub fixed: u64 = 0u64,
+    pub a11y: u64 = 0u64,
+    pub overflow: u64 = 0u64,
+    pub console_errors: u64 = 0u64,
+    pub network_errors: u64 = 0u64,
+}
+
 @derive(std.Json, std.Eq)
 pub struct Bug {
     pub kind: str,
@@ -897,6 +984,10 @@ pub struct Bug {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    @std.Json(omit_empty)
+    pub diff_status: str = "",
+    @std.Json(omit_empty)
+    pub clipping: Option<ClippingExplanation> = .None,
 }
 
 @derive(std.Json, std.Eq)
@@ -913,6 +1004,33 @@ pub struct GroupedBug {
     pub sample_selector: str,
     pub sample_detail: str,
     pub summary: str,
+    @std.Json(omit_empty)
+    pub diff_status: str = "",
+    @std.Json(omit_empty)
+    pub clipping: Option<ClippingExplanation> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ControlComparison {
+    pub control_source: str,
+    pub verdict: str,
+    pub new_count: u64,
+    pub pre_existing_count: u64,
+    pub fixed_count: u64,
+    @std.Json(omit_empty)
+    pub new_bugs: Vec<GroupedBug> = [],
+    @std.Json(omit_empty)
+    pub pre_existing_bugs: Vec<GroupedBug> = [],
+    @std.Json(omit_empty)
+    pub fixed_bugs: Vec<GroupedBug> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct OwnerCleanupResult {
+    pub session_owner: str,
+    pub cleaned_sessions: u64 = 0u64,
+    pub remaining_sessions: u64 = 0u64,
+    pub skipped_busy: bool = false,
 }
 
 @derive(std.Json, std.Eq)
@@ -924,6 +1042,9 @@ pub struct ViewportCheckResult {
     pub bug_count: u64,
     @std.Json(omit_empty)
     pub load_ms: Option<u64> = .None,
+    pub browser_startup_ms: u64 = 0u64,
+    pub navigation_ms: u64 = 0u64,
+    pub app_ready_ms: u64 = 0u64,
     pub resize_settle_ms: u64 = 0u64,
     pub settle_ms_used: u64 = 0u64,
     pub settle_capped: bool = false,
@@ -964,6 +1085,7 @@ pub struct CheckSummary {
     pub js_exception: u64 = 0u64,
     pub http_error: u64 = 0u64,
     pub network_failed: u64 = 0u64,
+    pub assertion_failed: u64 = 0u64,
 }
 
 pub fn empty_summary() -> CheckSummary {
@@ -1010,6 +1132,9 @@ pub struct CheckReport {
     @std.Json(omit_empty)
     pub viewport_results: Vec<ViewportCheckResult> = [],
     pub summary: CheckSummary,
+    pub browser_startup_ms: u64 = 0u64,
+    pub navigation_ms: u64 = 0u64,
+    pub app_ready_ms: u64 = 0u64,
     pub page_load_ms: u64 = 0u64,
     pub content_ready_ms: u64 = 0u64,
     pub settle_ms_used: u64 = 0u64,
@@ -1021,6 +1146,13 @@ pub struct CheckReport {
     pub slow_requests: Vec<SlowRequestInfo> = [],
     @std.Json(omit_empty)
     pub run_timings: Option<RunTimingStats> = .None,
+    pub noise: NoiseSummary = NoiseSummary {},
+    @std.Json(omit_empty)
+    pub per_viewport: Vec<ViewportFindingCounts> = [],
+    @std.Json(omit_empty)
+    pub assertions: Vec<RoleAssertionResult> = [],
+    @std.Json(omit_empty)
+    pub comparison: Option<ControlComparison> = .None,
     pub raw_dom_bytes: u64,
     pub compact_bytes: u64,
     pub bytes_saved_pct: f64,
@@ -1061,6 +1193,11 @@ pub struct SessionInfo {
     pub last_used_ms: u64,
     pub blind_locked: bool = false,
     pub read_only: bool = false,
+    @std.Json(omit_empty)
+    pub owner: str = "",
+    pub browser_startup_ms: u64 = 0u64,
+    pub navigation_ms: u64 = 0u64,
+    pub app_ready_ms: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -1097,6 +1234,10 @@ pub struct DoctorReport {
     pub cleaned_chrome: u64 = 0u64,
     pub stale_state_removed: bool = false,
     pub skipped_busy: bool = false,
+    @std.Json(omit_empty)
+    pub session_owner: str = "",
+    pub cleaned_sessions: u64 = 0u64,
+    pub remaining_sessions: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -1206,6 +1347,21 @@ pub struct DaemonRequest {
     pub net: Option<NetFilter> = .None,
     @std.Json(omit_empty)
     pub scenario_json: str = "",
+    // New in 1.7.0. Sent only when used, so an older daemon keeps accepting other requests.
+    @std.Json(omit_empty)
+    pub control_url: str = "",
+    @std.Json(omit_empty)
+    pub control_file: str = "",
+    @std.Json(omit_empty)
+    pub assert_roles: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub assert_selectors: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub scope_selector: str = "",
+    @std.Json(omit_empty)
+    pub session_owner: str = "",
+    @std.Json(omit_empty)
+    pub browser_startup_ms: Option<u64> = .None,
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {

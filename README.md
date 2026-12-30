@@ -3,6 +3,18 @@
   <img src="logo/wordmark-light.svg" alt="bview" height="56">
 </picture>
 
+## Version 1.7.0
+
+- **Candidate-vs-control PR comparison (`--control-url`, `--control-file`, `bview compare`).** Compares layout, DOMRect clipping, WCAG a11y, console, and network findings between control (base) and candidate (PR), tagging every finding **`new`**, **`pre_existing`**, or **`fixed`**. Pre-existing control issues never fail a PR verdict (`ok: true`, exit `0` when `new_count == 0`).
+- **Role-scoped assertions & DOMRect clipping explanations.** Use repeatable `--assert-role <role>[:<name>]`, `--assert-selector <css>`, and `--scope <css>` to verify UI contracts inside a target region. Every `CLIPPED` and `HORIZONTAL_OVERFLOW` finding includes structured `clipping` bounds (`selector`, `clipped_axis` `x`/`y`/`xy`, `scroll_width > client_width`, `element_rect` vs `parent`/`viewport` `bound_rect`).
+- **Compact per-viewport verdict counts (`per_viewport`).** Every `check`/`compare` emits crisp per-viewport counts (`new`, `pre_existing`, `fixed`, `a11y`, `overflow`, `console_errors`, `network_errors`) in JSON and 5-line human output.
+- **Honest noise classification buckets.** Network and console events classify into `status_0_aborted` (navigation/polling cancel), `polling_noise`, `favicon_missing` (`/favicon.ico` 404), `console_warning`, and `page_exception` (true uncaught JS exceptions and 5xx API errors — always red!).
+- **Split startup vs app timings.** Reports `browser_startup_ms` (`> 0` on cold Chrome launch, `0` on warm pool reuse) separately from `navigation_ms` and `app_ready_ms`, so cold browser startup is never misread as slow app latency.
+- **Owned sessions & selective cleanup (`--session-owner`).** Tag sessions with `--session-owner <id>` for safe parallel-agent reuse without colliding on `"default"` or hijacking another agent's session (`session_owner_mismatch`). `bview doctor --cleanup --session-owner <id>` reaps only that owner's sessions and keeps other parallel agents' browsers alive, stopping the daemon only when zero sessions remain across all owners.
+- **Headless `bview` QA vs interactive shared browser rules (`D44`):**
+  - Use **`bview`** (hidden headless Chrome, isolated per `BrowserContext`) for automated UI/a11y QA, PR candidate-vs-control diffs, clipping/DOMRect checks, noise-classified triage, load tests, and parallel CI/agent runs.
+  - Use an **interactive shared browser** (e.g. `preview_*` or a user-visible tab) only when the user explicitly asks to view/interact with a live page, complete manual login/2FA/CAPTCHA, or debug together visually.
+
 ## Version 1.6.0
 
 - **Polling pages can be ready.** `--ignore-polling`, `--wait-text`, `--wait-selector` and `--wait-api` say what "ready" means for your app. See [Pages that never go quiet](#pages-that-never-go-quiet).
@@ -67,18 +79,19 @@ Every version keeps to these invariants:
 ## Commands
 
 ```sh
-# Pool lifecycle & orphan cleanup
-bview up | down | status | doctor [--cleanup] [--json]
+# Pool lifecycle & orphan/selective owner cleanup
+bview up | down | status | doctor [--cleanup] [--session-owner ID] [--json]
 
 # Instant (<5ms) codebase UI+API route discovery (Vue/Nuxt/React/Next/SvelteKit + FastAPI/Express/Hono/Azure)
 bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]
 
 # READY = [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling]
-# Navigation, region-grouped map with visible text, single-page check & whole-site resumable/async audit
-bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [READY] [--settle-ms N] [--json]
-bview nav <url> [--session ID] [--read-only] [READY] [--settle-ms N] [--json]
-bview map [<url>] [--session ID] [--viewport ...] [--full] [READY] [--settle-ms N] [--json]
-bview check (<url> | --session ID) [--viewports ...] [--steps JSON] [--runs N] [--a11y] [READY] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
+# Navigation, region-grouped map with visible text, single-page check, candidate-vs-control compare & whole-site audit
+bview open <url> [--session ID] [--session-owner ID] [--viewport desktop|iphone15|WxH] [--read-only] [READY] [--settle-ms N] [--json]
+bview nav <url> [--session ID] [--session-owner ID] [--read-only] [READY] [--settle-ms N] [--json]
+bview map [<url>] [--session ID] [--session-owner ID] [--viewport ...] [--full] [READY] [--settle-ms N] [--json]
+bview check (<url> | --session ID) [--session-owner ID] [--viewports ...] [--control-url URL | --control-file JSON] [--assert-role R[:NAME]] [--assert-selector CSS] [--scope CSS] [--steps JSON] [--runs N] [--a11y] [READY] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
+bview compare (<control-url|control.json> <candidate-url> | <candidate-url> --control-url URL | --control-file JSON) [--viewports ...] [--a11y] [--assert-role R[:NAME]] [--assert-selector CSS] [--scope CSS] [--session-owner ID] [READY] [--settle-ms N] [--json]
 bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [READY] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
 bview audit-status <job_id|run_dir> [--json]
 bview audit-cancel <job_id|run_dir> [--json]
@@ -115,8 +128,8 @@ bview eval <js> [--session ID] [--json]
 bview console [--session ID] [--json]
 bview network [--session ID] [--route R] [--status S] [--method M] [--since-ms N] [--until-ms N] [--all-network] [--json]
 bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [READY] [--settle-ms N] [--json]
-bview sessions [--json]
-bview close <session_id> [--json]
+bview sessions [--session-owner ID] [--json]
+bview close [<session_id>] [--session-owner ID] [--json]
 
 # Dedicated stdio JSON-RPC 2.0 MCP server (23 tools, compact tools/list under 6,144 bytes for a one-digit request ID) & adversarial self-test suite
 bview mcp

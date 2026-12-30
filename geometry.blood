@@ -174,6 +174,11 @@ pub struct GeomElem {
     pub hit_top_is_modal: bool,
     pub hit_top_is_floating_overlay: bool = false,
     pub hit_top_is_related: bool,
+    pub clip_parent_selector: str = "",
+    pub clip_parent_x: f64 = 0.0,
+    pub clip_parent_y: f64 = 0.0,
+    pub clip_parent_w: f64 = 0.0,
+    pub clip_parent_h: f64 = 0.0,
 }
 
 @derive(std.Json)
@@ -1281,6 +1286,26 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const zi = parseInt(cs.zIndex, 10);
     const flLayer = floatingLayerOf(el);
     const layerInfo = effectiveLayerInfo(el);
+    let clipParentSel = '', clipParentX = 0, clipParentY = 0, clipParentW = 0, clipParentH = 0;
+    if (mayNeedTextCheck || r.right > vw + 1 || r.left < -1) {
+      let cp = el.parentElement;
+      while (cp && cp !== document.documentElement) {
+        const pcs = getComputedStyle(cp);
+        const clips = ['hidden', 'clip', 'scroll', 'auto'].includes(pcs.overflowX) || ['hidden', 'clip', 'scroll', 'auto'].includes(pcs.overflowY);
+        if (clips || cp === el.parentElement) {
+          const pr = cp.getBoundingClientRect();
+          if (pr.width > 0 && pr.height > 0) {
+            clipParentSel = cssPath(cp);
+            clipParentX = Math.round(pr.left * 10) / 10;
+            clipParentY = Math.round(pr.top * 10) / 10;
+            clipParentW = Math.round(pr.width * 10) / 10;
+            clipParentH = Math.round(pr.height * 10) / 10;
+            if (clips) break;
+          }
+        }
+        cp = cp.parentElement;
+      }
+    }
     elements.push({
       idx: idx,
       parent_idx: parentIdx,
@@ -1333,7 +1358,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       hit_top_selector: hitTopSelector,
       hit_top_is_modal: hitTopIsModal,
       hit_top_is_floating_overlay: hitTopIsFloating,
-      hit_top_is_related: hitTopIsRelated
+      hit_top_is_related: hitTopIsRelated,
+      clip_parent_selector: clipParentSel,
+      clip_parent_x: clipParentX,
+      clip_parent_y: clipParentY,
+      clip_parent_w: clipParentW,
+      clip_parent_h: clipParentH
     });
   }
 
@@ -1803,6 +1833,8 @@ fn summary_add_bug(mut sum: CheckSummary, kind: str) {
         sum.http_error = sum.http_error + 1u64
     } else if kind == "NETWORK_FAILED" {
         sum.network_failed = sum.network_failed + 1u64
+    } else if kind == "ASSERTION_FAILED" {
+        sum.assertion_failed = sum.assertion_failed + 1u64
     }
 }
 
@@ -1898,6 +1930,12 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                 if g.label.is_empty() && !human_lbl.is_empty() {
                     g.label = human_lbl
                 }
+                if g.clipping.is_none() && b.clipping.is_some() {
+                    g.clipping = b.clipping.clone()
+                }
+                if g.diff_status.is_empty() && !b.diff_status.is_empty() {
+                    g.diff_status = b.diff_status.clone()
+                }
                 if severity_rank(b.severity) < severity_rank(g.severity) {
                     g.severity = b.severity.clone()
                 }
@@ -1922,6 +1960,8 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                     sample_selector: b.selector.clone(),
                     sample_detail: b.detail.clone(),
                     summary: "${page_prefix}${b.kind}: 1x across 1 viewport(s) (${b.selector})",
+                    diff_status: b.diff_status.clone(),
+                    clipping: b.clipping.clone(),
                 })
             },
         }
@@ -2584,6 +2624,9 @@ pub fn classify_geometry_bugs_opts(
                     let cw = el.client_w.to_i64()
                     let sh = el.scroll_h.to_i64()
                     let ch = el.client_h.to_i64()
+                    let axis = if horiz_clip && vert_clip { "xy" } else if horiz_clip { "x" } else { "y" }
+                    let clip_exp = build_clipping_explanation(el, snap.vw, snap.vh, axis)
+                    let clip_suffix = format_clipping_detail_suffix(clip_exp)
                     let sev = if el.text_overflow == "ellipsis" { "low" } else { "high" }
                     bugs.push(Bug {
                         kind: "CLIPPED",
@@ -2591,11 +2634,12 @@ pub fn classify_geometry_bugs_opts(
                         viewport: viewport_name.clone(),
                         selector: el.selector.clone(),
                         label: clean_label.clone(),
-                        detail: "content clipped (scroll=${sw}x${sh} > client=${cw}x${ch})",
+                        detail: "content clipped (scroll=${sw}x${sh} > client=${cw}x${ch}; ${clip_suffix})",
                         x: el.x,
                         y: el.y,
                         w: el.w,
                         h: el.h,
+                        clipping: .Some(move clip_exp),
                     })
                 }
             }
@@ -2610,17 +2654,20 @@ pub fn classify_geometry_bugs_opts(
                 reported_horizontal = true
                 let ri = right.to_i64()
                 let vwi = snap.vw.to_i64()
+                let ov_exp = build_overflow_explanation(el, snap.vw, snap.vh)
+                let ov_suffix = format_clipping_detail_suffix(ov_exp)
                 bugs.push(Bug {
                     kind: "HORIZONTAL_OVERFLOW",
                     severity: "high",
                     viewport: viewport_name.clone(),
                     selector: el.selector.clone(),
                     label: clean_label.clone(),
-                    detail: "element extends beyond viewport (right=${ri}px > vw=${vwi}px)",
+                    detail: "element extends beyond viewport (right=${ri}px > vw=${vwi}px; ${ov_suffix})",
                     x: el.x,
                     y: el.y,
                     w: el.w,
                     h: el.h,
+                    clipping: .Some(move ov_exp),
                 })
             }
         }
@@ -2671,17 +2718,20 @@ pub fn classify_geometry_bugs_opts(
     if !reported_horizontal && snap.doc_scroll_w > snap.vw + 2.0 {
         let dsw = snap.doc_scroll_w.to_i64()
         let vwi = snap.vw.to_i64()
+        let doc_exp = build_doc_overflow_explanation(snap.doc_scroll_w, snap.vw, snap.vh)
+        let doc_suffix = format_clipping_detail_suffix(doc_exp)
         bugs.push(Bug {
             kind: "HORIZONTAL_OVERFLOW",
             severity: "high",
             viewport: viewport_name.clone(),
             selector: "html",
             label: "document",
-            detail: "document scrollWidth=${dsw}px exceeds viewport=${vwi}px",
+            detail: "document scrollWidth=${dsw}px exceeds viewport=${vwi}px (${doc_suffix})",
             x: 0.0,
             y: 0.0,
             w: snap.doc_scroll_w,
             h: snap.vh,
+            clipping: .Some(move doc_exp),
         })
     }
 
@@ -2803,6 +2853,8 @@ pub fn classify_geometry_bugs_opts(
 }
 
 // Keep runtime diagnostics after layout findings in the original event order.
+// Benign noise buckets (favicon_missing, status_0_aborted, polling_noise, console_warning)
+// are separated into NoiseSummary instead of polluting red bugs; page_exception (JS exceptions & 5xx) always stay red.
 fn append_runtime_bugs(
     mut bugs: Vec<Bug>,
     viewport_name: str,
@@ -2811,6 +2863,10 @@ fn append_runtime_bugs(
 ) {
     // Pass 3: Runtime console errors & uncaught JS exceptions
     for c in console_logs {
+        let cbk = classify_console_noise_bucket(c)
+        if is_benign_noise_bucket(cbk) {
+            continue
+        }
         if c.is_exception {
             bugs.push(Bug {
                 kind: "JS_EXCEPTION",
@@ -2846,6 +2902,10 @@ fn append_runtime_bugs(
     // Pass 4: HTTP 4xx/5xx & failed network loads
     for net in network_logs {
         if !net.ok {
+            let nbk = classify_network_noise_bucket(net)
+            if is_benign_noise_bucket(nbk) {
+                continue
+            }
             let clean_u = clean_network_url(net.url)
             if net.status >= 400i64 {
                 bugs.push(Bug {
@@ -2876,7 +2936,6 @@ fn append_runtime_bugs(
             }
         }
     }
-
 }
 
 test "pure blood geometry math catches bugs and respects zero-fp exemptions" {

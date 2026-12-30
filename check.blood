@@ -37,6 +37,7 @@ pub struct BrowserSession {
     pub last_stuck_h: f64,
     pub ready: ReadyRules = ReadyRules {},
     pub last_click_navigated: bool = false,
+    pub owner: str = "",
 }
 
 pub struct SettleResult {
@@ -967,6 +968,9 @@ pub struct CheckOpts {
     pub emit_slow_page: bool = true,
     pub save_jpeg_clean: bool = false,
     pub visual: VisualOpts = VisualOpts {},
+    pub assert_roles: Vec<str> = [],
+    pub assert_selectors: Vec<str> = [],
+    pub scope_selector: str = "",
 }
 
 pub fn write_raw_bugs_sidecar(
@@ -1068,6 +1072,8 @@ pub fn session_check_opts(
     })
     let console_logs = client.get_console(sess.cdp_session_id)
     let network_logs = client.get_network(sess.cdp_session_id)
+    let aborted_logs = client.get_aborted_network(sess.cdp_session_id)
+    let noise_sum = classify_noise_summary(console_logs, network_logs, aborted_logs)
     let bugs = if net_err.is_empty() {
         classify_geometry_bugs_opts(snap, sess.viewport.name, console_logs, network_logs, GeomClassifyOpts { detect_placeholders: opts.detect_placeholders, flag_ellipsis: opts.flag_ellipsis })
     } else {
@@ -1083,6 +1089,24 @@ pub fn session_check_opts(
                     bugs.push(ab.clone())
                 }
             }
+        }
+    }
+
+    // Role-scoped and selector assertions (--assert-role, --assert-selector, --scope)
+    let assert_results: Vec<RoleAssertionResult> = Vec.new()
+    if net_err.is_empty() && (!opts.assert_roles.is_empty() || !opts.assert_selectors.is_empty()) {
+        let (ar, ab) = run_role_scoped_assertions(
+            mut client,
+            sess.cdp_session_id,
+            opts.assert_roles,
+            opts.assert_selectors,
+            opts.scope_selector,
+            sess.viewport.name,
+            page_url,
+        )?
+        assert_results = move ar
+        for b in ab {
+            bugs.push(b.clone())
         }
     }
 
@@ -1262,6 +1286,8 @@ pub fn session_check_opts(
         status: status_str.clone(),
         bug_count: summary.total_bugs,
         load_ms: if opts.is_resize_sweep { .None } else { .Some(page_load_ms) },
+        navigation_ms: page_load_ms,
+        app_ready_ms: content_ready_ms,
         resize_settle_ms: if opts.is_resize_sweep { settle_used } else { 0u64 },
         settle_ms_used: settle_used,
         settle_capped,
@@ -1272,6 +1298,7 @@ pub fn session_check_opts(
     }
 
     let vps: Vec<str> = [sess.viewport.name.clone()]
+    let per_vp = compute_per_viewport_counts(vps, bugs, Vec.new(), false)
     let unique_cnt = grouped.len()
     let total_inst = summary.total_bugs
     let report = CheckReport {
@@ -1289,6 +1316,8 @@ pub fn session_check_opts(
         grouped_bugs: move grouped,
         viewport_results: [vp_res],
         summary,
+        navigation_ms: page_load_ms,
+        app_ready_ms: content_ready_ms,
         page_load_ms,
         content_ready_ms,
         settle_ms_used: settle_used,
@@ -1296,6 +1325,9 @@ pub fn session_check_opts(
         slowest_request_ms: slowest_req_ms,
         slow_requests: if opts.emit_slow_page { move slow_reqs } else { Vec.new() },
         run_timings: .None,
+        noise: move noise_sum,
+        per_viewport: move per_vp,
+        assertions: move assert_results,
         raw_dom_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
@@ -1386,6 +1418,9 @@ pub struct MultiCheckOpts {
     pub save_jpeg_clean: bool = false,
     pub visual: VisualOpts = VisualOpts {},
     pub ready: ReadyRules = ReadyRules {},
+    pub assert_roles: Vec<str> = [],
+    pub assert_selectors: Vec<str> = [],
+    pub scope_selector: str = "",
 }
 
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
@@ -1429,6 +1464,8 @@ pub fn session_check_multi_viewport_existing(
     let first_net_err = sess.last_network_error.clone()
     let first_reason = ""
     let final_url = clean_network_url(sess.url)
+    let merged_noise = NoiseSummary {}
+    let merged_assertions: Vec<RoleAssertionResult> = Vec.new()
 
     let first_vp = true
     for vp in viewports {
@@ -1469,13 +1506,22 @@ pub fn session_check_multi_viewport_existing(
             emit_slow_page: emit_slow,
             save_jpeg_clean: opts.save_jpeg_clean,
             visual: opts.visual.clone(),
+            assert_roles: opts.assert_roles.clone(),
+            assert_selectors: opts.assert_selectors.clone(),
+            scope_selector: opts.scope_selector.clone(),
         })?
         if emit_slow {
+            merged_noise = rep.noise.clone()
             for sri in rep.slow_requests {
                 page_slow_reqs.push(sri.clone())
             }
             if rep.content_ready_ms > content_ready_ms {
                 content_ready_ms = rep.content_ready_ms
+            }
+        }
+        for ar in rep.assertions {
+            if merged_assertions.len() < 32u64 {
+                merged_assertions.push(ar.clone())
             }
         }
         vp_names.push(vp.name.clone())
@@ -1537,6 +1583,7 @@ pub fn session_check_multi_viewport_existing(
     let first_annot = if annot_files.is_empty() { "" } else { annot_files[0].clone() }
     let elapsed = t.elapsed_ms()
 
+    let per_vp = compute_per_viewport_counts(vp_names, all_bugs, Vec.new(), false)
     let unique_cnt = grouped.len()
     let total_inst = summary.total_bugs
     let merged = CheckReport {
@@ -1554,6 +1601,8 @@ pub fn session_check_multi_viewport_existing(
         grouped_bugs: move grouped,
         viewport_results: move vp_results,
         summary,
+        navigation_ms: page_load_ms,
+        app_ready_ms: content_ready_ms,
         page_load_ms,
         content_ready_ms,
         settle_ms_used: total_settle_ms,
@@ -1561,6 +1610,9 @@ pub fn session_check_multi_viewport_existing(
         slowest_request_ms: max_slow_req,
         slow_requests: move page_slow_reqs,
         run_timings: .None,
+        noise: move merged_noise,
+        per_viewport: move per_vp,
+        assertions: move merged_assertions,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
@@ -1626,6 +1678,9 @@ priv fn check_single_viewport_isolated(
             flag_ellipsis: opts.flag_ellipsis,
             a11y: opts.a11y,
             visual: opts.visual.clone(),
+            assert_roles: opts.assert_roles.clone(),
+            assert_selectors: opts.assert_selectors.clone(),
+            scope_selector: opts.scope_selector.clone(),
         })?
     }
     session_close(mut client, sess)
@@ -1680,9 +1735,17 @@ pub fn run_check_multi_viewport_opts(
     let first_net_err = ""
     let first_reason = ""
     let final_url = clean_network_url(url)
+    let merged_noise = NoiseSummary {}
+    let merged_assertions: Vec<RoleAssertionResult> = Vec.new()
 
     for res in move results {
         let rep = res?
+        merged_noise = merge_noise_summaries(merged_noise, rep.noise)
+        for ar in rep.assertions {
+            if merged_assertions.len() < 32u64 {
+                merged_assertions.push(ar.clone())
+            }
+        }
         if first_reason.is_empty() && !rep.settle_reason.is_empty() {
             first_reason = rep.settle_reason.clone()
         }
@@ -1749,6 +1812,7 @@ pub fn run_check_multi_viewport_opts(
     let status_str = compute_check_status_full(eff_ready, any_settle_capped, first_net_err, summary)
     let is_ok = status_str == "pass"
     let elapsed = t.elapsed_ms()
+    let per_vp = compute_per_viewport_counts(vp_names, all_bugs, Vec.new(), false)
     let unique_cnt = grouped.len()
     let total_inst = summary.total_bugs
     let merged = CheckReport {
@@ -1766,6 +1830,8 @@ pub fn run_check_multi_viewport_opts(
         grouped_bugs: move grouped,
         viewport_results: move vp_results,
         summary,
+        navigation_ms: max_load_ms,
+        app_ready_ms: max_content_ready_ms,
         page_load_ms: max_load_ms,
         content_ready_ms: max_content_ready_ms,
         settle_ms_used: max_settle_used,
@@ -1773,6 +1839,9 @@ pub fn run_check_multi_viewport_opts(
         slowest_request_ms: max_slow_req,
         slow_requests: move merged_slow_reqs,
         run_timings: .None,
+        noise: move merged_noise,
+        per_viewport: move per_vp,
+        assertions: move merged_assertions,
         raw_dom_bytes: max_raw_bytes,
         compact_bytes: 0u64,
         bytes_saved_pct: 0.0,
