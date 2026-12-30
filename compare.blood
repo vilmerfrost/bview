@@ -177,15 +177,23 @@ const EVAL_ROLE_ASSERTIONS_JS_PREFIX: str = r#"((specs, scopeSel) => {
     }
     return '';
   }
+  function isAriaHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if ((cur.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
   function accName(el) {
     const norm = s => (s || '').replace(/\s+/g, ' ').trim();
-    const al = norm(el.getAttribute('aria-label'));
-    if (al) return al;
     const alb = norm(el.getAttribute('aria-labelledby'));
     if (alb) {
       const parts = alb.split(/\s+/).map(id => { const t = document.getElementById(id); return t ? norm(t.innerText || t.textContent) : ''; }).filter(Boolean);
       if (parts.length) return parts.join(' ');
     }
+    const al = norm(el.getAttribute('aria-label'));
+    if (al) return al;
     if (el.id) {
       const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
       if (lab) { const lt = norm(lab.innerText || lab.textContent); if (lt) return lt; }
@@ -244,7 +252,7 @@ const EVAL_ROLE_ASSERTIONS_JS_PREFIX: str = r#"((specs, scopeSel) => {
     const wantName = sp.name.toLowerCase();
     const matched = [];
     for (const el of candidates) {
-      if (!isVis(el)) continue;
+      if (!isVis(el) || isAriaHidden(el)) continue;
       if (implicitRole(el) !== wantRole) continue;
       if (wantName) {
         const an = accName(el).toLowerCase();
@@ -417,19 +425,105 @@ pub fn compute_per_viewport_counts(
     out
 }
 
-// Host-independent fingerprint so base preview (port A / base URL) matches PR preview (port B / PR URL).
+fn is_url_host_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+}
+
+fn match_scheme_at(s: str, at: u64) -> u64 {
+    let rem = s.len() - at
+    if rem >= 8u64 {
+        let p8 = ascii_lower(str_slice_copy(s, at, at + 8u64))
+        if p8 == "https://" { return 8u64 }
+    }
+    if rem >= 7u64 {
+        let p7 = ascii_lower(str_slice_copy(s, at, at + 7u64))
+        if p7 == "http://" { return 7u64 }
+    }
+    if rem >= 6u64 {
+        let p6 = ascii_lower(str_slice_copy(s, at, at + 6u64))
+        if p6 == "wss://" { return 6u64 }
+    }
+    if rem >= 5u64 {
+        let p5 = ascii_lower(str_slice_copy(s, at, at + 5u64))
+        if p5 == "ws://" { return 5u64 }
+    }
+    0u64
+}
+
+// Replace `http(s)://<host>[:<port>]` (and `ws(s)://...`) with `<origin>` while preserving paths and `:line:col` stack suffixes.
+pub fn strip_url_origins(s: str) -> str {
+    let n = s.len()
+    if n < 7u64 {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let slen = match_scheme_at(s, i)
+        if slen > 0u64 {
+            let j = i + slen
+            let host_start = j
+            if j < n && s.byte(j) == 91u8 {
+                // Bracketed IPv6 literal, e.g. [::1]
+                while j < n && s.byte(j) != 93u8 {
+                    j = j + 1u64
+                }
+                if j < n && s.byte(j) == 93u8 {
+                    j = j + 1u64
+                }
+            } else {
+                while j < n && is_url_host_byte(s.byte(j)) {
+                    j = j + 1u64
+                }
+            }
+            if j > host_start {
+                // Consume optional single `:port` (digits only, stopping before any `:line:col` suffix).
+                if j < n && s.byte(j) == 58u8 {
+                    let p_start = j + 1u64
+                    let p = p_start
+                    while p < n && s.byte(p) >= 48u8 && s.byte(p) <= 57u8 {
+                        p = p + 1u64
+                    }
+                    if p > p_start && (p - p_start) <= 5u64 {
+                        j = p
+                    }
+                }
+                out.push_str("<origin>")
+                i = j
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Host/port-independent fingerprint that preserves distinct element IDs/indices (never collapses #row1 and #row2!).
 pub fn bug_comparison_fingerprint(b: Bug) -> str {
     let vp = ascii_lower(b.viewport.trim())
     if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
         return "${b.kind}|${vp}|${url_path_only(b.selector)}|${ascii_lower(b.label.trim())}"
     }
     if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" {
-        return "${b.kind}|${vp}|${ascii_lower(b.detail.trim())}"
+        let sel_norm = strip_url_origins(ascii_lower(b.selector.trim()))
+        let det_norm = strip_url_origins(ascii_lower(b.detail.trim()))
+        return "${b.kind}|${vp}|${sel_norm}|${det_norm}"
     }
     if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {
         return "${b.kind}|${vp}|${url_path_only(b.selector)}"
     }
-    "${b.kind}|${vp}|${normalize_bug_selector(b.selector)}"
+    let sel = strip_url_origins(b.selector.trim())
+    if b.kind == "ASSERTION_FAILED" || b.kind == "MISSING_A11Y_NAME" {
+        let det = strip_url_origins(ascii_lower(b.detail.trim()))
+        return "${b.kind}|${vp}|${sel}|${det}"
+    }
+    "${b.kind}|${vp}|${sel}"
 }
 
 // Reconstruct comparable Bug list from a loaded CheckReport (uses inline bugs[], raw_bugs_path, or grouped_bugs[]).
@@ -450,21 +544,32 @@ pub fn extract_comparable_bugs(rep: CheckReport) -> Vec<Bug> needs { std.sys.Fs 
     let out: Vec<Bug> = Vec.new()
     for g in rep.grouped_bugs {
         let vps: Vec<str> = if g.viewports.is_empty() { ["desktop"] } else { g.viewports.clone() }
-        for vp in vps {
-            out.push(Bug {
-                kind: g.kind.clone(),
-                severity: g.severity.clone(),
-                viewport: vp.clone(),
-                page: g.page.clone(),
-                selector: g.sample_selector.clone(),
-                label: g.label.clone(),
-                detail: g.sample_detail.clone(),
-                x: 0.0,
-                y: 0.0,
-                w: 0.0,
-                h: 0.0,
-                clipping: g.clipping.clone(),
-            })
+        let total = if g.count > vps.len() { g.count } else { vps.len() }
+        let base_each = total / vps.len()
+        let rem = total % vps.len()
+        let vi: u64 = 0u64
+        while vi < vps.len() {
+            let vp = vps[vi]
+            let copies = base_each + (if vi < rem { 1u64 } else { 0u64 })
+            let ci: u64 = 0u64
+            while ci < copies {
+                out.push(Bug {
+                    kind: g.kind.clone(),
+                    severity: g.severity.clone(),
+                    viewport: vp.clone(),
+                    page: g.page.clone(),
+                    selector: g.sample_selector.clone(),
+                    label: g.label.clone(),
+                    detail: g.sample_detail.clone(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                    clipping: g.clipping.clone(),
+                })
+                ci = ci + 1u64
+            }
+            vi = vi + 1u64
         }
     }
     out
@@ -487,27 +592,33 @@ pub fn load_control_report_from_file(path: str) -> CheckReport needs { std.sys.F
     rep
 }
 
-// Tag every candidate finding as "new" or "pre_existing", collect "fixed" control findings,
-// recompute per_viewport counts, and set the honest PR verdict so pre-existing bugs never fail a PR!
+// Tag every candidate finding as "new" or "pre_existing" using 1-to-1 multiset consumption,
+// collect "fixed" control findings, recompute per_viewport counts, and set the honest PR verdict
+// so pre-existing bugs never fail a PR while extra instances or new IDs always fail!
 pub fn compare_candidate_vs_control(
     mut candidate: CheckReport,
     control: CheckReport,
     control_source: str,
 ) {
-    let ctrl_keys = Set.new<str>()
+    let ctrl_counts: Map<str, u64> = Map.new()
     for cb in control.bugs {
-        let _ = ctrl_keys.insert(bug_comparison_fingerprint(cb))
+        let fp = bug_comparison_fingerprint(cb)
+        let prev = ctrl_counts.lookup(fp) ?? 0u64
+        ctrl_counts.insert(fp, prev + 1u64)
     }
 
-    let cand_keys = Set.new<str>()
+    let cand_counts: Map<str, u64> = Map.new()
     let new_raw: Vec<Bug> = Vec.new()
     let pre_raw: Vec<Bug> = Vec.new()
     let tagged_bugs: Vec<Bug> = Vec.new()
     for b in candidate.bugs {
         let fp = bug_comparison_fingerprint(b)
-        let _ = cand_keys.insert(fp.clone())
+        let c_prev = cand_counts.lookup(fp) ?? 0u64
+        cand_counts.insert(fp.clone(), c_prev + 1u64)
         let item = b.clone()
-        if ctrl_keys.contains(fp) {
+        let rem = ctrl_counts.lookup(fp) ?? 0u64
+        if rem > 0u64 {
+            ctrl_counts.insert(fp, rem - 1u64)
             item.diff_status = "pre_existing"
             pre_raw.push(item.clone())
         } else {
@@ -520,7 +631,10 @@ pub fn compare_candidate_vs_control(
     let fixed_raw: Vec<Bug> = Vec.new()
     for cb in control.bugs {
         let fp = bug_comparison_fingerprint(cb)
-        if !cand_keys.contains(fp) {
+        let rem = cand_counts.lookup(fp) ?? 0u64
+        if rem > 0u64 {
+            cand_counts.insert(fp, rem - 1u64)
+        } else {
             let fitem = cb.clone()
             fitem.diff_status = "fixed"
             fixed_raw.push(move fitem)
@@ -670,4 +784,87 @@ test "candidate vs control tags new, pre_existing, fixed and never blames PR for
     assert r1 == "button" && n1 == "Save Changes"
     let (r2, n2) = parse_role_assertion_spec("navigation")?
     assert r2 == "navigation" && n2 == ""
+}
+
+test "multiset comparison catches distinct ID and extra duplicate regressions plus origin-independent exceptions" {
+    // 1. Distinct IDs (#row1 vs #row2) must NOT collapse under normalization!
+    let row1 = Bug {
+        kind: "CLIPPED", severity: "high", viewport: "desktop", page: "/",
+        selector: "#row1", label: "Row 1", detail: "content clipped", x: 0.0, y: 0.0, w: 60.0, h: 24.0,
+    }
+    let row2 = Bug {
+        kind: "CLIPPED", severity: "high", viewport: "desktop", page: "/",
+        selector: "#row2", label: "Row 2", detail: "content clipped", x: 0.0, y: 30.0, w: 60.0, h: 24.0,
+    }
+    let ctrl_rows = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4101/",
+        viewports: ["desktop"], bugs: [row1.clone()],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    let cand_rows = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4102/",
+        viewports: ["desktop"], bugs: [row1.clone(), row2],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    compare_candidate_vs_control(mut cand_rows, ctrl_rows, "http://127.0.0.1:4101/")
+    assert !cand_rows.ok && cand_rows.status == "regression"
+    assert cand_rows.comparison is .Some(c1)
+        && c1.new_count == 1u64
+        && c1.pre_existing_count == 1u64
+        && c1.fixed_count == 0u64
+        && c1.new_bugs[0].sample_selector == "#row2"
+
+    // 2. Identical selector multiset count increase (1 -> 2) MUST report 1 pre_existing + 1 new (exit 1)!
+    let a11y_dup = Bug {
+        kind: "MISSING_A11Y_NAME", severity: "high", viewport: "desktop", page: "/",
+        selector: "button.icon", label: "", detail: "button has no accessible name", x: 0.0, y: 0.0, w: 32.0, h: 32.0,
+    }
+    let ctrl_dup = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4101/",
+        viewports: ["desktop"], bugs: [a11y_dup.clone()],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    let cand_dup = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4102/",
+        viewports: ["desktop"], bugs: [a11y_dup.clone(), a11y_dup],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    compare_candidate_vs_control(mut cand_dup, ctrl_dup, "http://127.0.0.1:4101/")
+    assert !cand_dup.ok && cand_dup.status == "regression"
+    assert cand_dup.comparison is .Some(c2) && c2.new_count == 1u64 && c2.pre_existing_count == 1u64
+
+    // 3. Origin-independent exception comparison across two different preview ports (4101 vs 4102) MUST match as pre_existing!
+    assert strip_url_origins("Error: audit crash\n    at http://127.0.0.1:4101/page:12:9")
+        == strip_url_origins("Error: audit crash\n    at http://127.0.0.1:4102/page:12:9")
+    assert strip_url_origins("https://base.preview.dev/assets/app.js:4:1")
+        == strip_url_origins("https://pr-99.preview.dev:8443/assets/app.js:4:1")
+    let exc_ctrl = Bug {
+        kind: "JS_EXCEPTION", severity: "critical", viewport: "desktop", page: "/page",
+        selector: "http://127.0.0.1:4101/page", label: "exception",
+        detail: "Error: audit crash\n    at http://127.0.0.1:4101/page:12:9",
+        x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+    }
+    let exc_cand = Bug {
+        kind: "JS_EXCEPTION", severity: "critical", viewport: "desktop", page: "/page",
+        selector: "http://127.0.0.1:4102/page", label: "exception",
+        detail: "Error: audit crash\n    at http://127.0.0.1:4102/page:12:9",
+        x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+    }
+    let ctrl_exc = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4101/page",
+        viewports: ["desktop"], bugs: [exc_ctrl],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    let cand_exc = CheckReport {
+        ok: false, ready: true, status: "visual_bugs", url: "http://127.0.0.1:4102/page",
+        viewports: ["desktop"], bugs: [exc_cand],
+        summary: empty_summary(), raw_dom_bytes: 500u64, compact_bytes: 100u64, bytes_saved_pct: 80.0, elapsed_ms: 10u64,
+    }
+    compare_candidate_vs_control(mut cand_exc, ctrl_exc, "http://127.0.0.1:4101/page")
+    assert cand_exc.ok && cand_exc.status == "pass"
+    assert cand_exc.comparison is .Some(c3)
+        && c3.verdict == "pass_no_new_regressions"
+        && c3.new_count == 0u64
+        && c3.pre_existing_count == 1u64
+        && c3.fixed_count == 0u64
 }

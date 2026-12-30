@@ -1910,7 +1910,7 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
         let (pat, key) = if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
             let p = b.selector.clone()
             (p.clone(), "${page_key}|${b.kind}|${b.label}|${p}")
-        } else if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" {
+        } else if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" || b.kind == "ASSERTION_FAILED" {
             let p = if b.selector.is_empty() { b.detail.clone() } else { "${b.selector}: ${b.detail}" }
             (p.clone(), "${page_key}|${b.kind}|${p}")
         } else if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {

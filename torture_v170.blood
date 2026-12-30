@@ -96,6 +96,36 @@ const V170_TIMING_HTML: str = r##"<!doctype html><html lang="en"><head><meta cha
 <body><main><h1>Timing</h1><div id="spin" class="spinner" style="width:24px;height:24px;background:#ccc"></div><p id="done" style="display:none">App Ready</p></main>
 <script>setTimeout(() => { document.getElementById('spin').remove(); document.getElementById('done').style.display = 'block'; }, 300);</script></body></html>"##
 
+// Audit regression fixtures (#52):
+// 1. Distinct IDs (#row1 vs #row1 + #row2) and duplicate a11y bugs
+const V170_ROW1_ONLY_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Rows</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}
+.cliprow{display:block;width:64px;height:32px;overflow:hidden;white-space:nowrap;border:1px solid #222;margin-bottom:8px;background:#fff;color:#111}
+.icon-btn{width:32px;height:32px;border:1px solid #222;background:#fff}</style></head>
+<body><main><button id="row1" class="cliprow">Very Long Clipped Row Label One</button><button id="ico1" class="icon-btn"></button></main></body></html>"##
+
+const V170_ROW1_AND_ROW2_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Rows</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}
+.cliprow{display:block;width:64px;height:32px;overflow:hidden;white-space:nowrap;border:1px solid #222;margin-bottom:8px;background:#fff;color:#111}
+.icon-btn{width:32px;height:32px;border:1px solid #222;background:#fff}</style></head>
+<body><main><button id="row1" class="cliprow">Very Long Clipped Row Label One</button><button id="row2" class="cliprow">Very Long Clipped Row Label Two</button><button id="ico1" class="icon-btn"></button></main></body></html>"##
+
+// 2. Identical JS exception served on two different ports (must match as pre_existing!) vs different crash (must fail!)
+const V170_AUDIT_CRASH_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Crash</title></head>
+<body><main><h1>Crash</h1></main><script>throw new Error("audit crash");</script></body></html>"##
+
+const V170_NEW_CRASH_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>New Crash</title></head>
+<body><main><h1>Crash</h1></main><script>throw new Error("new pr crash");</script></body></html>"##
+
+// 3. WAI-ARIA AccName precedence (aria-labelledby > aria-label) and aria-hidden="true" subtree exclusion
+const V170_ARIA_ACCNAME_HTML: str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>ARIA</title>
+<style>body{margin:16px;font-family:sans-serif;background:#fff;color:#111}button{min-width:100px;min-height:40px;background:#111;color:#fff;border:0}</style></head>
+<body><main>
+<span id="lbl">Correct</span>
+<button id="acc-btn" aria-labelledby="lbl" aria-label="Old">Fallback Text</button>
+<div aria-hidden="true"><h2>Hidden Decorative Heading</h2></div>
+</main></body></html>"##
+
 fn v170_response(target: str) -> FixtureResp {
     let path = url_path_only(target)
     if path == "/control" {
@@ -121,6 +151,21 @@ fn v170_response(target: str) -> FixtureResp {
     }
     if path == "/timing" {
         return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_TIMING_HTML }
+    }
+    if path == "/rows-ctrl" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_ROW1_ONLY_HTML }
+    }
+    if path == "/rows-cand" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_ROW1_AND_ROW2_HTML }
+    }
+    if path == "/audit-crash" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_AUDIT_CRASH_HTML }
+    }
+    if path == "/new-crash" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_NEW_CRASH_HTML }
+    }
+    if path == "/aria-accname" {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: V170_ARIA_ACCNAME_HTML }
     }
     if path == "/favicon.ico" {
         return FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "missing favicon" }
@@ -180,8 +225,10 @@ fn with_v170_lab(
                     v170_noise_part(lab)
                 } else if part == 50u64 {
                     v170_timing_part(lab)
-                } else {
+                } else if part == 51u64 {
                     v170_owner_part(lab)
+                } else {
+                    v170_audit_fixes_part(lab)
                 }
                 res.passed = ok
                 res.detail = detail
@@ -423,4 +470,82 @@ fn v170_owner_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process } {
 
 fn check_51_v170_session_owner_reuse_and_selective_cleanup() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     with_v170_lab("v170_session_owner_reuse_and_selective_cleanup", 51u64)
+}
+
+fn v170_audit_fixes_part(lab: V170Lab) -> (bool, str) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let w = lab.w.clone()
+
+    // 1. Distinct ID & multiset check: control has clipped #row1, candidate adds clipped #row2 -> MUST FAIL (exit 1, new_count >= 1)!
+    let (row_rc, row_out) = w2c_cli(w, [
+        "compare", "${w.base_url}/rows-ctrl", "${w.base_url}/rows-cand",
+        "--viewports", "desktop", "--a11y", "--settle-ms", "200",
+    ])
+    let row_ok = false
+    if try { std.json.decode<CheckReport>(row_out)? } is .Ok(rep) {
+        row_ok = row_rc == 1u8
+            && !rep.ok
+            && rep.status == "regression"
+            && rep.comparison is .Some(cmp)
+                && cmp.new_count >= 1u64
+                && cmp.pre_existing_count >= 1u64
+    }
+
+    // 2. Origin-independent exception comparison across TWO distinct preview ports (port A vs port B)!
+    let cross_port_same_ok = false
+    let cross_port_new_ok = false
+    let cross_dbg = ""
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(l2) {
+        let port2: u16 = match try { std.sys.Net.local_port(l2)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        let base2 = "http://127.0.0.1:${port2}"
+        let stop2 = std.sync.Atomic.new(false)
+        scope {
+            let srv2 = fork { serve_parallel(l2, stop2, .V170) }
+            let (same_rc, same_out) = w2c_cli(w, [
+                "compare", "${w.base_url}/audit-crash", "${base2}/audit-crash",
+                "--viewports", "desktop", "--settle-ms", "200",
+            ])
+            if try { std.json.decode<CheckReport>(same_out)? } is .Ok(rep) {
+                cross_port_same_ok = same_rc == 0u8
+                    && rep.ok
+                    && rep.status == "pass"
+                    && rep.comparison is .Some(cmp)
+                        && cmp.new_count == 0u64
+                        && cmp.fixed_count == 0u64
+                        && cmp.pre_existing_count >= 1u64
+            }
+            let (diff_rc, diff_out) = w2c_cli(w, [
+                "compare", "${w.base_url}/audit-crash", "${base2}/new-crash",
+                "--viewports", "desktop", "--settle-ms", "200",
+            ])
+            if try { std.json.decode<CheckReport>(diff_out)? } is .Ok(rep) {
+                cross_port_new_ok = diff_rc == 1u8
+                    && !rep.ok
+                    && rep.comparison is .Some(cmp)
+                        && cmp.new_count >= 1u64
+                        && cmp.fixed_count >= 1u64
+            }
+            cross_dbg = "same=${same_rc} ${same_out} || diff=${diff_rc} ${diff_out}"
+            stop2.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv2)
+        }
+        std.sys.Net.close_quiet(move l2)
+    }
+
+    // 3. WAI-ARIA AccName precedence (aria-labelledby="lbl" -> "Correct" beats aria-label="Old") + aria-hidden="true" exclusion!
+    let aria_url = "${w.base_url}/aria-accname"
+    let (ok_rc, ok_out) = w2c_cli(w, ["check", aria_url.clone(), "--viewports", "desktop", "--assert-role", "button:Correct", "--settle-ms", "200"])
+    let (old_rc, old_out) = w2c_cli(w, ["check", aria_url.clone(), "--viewports", "desktop", "--assert-role", "button:Old", "--settle-ms", "200"])
+    let (hid_rc, hid_out) = w2c_cli(w, ["check", aria_url, "--viewports", "desktop", "--assert-role", "heading:Hidden Decorative Heading", "--settle-ms", "200"])
+
+    v170_verdict([
+        ("distinct #row2 clip fails compare", row_ok),
+        ("identical crash across two ports matches as pre_existing", cross_port_same_ok),
+        ("different crash across two ports fails as new regression", cross_port_new_ok),
+        ("aria-labelledby takes precedence over aria-label", ok_rc == 0u8 && ok_out.contains("\"ok\":true") && old_rc == 1u8 && old_out.contains("ASSERTION_FAILED")),
+        ("aria-hidden=true subtree excluded from role assertions", hid_rc == 1u8 && hid_out.contains("ASSERTION_FAILED")),
+    ], "row=${row_rc} ${row_out} || ${cross_dbg} || ok=${ok_rc} old=${old_rc} hid=${hid_rc}")
+}
+
+fn check_52_v170_audit_multiset_origin_and_aria_accname() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v170_lab("v170_audit_multiset_origin_and_aria_accname", 52u64)
 }
