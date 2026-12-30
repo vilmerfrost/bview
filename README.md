@@ -3,20 +3,33 @@
   <img src="logo/wordmark-light.svg" alt="bview" height="56">
 </picture>
 
-## Version 1.5.3
+## Version 1.6.0
+
+- **Polling pages can be ready.** `--ignore-polling`, `--wait-text`, `--wait-selector` and `--wait-api` say what "ready" means for your app. See [Pages that never go quiet](#pages-that-never-go-quiet).
+- **`bview map` shows visible text**: headings, status lines, codes, labels and short values, after the element refs.
+- **`bview click` waits for the navigation it starts** and returns the new `url` with `navigated`.
+- **`bview network` filters** by route, status, method and time window.
+- **`bview scenario` finds race conditions** by releasing held API responses in every order. See [Race conditions](#race-conditions).
+- **`bview report` writes one redacted Markdown evidence card.** See [Evidence cards](#evidence-cards).
+- **The daemon listens on a private Unix socket** instead of a TCP port. The kernel checks the user on both ends. `BVIEW_IPC=tcp` brings back loopback TCP.
+- **HTTPS load tests use AWS-LC**, linked statically. No system OpenSSL is needed at run time.
+
+**After an upgrade from 1.5.x**, run `bview down` once when no session is in use, and restart MCP clients. A 1.5.x daemon keeps working for the old commands, but it refuses the new options and names that fix.
+
+## Start here
 
 Start with `bview check http://127.0.0.1:8080/ --a11y --json`. A check needs a URL or an existing session. Use `bview check --help` for options. The CLI validates targets before it starts a browser.
 
-**Script change in 1.5.3** — `check --json` exits 1 when the report has `ok:false`. Capture stdout on failure to keep the report. Relative paths in CLI and MCP requests start in the caller's working directory, including screenshots, audit sources, resumes, ignore files and reports.
+**Scripts:** `check --json` exits 1 when the report has `ok:false`. Capture stdout on failure to keep the report. Relative paths in CLI and MCP requests start in the caller's working directory, including screenshots, audit sources, resumes, ignore files and reports.
 
-- `click` returns the resulting `url` and refuses disabled controls. A timed-out `wait` names the unmet condition and URL.
+- `click` returns the resulting `url` and `navigated`, and refuses disabled controls. A timed-out `wait` names the unmet condition and URL.
 - `press` sends character text and Enter submits forms. Unknown keys, a rejected fill, typing without editable focus and JavaScript exceptions fail the action. MCP `bview_fill` accepts `{"selector":"#search","value":"example","press":"Enter"}` to fill and submit in one call.
 - Chrome dialogs are dismissed and logged in `console`. A busy page keeps its session. The daemon exits when Chrome dies or after 30 minutes idle without sessions or jobs. `doctor --cleanup` skips startup locks and sweeps abandoned Chrome profiles.
 - `audit-status` reports a lost worker as an error. `audit-cancel` leaves finished jobs unchanged.
 
 Use `bview COMMAND --help` for usage. Invalid flags, repeated single-value options, unknown JSON fields (on daemon requests, MCP tool arguments, or `--steps` objects), empty required `value` fields (`press`/`fill`/`type`/`eval`), and missing inputs are strictly rejected with exact valid field lists (zero silent false greens). Multiple isolated `--session ID`s execute concurrently in parallel against one shared daemon via per-session CDP connections and per-session locks.
 
-bview opens web pages in a hidden headless Chrome and tells a coding agent what looks broken, written in pure [Blood](https://blood-lang.org) (`0.0.26`) with zero Node, zero Playwright, zero ImageMagick, and zero Python. It combines an instant `<5 ms` codebase UI+API route scanner (`bview discover` supporting Vue/Nuxt/React/Next/SvelteKit + FastAPI/Flask/custom Python `@*_route` with router/blueprint/Azure Functions `host.json` `/api` prefix resolution/Express/Hono while skipping test files and rejecting JS/TS template interpolations), settle-aware region-grouped ultra-compact element maps (`-98.79%` total JSON bytes vs raw DOM with uniquely stamped `data-bview-ref` attributes, `href`, visible text + aria descriptions, and honest `ready`/`status`), deterministic visual-QA + spacing + WCAG 2.1 accessibility checks (including live `.focus()` clipped focus-ring detection and `::before`/`::after` negative `z-index` pseudo-element contrast resolution), real Chrome monotonic request timings (`content_ready_ms`, `slow_requests[]`, cross-page `repeat_slow_apis[]`), page-by-page persisted resumable & cancellable async whole-site audits (`--async`, `audit-cancel`, `--resume`, `--from-repo`, `--base-url`, `--read-only`, `--require-auth`, `--steps`, `--runs N`), side-by-side multi-role permission diffs (`bview role-diff`), human-readable strictly `<880 KB` sandbox-ready interactive-lightbox HTML reports (`report.html` auto-capturing screenshots whenever enabled, deduplicated razor-sharp `1280 px` `q=82` embedded WebP thumbnails with guaranteed equal per-page slots + opportunistic full-HD sibling PNG upgrade + sandbox preview notice for non-embedded viewports/Clean toggle, working `flex-shrink: 0` Fit + `100%`–`300%` zoom/pan lightbox controls, `page_index`-keyed redirect card matching, plain-English issue titles, collapsed technical details, 1-click `"Copy fix for agent"`, wrapped viewport tags, empty-filter card hiding, and Light/Dark toggle), pure-Blood 5×7 pixel-font callout PNGs with a dedicated `28 px` top banner strip for page-level flags (zero logo overlap!), HTTP/1.1 + HTTPS TLS 1.3 Keep-Alive virtual-user load testing with gradual ramp-up & extended latency histograms, zero-knowledge 1Password blind login (`bview_login` accepting `url` directly with `60 s` Touch ID IPC timeout + `login-status` + automatic screenshot password masking), and a live background visual QA watcher.
+bview opens web pages in a hidden headless Chrome and tells a coding agent what looks broken, written in pure [Blood](https://blood-lang.org) (`0.0.28`) with zero Node, zero Playwright, zero ImageMagick, and zero Python. It combines an instant `<5 ms` codebase UI+API route scanner (`bview discover` supporting Vue/Nuxt/React/Next/SvelteKit + FastAPI/Flask/custom Python `@*_route` with router/blueprint/Azure Functions `host.json` `/api` prefix resolution/Express/Hono while skipping test files and rejecting JS/TS template interpolations), settle-aware region-grouped ultra-compact element maps (`-98.79%` total JSON bytes vs raw DOM with uniquely stamped `data-bview-ref` attributes, `href`, visible text + aria descriptions, and honest `ready`/`status`), deterministic visual-QA + spacing + WCAG 2.1 accessibility checks (including live `.focus()` clipped focus-ring detection and `::before`/`::after` negative `z-index` pseudo-element contrast resolution), real Chrome monotonic request timings (`content_ready_ms`, `slow_requests[]`, cross-page `repeat_slow_apis[]`), page-by-page persisted resumable & cancellable async whole-site audits (`--async`, `audit-cancel`, `--resume`, `--from-repo`, `--base-url`, `--read-only`, `--require-auth`, `--steps`, `--runs N`), side-by-side multi-role permission diffs (`bview role-diff`), human-readable strictly `<880 KB` sandbox-ready interactive-lightbox HTML reports (`report.html` auto-capturing screenshots whenever enabled, deduplicated razor-sharp `1280 px` `q=82` embedded WebP thumbnails with guaranteed equal per-page slots + opportunistic full-HD sibling PNG upgrade + sandbox preview notice for non-embedded viewports/Clean toggle, working `flex-shrink: 0` Fit + `100%`–`300%` zoom/pan lightbox controls, `page_index`-keyed redirect card matching, plain-English issue titles, collapsed technical details, 1-click `"Copy fix for agent"`, wrapped viewport tags, empty-filter card hiding, and Light/Dark toggle), pure-Blood 5×7 pixel-font callout PNGs with a dedicated `28 px` top banner strip for page-level flags (zero logo overlap!), HTTP/1.1 + HTTPS TLS 1.3 Keep-Alive virtual-user load testing with gradual ramp-up & extended latency histograms, zero-knowledge 1Password blind login (`bview_login` accepting `url` directly with `60 s` Touch ID IPC timeout + `login-status` + automatic screenshot password masking), and a live background visual QA watcher.
 
 ## What it checks
 
@@ -40,12 +53,13 @@ Every `check` and `audit` report includes an unambiguous `status` enum (`"pass" 
 Every version keeps to these invariants:
 
 - Chrome stays strictly headless (`--headless=new`). No window opens, no Dock icon bounces, and nothing steals focus.
-- It uses an isolated temporary profile (`0700`), never your personal browser profile, and binds strictly to `127.0.0.1:<ephemeral>`.
+- It uses an isolated temporary profile (`0700`), never your personal browser profile, and Chrome binds strictly to `127.0.0.1:<ephemeral>`.
+- The daemon listens on a `0600` Unix socket in a `0700` directory: `<state dir>/ipc/daemon.sock`, or `/tmp/bview-<uid>/` when that path is too long. Both ends check the other's user through the kernel, the client also checks the daemon's PID, and every request carries a token. `BVIEW_IPC=tcp` selects loopback TCP. bview also falls back to it when no socket can be bound. `bview status --json` shows which one is in use as `ipc`.
 - **Parallel sessions & per-session busy protection:** Each `--session ID` gets its own isolated CDP `BrowserContext` AND its own dedicated WebSocket connection inside the concurrent daemon worker pool, so parallel agents or desktop + mobile sessions run concurrently without blocking, clobbering, or colliding (including serialized cold-start locking so parallel launches attach to ONE daemon). Concurrent requests targeting the **same** busy `--session ID` receive structured `status: "busy"` (with `elapsed_ms`, `active_op`, `progress`, `run_dir`, `still_running: true`) — bview NEVER kills an active daemon or spawns a duplicate! `bview doctor --cleanup` cleanly stops orphaned/stale daemons AND idle `0`-session daemons (leaving `daemon=false, chrome_procs=0`), while keeping busy daemons with active sessions or running audits alive (`skipped_busy: true`).
 - Every logical `--session` gets its own isolated CDP `Target.createBrowserContext`. Calling any session-operating command other than `open` (or `login` with `url`) with a missing or closed `--session` returns `ok: false, status: "session_lost", error_code: "session_lost"`.
 - `Authorization`, `Bearer`, `Cookie`, `Set-Cookie`, `X-API-Key`, and `input[type=password]` values are redacted across all CLI, MCP, console, and network outputs — and every visible password input box is masked with a solid dark redaction rectangle on all screenshots.
 - `bview login` accepts `--url` / `url` directly (auto-opening a session if needed), uses a `60,000 ms` daemon IPC timeout for 1Password Touch ID approval, enforces strict `0600` allowlist permissions, verifies live `window.location.origin`, skips `"Show password"`, requires mandatory login proof, zeroizes credential buffers, and sets `blind_locked = true`.
-- `bview load` defaults to loopback-only (`localhost`, `127.0.0.1`, `[::1]`), uses HTTP/1.1 + HTTPS TLS 1.3 Keep-Alive connection reuse with separate `avg_connect_ms`, gradual ramp-up (`--ramp-ms`), exact `status_codes` breakdown, `ok_p50`/`ok_p95`/`ok_p99` + `p95_capped`/`p99_capped`, `small_sample_warning` / `near_timeout_warning`, multi-URL scenarios, latency histograms, and automatic circuit breaker (`--max-error-pct`).
+- `bview load` defaults to loopback-only (`localhost`, `127.0.0.1`, `[::1]`), uses HTTP/1.1 + HTTPS TLS 1.3 (AWS-LC, certificates always verified) Keep-Alive connection reuse with separate `avg_connect_ms`, gradual ramp-up (`--ramp-ms`), exact `status_codes` breakdown, `ok_p50`/`ok_p95`/`ok_p99` + `p95_capped`/`p99_capped`, `small_sample_warning` / `near_timeout_warning`, multi-URL scenarios, latency histograms, and automatic circuit breaker (`--max-error-pct`).
 - `--read-only` / `read_only: true` refuses clicking mutating/destructive action controls (`Delete`, `Remove`, `Publish`, `Approve`, `Save`, `Submit`, `Pay`, `Charge`, `Generate`, `Re-run`/`Rerun`, `Sync`, `Invite`, `Request changes`, `Start run`, `Cancel`, `Send`, `Trigger`, `Reset`, `Archive`, `Revoke`, `Promote`, `Deploy`, `Create`, `Run now`, `Retry`) and bulk mutating controls (`Approve all`, `Delete all`, `Publish all`, etc.) even when marked `role="tab"`, while allowing pure navigation tabs (`Review & Publish`) and non-mutating `<a href>` nav links.
 - `BVIEW_OFF=1` acts as an instant kill switch (`exit 78` in CLI, `{"bypassed":true}` in MCP, `0` Chrome spawns).
 
@@ -58,12 +72,13 @@ bview up | down | status | doctor [--cleanup] [--json]
 # Instant (<5ms) codebase UI+API route discovery (Vue/Nuxt/React/Next/SvelteKit + FastAPI/Express/Hono/Azure)
 bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--crawl] [--param k=v] [--json]
 
-# Navigation, upgraded region-grouped map, single-page check & whole-site resumable/async audit
-bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [--settle-ms N] [--json]
-bview nav <url> [--session ID] [--read-only] [--settle-ms N] [--json]
-bview map [<url>] [--session ID] [--viewport ...] [--full] [--settle-ms N] [--json]
-bview check (<url> | --session ID) [--viewports ...] [--steps JSON] [--runs N] [--a11y] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
-bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
+# READY = [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling]
+# Navigation, region-grouped map with visible text, single-page check & whole-site resumable/async audit
+bview open <url> [--session ID] [--viewport desktop|iphone15|WxH] [--read-only] [READY] [--settle-ms N] [--json]
+bview nav <url> [--session ID] [--read-only] [READY] [--settle-ms N] [--json]
+bview map [<url>] [--session ID] [--viewport ...] [--full] [READY] [--settle-ms N] [--json]
+bview check (<url> | --session ID) [--viewports ...] [--steps JSON] [--runs N] [--a11y] [READY] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
+bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [READY] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
 bview audit-status <job_id|run_dir> [--json]
 bview audit-cancel <job_id|run_dir> [--json]
 
@@ -71,6 +86,10 @@ bview audit-cancel <job_id|run_dir> [--json]
 bview role-diff --urls CSV --sessions admin:s1,reviewer:s2,readonly:s3 [--settle-ms N] [--json]
 bview ignore --add <pattern> [--kind K] [--page P] [--out PATH] [--json]
 bview clean [--older-than-hours N] [--json]
+
+# Race conditions & redacted Markdown evidence card
+bview scenario <file.json> [--order b,a] [--session ID] [--viewport ...] [--settle-ms N] [--timeout-ms N] [--json]
+bview report (<url> | --session ID) [--out card.md] [--full-page] [--route R] [--status S] [--method M] [--since-ms N] [--until-ms N] [--all-network] [READY] [--json]
 
 # Pure-Blood PNG pixel-diff & crimson callout annotation
 bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--settle-ms N] [--json]
@@ -93,15 +112,88 @@ bview press <key> [--session ID] [--json]
 bview wait [<selector-or-ms>] [--text STR] [--gone-text STR] [--gone-selector CSS] [--url-contains STR] [--session ID] [--timeout-ms N] [--json]
 bview eval <js> [--session ID] [--json]
 bview console [--session ID] [--json]
-bview network [--session ID] [--all-network] [--json]
-bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [--settle-ms N] [--json]
+bview network [--session ID] [--route R] [--status S] [--method M] [--since-ms N] [--until-ms N] [--all-network] [--json]
+bview screenshot <out.png> [--session ID] [--viewport ...] [--full-page] [READY] [--settle-ms N] [--json]
 bview sessions [--json]
 bview close <session_id> [--json]
 
-# Dedicated stdio JSON-RPC 2.0 MCP server (21 tools, compact tools/list under 6,144 bytes for a one-digit request ID) & adversarial self-test suite
+# Dedicated stdio JSON-RPC 2.0 MCP server (23 tools, compact tools/list under 6,144 bytes for a one-digit request ID) & adversarial self-test suite
 bview mcp
-bview torture-check --all [--json]
+bview torture-check [--all | --only 1,5,41] [--json]
 ```
+
+## Pages that never go quiet
+
+By default a page is ready when it has loaded, shows no loading indicator, and has no network traffic for 250 ms. A dashboard that polls never gets there, so it reports `ready:false` or `SETTLE_CAPPED` after the full settle time. `settle_reason` then says why. Tell bview what ready means:
+
+```sh
+bview open http://127.0.0.1:5173/jobs --session s --ignore-polling
+bview check http://127.0.0.1:5173/jobs --wait-text "3 jobs running" --json
+bview map --session s --wait-selector "#results" --wait-api "/api/jobs"
+```
+
+| Flag | Ready when |
+|---|---|
+| `--wait-text T` | the text is visible |
+| `--wait-selector CSS` | the element is visible |
+| `--wait-api R` | a response from this route has arrived, with any status |
+| `--ignore-polling` | the network is quiet, apart from GET requests that the page repeats. Stays on for the session |
+
+- `--wait-*` flags combine, and all of them must hold. They replace the network rule, not the page rules: fonts, images and loading indicators must still finish. So a spinner still fails the check.
+- An unmet rule gives `ready:false` with `"settle_reason":"waiting_for(text=...)"`, and `check` exits 1.
+- A repeat counts as polling only for an XHR/fetch GET that already finished on this page. A navigation or a write (such as a POST) resets this, because the page then reads real new data. A long poll that never answers is not a repeat, so use a `--wait-*` flag for it.
+- With `check <url> --steps`, the rule applies to the page before the steps. Add a `wait` step for the page after them.
+- MCP takes the same rules as one object: `"ready":{"text":"...","selector":"...","api":"...","ignore_polling":true}`.
+
+## Race conditions
+
+Two requests can finish in the opposite order from the one you tested. `bview scenario` makes that happen on purpose. It holds the responses you name, runs the steps, and then releases the responses in each order on a fresh tab.
+
+```json
+{
+  "name": "tenant switch",
+  "url": "http://127.0.0.1:5173/",
+  "hold": [{"id": "a", "route": "/api/tenant/a"}, {"id": "b", "route": "/api/tenant/b"}],
+  "steps": [{"action": "click", "selector": "#a"}, {"action": "click", "selector": "#b"}],
+  "watch": "#tenant-name",
+  "assert": [{"text": "Tenant b"}, {"api": "/api/tenant/", "status": "200", "count": 2}]
+}
+```
+
+```text
+$ bview scenario race.json
+bview scenario [diverged] tenant switch http://127.0.0.1:5173/ (2 order(s), 3707 ms)
+  [pass] a -> b
+    ...
+  [assert_failed] b -> a
+    release:b: http://127.0.0.1:5173/ "Tenant" | Tenant b
+    release:a: http://127.0.0.1:5173/ "Tenant" | Tenant a
+    FAIL text Tenant b
+  The page ends in a different state per order (compared: url, heading, #tenant-name).
+  rerun one order: --order b,a
+```
+
+- **Result:** `pass`, `diverged` (the end state depends on the order), `assert_failed`, `race_not_exercised` (a hold never matched, so nothing was proven) or `error`. Only `pass` exits 0.
+- **Each run reports** the responses that were outstanding together, `completion_order`, `canceled` requests that the page aborted itself, a sample of URL, heading and `watch` after each release, `navigations` and `redirects`.
+- **Orders:** by default the listed order and its reverse. Set `orders` for others (at most 6), or `--order b,a` to repeat one.
+- **Holds** match XHR and fetch requests, at most 5. Without `steps`, the page load itself is held. Without `hold`, the file is a plain multi-step test.
+- **Asserts:** `text`, `gone_text`, `selector`, `gone_selector`, `url_contains`, `api` with optional `status` and `count`, and `no_console_errors`. A request that the page aborts does not count as a call. `ready` takes the rules of the previous section.
+- `--session ID` uses the cookies of that session in new tabs. The session's own tab stays where it is.
+
+## Evidence cards
+
+```sh
+bview report http://127.0.0.1:5173/orders --out evidence.md --route /api/
+bview report --session s --status 5xx
+```
+
+The card holds the URL, title, heading, HTTP status, readiness, console errors, matching HTTP calls (failures first) and a link to a PNG that is written next to it with the same name. Without `--out` it goes to a private run folder that `bview clean` removes. The command prints the Markdown, or JSON with `--json`.
+
+Secrets, email addresses and URL query values are removed from the text, and page text sits in code spans, so it cannot break the table or mention anyone. The screenshot hides password fields only. Look at it before you share it.
+
+## Network filters
+
+`bview network --route "/api/*" --status 4xx,5xx --since-ms 5000` shows only what matters. A route that ends in `*` matches the start of the path. Other text matches any part of the URL. `--status` takes codes, classes, `failed` and `pending`. `--since-ms N` keeps requests that started in the last N ms, and `--until-ms N` keeps those that started at least N ms ago. A named route, status or method also shows matching assets and cache hits, which the default view hides. Each entry has `age_ms`. The last 200 requests are kept.
 
 ## Select local files
 
@@ -160,7 +252,9 @@ bview audit /,/settings --base-url http://127.0.0.1:5173 --viewports desktop,iph
 
 ## Measured numbers
 
-Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.7 MB` / `4,976,034 B` native binary):
+The 1.6.0 release binary is `7.2 MB` on Apple Silicon and `8.7 MB` on Linux x86_64, with AWS-LC included. Its timings are in [BENCHMARKS.md](BENCHMARKS.md).
+
+Measured earlier on Apple Silicon macOS with a Blood `0.0.25` release build (`4.7 MB`):
 
 - **Razor-sharp WebP zoomable sandbox-ready `report.html` (hard `< 880 KB` cap, guaranteed per-page slot):** **`263,190 B` (`257.0 KB`)** for a **17-page × 2-viewport** audit (valid `data:image/webp;base64,` embedded for **ALL `17/17` pages** including page 17 `/products/97000050758`!), **`273,537 B` (`267.1 KB`)** for a **16-page × 4-viewport** audit (`64` full-HD sibling PNG pairs + `16` crisp `1280 px` `q=82` WebPs!), and **`74.6 KB`–`87.0 KB`** for 2-page × 2-viewport reports — with `flex-shrink: 0` working `150%`/`200%`/`300%` lightbox zoom (`1312 px → 3840 px` verified live in Chrome) + drag-to-pan, sandboxed preview notice (`"Full-HD PNGs & all viewports available when opened in browser"`), `page_index`-keyed redirect card matching (`/` → `/overview` table & card always agree), opportunistic full-HD sibling PNG upgrade (`data-full`), plain-English issue titles, collapsed `<details>` technical selectors, 1-click `"Copy fix for agent"`, wrapped viewport tags, empty-filter card hiding, and Light/Dark toggle
 - **Bulletproof `ref` clicks & settle-aware `bview map`:** `bview_map` stamps every mapped DOM element with a unique `data-bview-ref="eN"` attribute, stores full unique `:nth-child` paths + bounding-box centers that only match again with the same tag and label (zero wrong-row clicks on identical-class rows!), and runs `wait_for_page_settle` honoring `settle_ms` before snapshotting (honestly reporting `ready: false, settle_capped: true` when capped)
@@ -169,7 +263,7 @@ Verified on Apple Silicon macOS with Blood `0.0.25` release build (`4.7 MB` / `4
 - **50-user HTTP/1.1 Keep-Alive load test:** **`24,986–36,182 req/s`**, `p50=0.96–1.40 ms`, `p95=1.16–2.45 ms`, `p99=1.31–3.35 ms`, **`13.1 MB` RSS**; Keep-Alive reused `4` TCP connections for `618` requests across 2 URLs; distinct `active_req_per_sec` vs `wall_req_per_sec` on slow tails + 9 extended latency histogram buckets (`<=50ms`..`>10s`)
 - **Async auth audits, token-gated routes, cancellation & lifecycle cleanup:** `--async` preserves authenticated `session_id` via shared CDP browser context, exempts token-gated routes (`/invite`, `/reset-password`, `/verify`, `/logout`, etc.) as `status: "redirected"` without aborting, trips `status: "auth_lost"` on first non-exempt failure or 2 consecutive non-exempt login redirects, `bview audit-cancel` stops active jobs in `59 ms`, `bview_login` accepts `url` directly, and `bview doctor --cleanup` stops idle `0`-session daemons (`daemon=false, chrome_procs=0`) while skipping busy daemons (`skipped_busy: true`)
 - **Signal precision & expanded read-only guard:** `0` false alarms on `23.98 px` rounded targets, `>= 2 px` focus clearance, negative `z-index` `::before`/`::after` ink-stamp `<mark>` backgrounds, shared category badges (`"Remote & Fleet"`) on sibling cards with distinct `<h3>` titles, stacked vertical `<li>`/`<div>`/`<tr>` list rows with parent 1px borders, open `role="listbox"` dropdowns, uniform CSS grids, and bordered switch rows; catches live `.focus()` cut-off focus rings, standalone buttons touching adjacent cards at `1280 px+`, and below-fold (`y >= 1900 px`) `3×` nested `<span class="badge">Untagged</span>` or `<button>` thumbnail cards (`DUPLICATE_ITEM_LABEL`)
-- **Adversarial torture suite for 1.5.3** includes 40 checks on macOS `arm64` and Linux `x86_64`.
+- **Adversarial torture suite for 1.6.0** includes 46 checks on macOS `arm64` and Linux `x86_64`.
 
 See [DESIGN.md](DESIGN.md), [BENCHMARKS.md](BENCHMARKS.md), and [STATUS.md](STATUS.md) for architecture and full measurements.
 
@@ -183,10 +277,12 @@ Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl
 blood check
 blood lint
 blood test
-blood build --release -o ./bview   # requires Blood 0.0.26
+blood build --release -o ./bview   # requires Blood 0.0.28 and a C compiler
 ./bview doctor --json
 ./bview torture-check --all
 ```
+
+The HTTPS test needs `openssl` on `PATH`. The first build downloads the AWS-LC archive that `tls.awslc` pins by SHA-256. Later builds work offline.
 
 ## License
 

@@ -1,15 +1,19 @@
 Package {
     name: "bview"
-    version: "1.5.3"
+    version: "1.6.0"
+    toolchain: "0.0.28"
     entry: "bview.main"
     ffi: Ffi {}
     deps: [
-        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "839f35092bdcdc82355c5e0a6dfef49075e0d879" }, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        // AWS-LC, linked statically from a pinned archive. Signed-in load tests send real session cookies,
+        // and `tls.Unaudited` is not meant for that.
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "ad4e056526c23d89d77528fbc64b3ecd3861dc85" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }

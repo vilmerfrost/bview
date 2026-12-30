@@ -1,0 +1,251 @@
+namespace bview
+
+// `bview report`: one redacted Markdown evidence card for a page
+
+const CARD_MAX_ERRORS: u64 = 10u64
+const CARD_MAX_CALLS: u64 = 25u64
+
+@derive(std.Json)
+struct CardPage {
+    url: str = "",
+    title: str = "",
+    headings: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct CardCall {
+    method: str,
+    status: i64,
+    url: str,
+    duration_ms: u64,
+    @std.Json(omit_empty)
+    error: str = "",
+}
+
+@derive(std.Json)
+pub struct CardReport {
+    pub ok: bool,
+    pub path: str,
+    pub screenshot_path: str,
+    pub url: str,
+    pub title: str,
+    pub heading: str,
+    pub http_status: i64,
+    pub viewport: str,
+    pub ready: bool,
+    @std.Json(omit_empty)
+    pub settle_reason: str = "",
+    @std.Json(omit_empty)
+    pub auth_redirect: str = "",
+    pub console_errors: Vec<str>,
+    pub calls_total: u64,
+    pub calls_shown: u64,
+    calls: Vec<CardCall>,
+    pub captured_at: str,
+    pub markdown: str = "",
+    pub elapsed_ms: u64 = 0u64,
+}
+
+fn mask_emails(s: str) -> str {
+    let words: Vec<str> = Vec.new()
+    for w in s.split(" ") {
+        let at: Option<u64> = try { w.find("@")? }
+        let is_mail = match at {
+            .Some(i) => i > 0u64 && str_slice_copy(w, i + 1u64, w.len()).contains("."),
+            .None => false,
+        }
+        words.push(if is_mail { "[EMAIL]" } else { w.clone() })
+    }
+    std.text.join(words, " ")
+}
+
+// One line of page text that is safe to paste: no secrets, no email addresses, bounded length
+fn card_text(raw: str, max: u64) -> str {
+    let flat = std.text.join(raw.split_whitespace(), " ")
+    let clean = mask_emails(bsafe.redact.redact(redact_text(flat)))
+    if clean.len() > max { "${str_slice_copy(clean, 0u64, max)}..." } else { clean }
+}
+
+// Keep the path and the query names. Query values and fragments can hold tokens or personal data.
+fn card_url(raw: str) -> str {
+    let bare = match try { raw.find("#")? } { .Ok(h) => str_slice_copy(raw, 0u64, h), .Err(_) => raw.clone() }
+    let q = match try { bare.find("?")? } { .Ok(i) => i, .Err(_) => return card_text(bare, 300u64) }
+    let names: Vec<str> = Vec.new()
+    let query = str_slice_copy(bare, q + 1u64, bare.len())
+    for pair in query.split("&") {
+        let name = match try { pair.find("=")? } { .Ok(e) => str_slice_copy(pair, 0u64, e), .Err(_) => pair.clone() }
+        if !name.is_empty() { names.push("${name}=...") }
+    }
+    card_text("${str_slice_copy(bare, 0u64, q)}?${std.text.join(names, "&")}", 300u64)
+}
+
+// Show untrusted text as a code span: no Markdown, HTML, table cell or @mention can escape it
+fn md_code(s: str) -> str {
+    let one = s.replace("`", "'").replace("|", "\\|").replace("\n", " ").trim()
+    if one.is_empty() { "-" } else { "`${one}`" }
+}
+
+fn console_error_texts(entries: Vec<ConsoleEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in entries {
+        if e.is_exception || e.level == "error" || e.level == "assert" { out.push(e.text.clone()) }
+    }
+    out
+}
+
+fn build_card_markdown(rep: CardReport, image: str, filter: NetFilter) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("## Page evidence: ${md_code(if rep.heading.is_empty() { rep.title } else { rep.heading })}\n\n| Field | Value |\n|---|---|\n")
+    out.push_str("| URL | ${md_code(rep.url)} |\n| Title | ${md_code(rep.title)} |\n| Heading | ${md_code(rep.heading)} |\n")
+    out.push_str("| HTTP status | ${if rep.http_status > 0i64 { "${rep.http_status}" } else { "-" }} |\n| Viewport | ${rep.viewport} |\n")
+    out.push_str("| Ready | ${if rep.ready { "yes" } else { "no, ${md_code(rep.settle_reason)}" }} |\n")
+    if !rep.auth_redirect.is_empty() { out.push_str("| Sign-in | ${md_code(rep.auth_redirect)} |\n") }
+    out.push_str("| Captured | ${rep.captured_at} |\n\n![Screenshot](${image.replace(" ", "%20")})\n\n### Console errors (${rep.console_errors.len()})\n\n")
+    if rep.console_errors.is_empty() { out.push_str("None.\n") }
+    for i in 0u64..rep.console_errors.len() {
+        if i == CARD_MAX_ERRORS {
+            out.push_str("- ${rep.console_errors.len() - i} more\n")
+            break
+        }
+        out.push_str("- ${md_code(rep.console_errors[i])}\n")
+    }
+    let picks: Vec<str> = Vec.new()
+    if !filter.route.is_empty() { picks.push("route ${filter.route}") }
+    if !filter.status.is_empty() { picks.push("status ${filter.status}") }
+    if !filter.method.is_empty() { picks.push("method ${filter.method}") }
+    if filter.since_ms is .Some(ms) { picks.push("last ${ms} ms") }
+    if filter.until_ms is .Some(ms) { picks.push("older than ${ms} ms") }
+    out.push_str("\n### HTTP calls (${rep.calls_shown} of ${rep.calls_total}${if picks.is_empty() { "" } else { ", ${md_code(std.text.join(picks, ", "))}" }})\n\n")
+    if rep.calls.is_empty() {
+        out.push_str("None matched.\n")
+    } else {
+        out.push_str("| Method | Status | Time | URL |\n|---|---|---|---|\n")
+        for c in rep.calls {
+            let status = if c.status > 0i64 { "${c.status}" } else if c.error.is_empty() { "pending" } else { "failed ${md_code(c.error)}" }
+            out.push_str("| ${md_code(c.method)} | ${status} | ${c.duration_ms} ms | ${md_code(c.url)} |\n")
+        }
+    }
+    out.push_str("\n_Text: secrets, email addresses and URL query values are removed. The screenshot hides password fields only, so check it before you share it._\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn capture_card(
+    req: DaemonRequest,
+    timeout: u64,
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+) -> CardReport needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let t = std.time.Timer.start()
+    let _ = parse_status_rules((req.net ?? NetFilter {}).status)?
+    apply_ready_rules(mut sess, req.ready)
+    if req.url.is_empty() {
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, req.settle_ms, sess.ready)?
+        sess.last_network_error = ""
+        sess.record_settle(sr)
+    } else {
+        session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)?
+    }
+    let js = "(() => { const seen = [...document.querySelectorAll('h1,h2,h3,[role=\"heading\"]')].filter(e => e.getBoundingClientRect().height > 0).map(e => (e.innerText || '').trim().slice(0, 200)).filter(Boolean); return JSON.stringify({url: location.href, title: document.title || '', headings: seen.slice(0, 5)}); })()"
+    let raw = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    let page = try { std.json.decode<CardPage>(raw)? } catch { e => fail berr("report_decode", e.format()) }
+    sess.last_seen_url = page.url.clone()
+
+    let md_path = if req.out_path.is_empty() {
+        let dir = planned_run_dir()
+        ensure_dir_0700(default_runs_dir())
+        ensure_dir_0700(dir)
+        std.path.join(dir, "report.md")
+    } else {
+        req.out_path.clone()
+    }
+    let png_path = if md_path.ends_with(".md") { "${str_slice_copy(md_path, 0u64, md_path.len() - 3u64)}.png" } else { "${md_path}.png" }
+    let _ = session_screenshot_opts(mut client, mut sess, png_path, req.full_page)?
+    set_file_0600_quiet(png_path)
+    client.drain_events(20u64)?
+
+    let errors: Vec<str> = Vec.new()
+    for e in console_error_texts(client.get_console(sess.cdp_session_id)) { errors.push(card_text(e, 300u64)) }
+    let filter = match req.net { .Some(f) => f.clone(), .None => NetFilter {} }
+    let picked = select_network_entries(client.get_network(sess.cdp_session_id), req.all_network, filter, wall_now_ms())?
+    let calls: Vec<CardCall> = Vec.new()
+    // Failures first, so that the limit never hides them
+    for want_failed in [true, false] {
+        for e in picked {
+            let failed = !e.unfinished && (!e.ok || e.status >= 400i64)
+            if failed == want_failed && calls.len() < CARD_MAX_CALLS {
+                calls.push(CardCall { method: e.method.clone(), status: e.status, url: card_url(e.url), duration_ms: e.duration_ms, error: card_text(e.error_text, 80u64) })
+            }
+        }
+    }
+    let requested = if req.url.is_empty() { page.url.clone() } else { req.url.clone() }
+    let status = main_document_status(client, sess, page.url)
+    let rep = CardReport {
+        ok: true,
+        path: md_path.clone(),
+        screenshot_path: png_path.clone(),
+        url: card_url(page.url),
+        title: card_text(page.title, 200u64),
+        heading: if page.headings.is_empty() { "" } else { card_text(page.headings[0], 200u64) },
+        http_status: status,
+        viewport: "${sess.viewport.name} (${sess.viewport.width}x${sess.viewport.height})",
+        ready: sess.last_settle_ready && sess.last_network_error.is_empty(),
+        settle_reason: client.settle_reason(sess),
+        auth_redirect: check_auth_redirect_reason(requested, page.url, status, !req.session_id.is_empty()),
+        console_errors: move errors,
+        calls_total: picked.len(),
+        calls_shown: calls.len(),
+        calls: move calls,
+        captured_at: std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1000000000i64 * 1000000000i64 }),
+    }
+    rep.markdown = build_card_markdown(rep, std.path.file_name(png_path) ?? "report.png", filter)
+    ensure_parent_dir(md_path)?
+    try { std.sys.write_text(md_path, rep.markdown)? } catch { e => fail berr("report_write", "failed to write report: ${e.path}") }
+    set_file_0600_quiet(md_path)
+    sess.last_used_ms = now_ms()
+    rep.elapsed_ms = t.elapsed_ms()
+    rep
+}
+
+fn handle_report_request(
+    req: DaemonRequest,
+    timeout: u64,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !req.url.is_empty() {
+        if try { parse_http_url(req.url)? } is .Err(e) { return daemon_err("invalid_url", e.message) }
+    }
+    let got = if req.session_id.is_empty() && !req.url.is_empty() {
+        try { get_or_create_session(mut client, mut sessions, "report", req.viewport)? }
+    } else {
+        try { require_existing_session(mut client, mut sessions, req.session_id, req.viewport)? }
+    }
+    let sess = match move got {
+        .Ok(s) => move s,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
+    let out = match try { capture_card(req, timeout, mut client, mut sess)? } {
+        .Ok(rep) => daemon_ok(std.json.encode(rep)),
+        .Err(e) => daemon_err(e.code, e.message),
+    }
+    sessions.insert(sess.session_id.clone(), move sess)
+    out
+}
+
+test "v160 the evidence card removes secrets and can not be broken by page text" {
+    let link = card_url("https://h.example/a/b?token=abc123&tab=x#id_token=zzz")
+    assert link.starts_with("https://h.example/a/b?token=") && link.ends_with("&tab=...") && !link.contains("abc123") && !link.contains("zzz")
+    assert card_text("Mail  bob@example.com\n now", 80u64) == "Mail [EMAIL] now"
+    assert !card_text("Authorization: Bearer sk-live-secret12345", 200u64).contains("secret12345")
+    assert md_code("a|b `x` <img src=x> @team\n# h") == "`a\\|b 'x' <img src=x> @team # h`"
+    let rep = CardReport {
+        ok: true, path: "/x/card.md", screenshot_path: "/x/card.png", url: "http://h/", title: "T", heading: "Orders | 1", http_status: 200i64, viewport: "desktop (1440x900)", ready: false,
+        settle_reason: "waiting_for(text=x)", console_errors: ["boom `x`"], calls_total: 3u64, calls_shown: 1u64,
+        calls: [CardCall { method: "GET", status: 500i64, url: "http://h/api?q=...", duration_ms: 12u64 }], captured_at: "2026-01-01T00:00:00Z",
+    }
+    let md = build_card_markdown(rep, "my card.png", NetFilter { route: "/api", status: "5xx" })
+    for want in ["`Orders \\| 1`", "![Screenshot](my%20card.png)", "Console errors (1)", "HTTP calls (1 of 3, `route /api, status 5xx`)", "| `GET` | 500 | 12 ms |", "no, `waiting_for(text=x)`"] {
+        assert md.contains(want)
+    }
+    assert !md.contains("/x/")
+}

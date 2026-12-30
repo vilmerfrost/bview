@@ -2,7 +2,7 @@ namespace bview
 
 // Lightweight Background Pool Daemon (`bview __daemon`)
 // Manages ONE shared headless Chrome, isolated browser contexts per session_id,
-// idle TTL reaping, and line-delimited JSON IPC over 127.0.0.1:<ephemeral_port>.
+// idle TTL reaping, and line-delimited JSON IPC over a private Unix socket (`ipc.blood`).
 
 fn daemon_idle_expired(last_active_ms: u64, now: u64, active: bool) -> bool {
     !active && now >= last_active_ms && now - last_active_ms >= 1800000u64
@@ -294,6 +294,7 @@ fn check_stateless(
                     flag_ellipsis: req.flag_ellipsis,
                     a11y: req.a11y,
                     steps_json: req.steps_json.clone(),
+                    ready: ready_rules_or_default(req.ready),
                     visual: if is_last { vis.clone() } else { VisualOpts {} },
                 },
             )?
@@ -457,6 +458,7 @@ fn handle_check_request(
         .Ok(s) => move s,
         .Err(e) => return daemon_err(e.code, e.message),
     }
+    apply_ready_rules(mut sess, req.ready)
     let out = check_on_session(req, timeout, vps, vis, paths, mut client, mut sess)
     sessions.insert(sess.session_id.clone(), move sess)
     out
@@ -596,6 +598,7 @@ fn handle_audit_request(
         portable_html: req.portable_html,
         read_only: req.read_only,
         require_auth: req.require_auth,
+        ready: ready_rules_or_default(req.ready),
         state_dir: state_dir.clone(),
         daemon_pid: st.daemon_pid,
     }
@@ -632,7 +635,7 @@ fn handle_load_request(
     req: DaemonRequest,
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
-) -> DaemonResponse needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> DaemonResponse needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let sid = if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
     let eff_load_sid = if !req.session_id.is_empty() {
         req.session_id.clone()
@@ -774,7 +777,7 @@ fn handle_session_request(
     }
     let out = if cmd == "click" {
         match try { session_click_opts(mut client, mut sess, act_opts)? } {
-            .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)},\"url\":${json_quote(redact_text(sess.last_seen_url))}}"),
+            .Ok(sel) => daemon_ok("{\"clicked\":true,\"selector\":${json_quote(sel)},\"url\":${json_quote(redact_text(sess.last_seen_url))},\"navigated\":${sess.last_click_navigated}}"),
             .Err(e) => {
                 let want = ref_target(sess, "click", act_opts.selector, act_opts.ref_id, act_opts.by_ref)
                 session_failure(mut client, mut sess, want, e)
@@ -837,12 +840,13 @@ fn handle_session_request(
             daemon_ok(std.json.encode(entries))
         }
     } else if cmd == "network" {
-        let drain_res = try { client.drain_events(40u64)? }
-        if drain_res is .Err(e) {
-            daemon_err(e.code, e.message)
-        } else {
-            let entries = filter_network_entries(client.get_network(sess.cdp_session_id), req.all_network)
-            daemon_ok(std.json.encode(entries))
+        let picked = try {
+            client.drain_events(40u64)?
+            select_network_entries(client.get_network(sess.cdp_session_id), req.all_network, req.net ?? NetFilter {}, wall_now_ms())?
+        }
+        match move picked {
+            .Ok(entries) => daemon_ok(std.json.encode(entries)),
+            .Err(e) => daemon_err(e.code, e.message),
         }
     } else if cmd == "login-status" {
         match try { session_login_status(mut client, mut sess)? } {
@@ -850,6 +854,7 @@ fn handle_session_request(
             .Err(e) => daemon_err(e.code, e.message),
         }
     } else if cmd == "screenshot" {
+        apply_ready_rules(mut sess, req.ready)
         let vp_err: Option<BviewError> = .None
         if !req.viewport.is_empty() {
             let vp_res = try {
@@ -863,7 +868,7 @@ fn handle_session_request(
         match vp_err {
             .Some(e) => daemon_err(e.code, e.message),
             .None => {
-                match try { wait_for_page_settle(mut client, sess.cdp_session_id, req.settle_ms)? } {
+                match try { wait_for_page_settle(mut client, sess.cdp_session_id, req.settle_ms, sess.ready)? } {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
@@ -887,7 +892,7 @@ fn handle_daemon_request(
     state_dir: str,
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
-) -> (DaemonResponse, bool) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+) -> (DaemonResponse, bool) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks } {
     if req.token != st.token {
         return (daemon_err("unauthorized", "invalid daemon auth token"), false)
     }
@@ -910,6 +915,7 @@ fn handle_daemon_request(
             chrome_bin: st.chrome_bin.clone(),
             session_count: sessions.len(),
             ws_url: st.ws_url.clone(),
+            ipc: ipc_name(st),
         }
         return (daemon_ok(std.json.encode(info)), false)
     }
@@ -978,6 +984,7 @@ fn handle_daemon_request(
         if req.read_only {
             sess.read_only = true
         }
+        apply_ready_rules(mut sess, req.ready)
         let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
         let out = match nav_res {
             .Ok(_) => {
@@ -998,6 +1005,7 @@ fn handle_daemon_request(
                     title: sess.last_title.clone(),
                     http_status: sess.last_http_status,
                     ready: open_ready,
+                    settle_reason: client.settle_reason(sess),
                     status: open_status,
                     viewport: sess.viewport.name.clone(),
                     console_count: client.get_console(sess.cdp_session_id).len(),
@@ -1025,6 +1033,7 @@ fn handle_daemon_request(
             .Ok(s) => move s,
             .Err(e) => return (daemon_err(e.code, e.message), false),
         }
+        apply_ready_rules(mut sess, req.ready)
         let navigated = false
         if !req.url.is_empty() {
             let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
@@ -1084,6 +1093,14 @@ fn handle_daemon_request(
             .Ok(rep) => (daemon_ok(std.json.encode(rep)), false),
             .Err(e) => (daemon_err(e.code, e.message), false),
         }
+    }
+
+    if cmd == "scenario" {
+        return (handle_scenario_request(req, timeout, mut client, mut sessions), false)
+    }
+
+    if cmd == "report" {
+        return (handle_report_request(req, timeout, mut client, mut sessions), false)
     }
 
     if cmd == "login" {
@@ -1281,7 +1298,10 @@ fn req_is_stateless_pooled(req: DaemonRequest) -> bool {
     if cmd == "check" {
         return req.session_id.is_empty() && !req.url.is_empty() && !req.viewports.is_empty()
     }
-    if cmd == "audit" {
+    if cmd == "report" {
+        return req.session_id.is_empty() && !req.url.is_empty()
+    }
+    if cmd == "audit" || cmd == "scenario" {
         return req.session_id.is_empty()
     }
     if cmd == "discover" {
@@ -1560,7 +1580,7 @@ fn handle_pooled_request(
     state_dir: str,
     pool: view std.sync.Mutex<DaemonPool>,
     stop_flag: std.sync.Atomic<bool>,
-) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+) -> DaemonResponse needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks } {
     if req.token != st.token {
         return daemon_err("unauthorized", "invalid daemon auth token")
     }
@@ -1583,6 +1603,7 @@ fn handle_pooled_request(
             chrome_bin: st.chrome_bin.clone(),
             session_count: count,
             ws_url: st.ws_url.clone(),
+            ipc: ipc_name(st),
         }
         return daemon_ok(std.json.encode(info))
     }
@@ -1783,7 +1804,7 @@ fn handle_daemon_conn(
     state_dir: str,
     pool: view std.sync.Mutex<DaemonPool>,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks } {
     let line_opt = read_ipc_line(conn, 5000u64)
     let resp = match line_opt {
         .Some(line) => {
@@ -1812,7 +1833,7 @@ fn handle_daemon_conn(
     }
 }
 
-pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     if is_kill_switch_on() {
         return 78u8
@@ -1829,21 +1850,27 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         },
     }
 
-    let listener_res = try {
-        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-    }
-    let listener = match move listener_res {
-        .Ok(fd) => move fd,
-        .Err(e) => {
-            write_startup_error(state_dir, "daemon_listen", "failed to bind daemon IPC socket: ${e.path}")
-            ChromeInstance.shutdown(move chrome)
-            return 1u8
+    let bound: Option<(std.os.Fd, str)> = if wants_tcp_ipc() { .None } else { bind_daemon_socket(state_dir) }
+    let (listener, socket_path): (std.os.Fd, str) = match move bound {
+        .Some((fd, path)) => (move fd, path),
+        .None => match try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } {
+            .Ok(fd) => (move fd, ""),
+            .Err(e) => {
+                write_startup_error(state_dir, "daemon_listen", "failed to bind daemon IPC socket: ${e.path}")
+                ChromeInstance.shutdown(move chrome)
+                return 1u8
+            },
         },
     }
+    let on_socket = !socket_path.is_empty()
 
-    let listen_port: u16 = match try { std.sys.Net.local_port(listener)? } {
-        .Ok(p) => p,
-        .Err(_) => 0u16,
+    let listen_port: u16 = if on_socket {
+        0u16
+    } else {
+        match try { std.sys.Net.local_port(listener)? } {
+            .Ok(p) => p,
+            .Err(_) => 0u16,
+        }
     }
     let tok_bytes: Vec<u8> = match try { std.sys.Random.bytes(16u64)? } {
         .Ok(v) => v,
@@ -1861,12 +1888,15 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         ws_url: chrome.ws_url.clone(),
         user_data_dir: chrome.user_data_dir.clone(),
         started_ms: now_ms(),
+        socket_path: socket_path.clone(),
+        version: VERSION,
     }
 
     let save_res = try { save_daemon_state(state_dir, st)? }
     if save_res is .Err(e) {
         write_startup_error(state_dir, e.code, e.message)
         std.sys.Net.close_quiet(move listener)
+        remove_socket_quiet(socket_path)
         ChromeInstance.shutdown(move chrome)
         return 1u8
     }
@@ -1920,10 +1950,15 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
                 continue
             }
             last_active_ms = now
-            let conn_res = try { std.sys.Net.accept(listener)? }
+            let conn_res = if on_socket { try { std.sys.Unix.accept(listener)? } } else { try { std.sys.Net.accept(listener)? } }
             let conn = match move conn_res {
                 .Ok(fd) => move fd,
                 .Err(_) => continue,
+            }
+            // Another user can not pass the 0700 directory. Refuse them here as well.
+            if on_socket && !peer_problem(conn, 0u32).is_empty() {
+                std.sys.Net.close_quiet(move conn)
+                continue
             }
             match conn_ch.try_send(move conn) {
                 .Ok(_) => (),
@@ -1952,6 +1987,7 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
         close_live_session(move ls)
     }
     std.sys.Net.close_quiet(move listener)
+    remove_socket_quiet(socket_path)
     ChromeInstance.shutdown(move chrome)
     if load_daemon_state_raw(state_dir) is .Some(current) && current.daemon_pid == st.daemon_pid {
         clear_daemon_busy(state_dir)

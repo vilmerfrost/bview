@@ -1,7 +1,7 @@
 namespace bview
 
 // Adversarial Torture Suite (`bview torture-check --all`)
-// Pure-Blood loopback HTTP fixture server + 40 real headless Chrome verification checks.
+// Pure-Blood loopback HTTP fixture server + 46 real headless Chrome verification checks.
 
 @derive(std.Json)
 pub struct TortureCaseResult {
@@ -14,6 +14,7 @@ pub struct TortureCaseResult {
 @derive(std.Json)
 pub struct TortureReport {
     pub ok: bool,
+    pub partial: bool = false,
     pub passed_count: u64,
     pub total_count: u64,
     pub total_elapsed_ms: u64,
@@ -1024,7 +1025,7 @@ fn check_3_token_compression_95pct(
 fn check_4_interactive_flow_and_mcp(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
 
     // Part A: Interactive flow via ref IDs
@@ -1360,7 +1361,7 @@ fn read_pid_rss_kb(pid: u32) -> u64 needs { std.sys.Process } {
 fn check_7_load_stress_50_users_and_circuit_breaker(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
 
     // Part A: Refuses remote URL without --confirm-remote
@@ -1631,7 +1632,7 @@ fn run_bview_cli(
 // Check 9: Zero-knowledge 1Password blind login (0600 enforced, origin-locked, 0 leaks) + <25ms auth-clone to 5 workers
 fn check_9_zero_knowledge_blind_login_and_auth_clone(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-vault-test")? }
     let tmp_dir = match move tmp_res {
@@ -1946,7 +1947,7 @@ fn wait_watch_status(
 }
 
 // Check 10: Live `bview watch` visual regression -> pass -> CSS clip edit -> fail -> revert -> pass (0 orphans)
-fn check_10_live_watch_visual_regression() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn check_10_live_watch_visual_regression() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-watch-test")? }
     let tmp_dir = match move tmp_res {
@@ -2536,7 +2537,7 @@ const READONLY_PAGE_HTML: str = r##"<!doctype html>
 // Check 12: Form with "Show password" button FIRST before "Sign in" + wrong-password proof & screenshot masking + valid login clears pre-login 401
 fn check_12_login_show_button_and_wrong_password(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s4-login")? }
     let tmp_dir = match move tmp_res {
@@ -2782,7 +2783,7 @@ fn check_15_zero_fp_checkboxes_sr_only_overlay_and_grouping(
 // Check 16: Existing logged-in session checked across 4 viewports -> 4 viewport results + 4 callout-annotated PNGs + 4 clean PNGs
 fn check_16_existing_session_4_viewports_callout_annotations(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s4-4vp")? }
     let tmp_dir = match move tmp_res {
@@ -2901,7 +2902,7 @@ fn check_16_existing_session_4_viewports_callout_annotations(
 // Check 17: Whole-site audit (3 pages x 2 viewports + baseline diff 0 new bugs) + signed-in load (200 vs 401, 0 leaks) + --read-only guard
 fn check_17_whole_site_audit_signed_in_load_and_readonly_guard(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s4-audit")? }
     let tmp_dir = match move tmp_res {
@@ -3113,7 +3114,7 @@ fn build_s41_audit_p1_html() -> str {
 // Check 18: Lost session detection (status="session_lost", never silent about:blank) + offline/interstitial network_error + login-status (CLI + MCP, 0 leaks)
 fn check_18_lost_session_offline_and_login_status(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s41-c18")? }
     let tmp_dir = match move tmp_res {
@@ -3414,7 +3415,7 @@ fn run_mixed_timeout_load_server(
 // Check 20: Compact audit (<10KB, grouped_bugs[], 0600 raw_bugs_path, unique_bug_count, settle_capped, once-per-page page_load_ms, CLIP x10 non-overlapping PNG, truncated >120ch queries, 304 cache hiding) + load ok_p95_ms & p99_capped=true
 fn check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s41-c20")? }
     let tmp_dir = match move tmp_res {
@@ -3663,7 +3664,7 @@ fn run_flaky_resume_server(
 // Check 21: Busy daemon returns status="busy" (never spawns duplicate!), page-by-page run-dir persistence, --resume retries ONLY failed page, --async + audit-status, and doctor --cleanup
 fn check_21_busy_daemon_resume_and_page_by_page_persistence(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s5-c21")? }
     let tmp_dir = match move tmp_res {
@@ -3820,51 +3821,73 @@ fn check_21_busy_daemon_resume_and_page_by_page_persistence(
     TortureCaseResult { name: "busy_daemon_resume_and_page_by_page_persistence", passed, elapsed_ms: elapsed, detail }
 }
 
+fn serve_timings_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    let _ = match try { poll_readable(conn, 100u64)? } {
+        .Ok(r) => if r { match try { std.sys.Net.recv(conn, mut rx)? } { .Ok(_) => true, .Err(_) => false } } else { false },
+        .Err(_) => false,
+    }
+    let target = parse_http_target(std.text.from_utf8_lossy(rx.view_of()))
+    if target == "/api/s5-fast" {
+        std.time.sleep(std.time.millis(25i64))
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"fast\":true}" })
+    } else if target == "/api/s5-medium-slow" {
+        std.time.sleep(std.time.millis(190i64))
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"med\":true}" })
+    } else if target == "/api/s5-shared-slow" {
+        std.time.sleep(std.time.millis(270i64))
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"shared\":true}" })
+    } else if target == "/s5-timings-p1" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P1</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#blank-thumb-btn{width:64px;height:64px;border:1px solid #cbd5e1;background:#f8fafc}#clamped-desc{width:120px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:18px;font-size:14px}#ellipsis-title{width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}#below-fold-03px{position:absolute;top:899.7px;left:20px;width:64px;height:64px}</style></head><body><h1>Timings Page 1</h1><div id='data-status'>Loading...</div><button id='blank-thumb-btn' class='product-thumbnail' aria-label='Product thumbnail' type='button'></button><p id='clamped-desc'>Very long multi line product description that intentionally clamps at two lines cleanly</p><div id='ellipsis-title'>Long Intentional Ellipsis Title</div><img id='below-fold-03px' loading='lazy' src='/does-not-exist-lazy.png' alt='Lazy'><script>fetch('/api/s5-fast').then(function(){return fetch('/api/s5-medium-slow');}).then(function(){return fetch('/api/s5-shared-slow');}).then(function(){document.getElementById('data-status').textContent='Loaded';});</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else if target == "/s5-timings-p2" {
+        let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P2</title></head><body style='margin:0;padding:24px;background:#fff;color:#111'><h1>Timings Page 2</h1><div id='p2-st'>Loading...</div><script>fetch('/api/s5-shared-slow').then(function(){document.getElementById('p2-st').textContent='Ready';});</script></body></html>"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
+    } else {
+        send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
+    }
+}
+
+@derive(Copy)
+enum ParallelApp { Timings, LiveQa }
+
+// Answer up to six connections at the same time. A serial server would make one request wait
+// behind a slow one, and the browser would rightly report the waiting request as slow too.
+fn serve_parallel(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    app: ParallelApp,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let turn = std.sync.Mutex.new(())
+    std.tasks.par_for([0u64, 1u64, 2u64, 3u64, 4u64, 5u64], { _ =>
+        while !stop.load(std.sync.Ordering.Acquire) {
+            let got: Option<std.os.Fd> = turn.with { _ =>
+                let ready = match try { poll_readable(listener, 20u64)? } { .Ok(v) => v, .Err(_) => false }
+                if ready { try { std.sys.Net.accept(listener)? } } else { .None }
+            }
+            if move got is .Some(conn) {
+                match app {
+                    .Timings => serve_timings_request(conn),
+                    .LiveQa => serve_v160_request(conn),
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+    })
+    std.sync.Mutex.into_inner(move turn)
+}
+
 fn run_timings_test_server(
     listener: std.os.Fd,
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    while !stop.load(std.sync.Ordering.Acquire) {
-        let ready = match try { poll_readable(listener, 20u64)? } { .Ok(v) => v, .Err(_) => false }
-        if !ready { continue }
-        let conn_res = try { std.sys.Net.accept(listener)? }
-        match move conn_res {
-            .Ok(conn) => {
-                let rx = std.bytes.Bytes.with_capacity(512u64)
-                let _ = match try { poll_readable(conn, 100u64)? } {
-                    .Ok(r) => if r { match try { std.sys.Net.recv(conn, mut rx)? } { .Ok(_) => true, .Err(_) => false } } else { false },
-                    .Err(_) => false,
-                }
-                let target = parse_http_target(std.text.from_utf8_lossy(rx.view_of()))
-                if target == "/api/s5-fast" {
-                    std.time.sleep(std.time.millis(25i64))
-                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"fast\":true}" })
-                } else if target == "/api/s5-medium-slow" {
-                    std.time.sleep(std.time.millis(190i64))
-                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"med\":true}" })
-                } else if target == "/api/s5-shared-slow" {
-                    std.time.sleep(std.time.millis(270i64))
-                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"shared\":true}" })
-                } else if target == "/s5-timings-p1" {
-                    let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P1</title><style>body{margin:0;padding:24px;font-family:sans-serif;background:#fff;color:#111}#blank-thumb-btn{width:64px;height:64px;border:1px solid #cbd5e1;background:#f8fafc}#clamped-desc{width:120px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:18px;font-size:14px}#ellipsis-title{width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}#below-fold-03px{position:absolute;top:899.7px;left:20px;width:64px;height:64px}</style></head><body><h1>Timings Page 1</h1><div id='data-status'>Loading...</div><button id='blank-thumb-btn' class='product-thumbnail' aria-label='Product thumbnail' type='button'></button><p id='clamped-desc'>Very long multi line product description that intentionally clamps at two lines cleanly</p><div id='ellipsis-title'>Long Intentional Ellipsis Title</div><img id='below-fold-03px' loading='lazy' src='/does-not-exist-lazy.png' alt='Lazy'><script>fetch('/api/s5-fast').then(function(){return fetch('/api/s5-medium-slow');}).then(function(){return fetch('/api/s5-shared-slow');}).then(function(){document.getElementById('data-status').textContent='Loaded';});</script></body></html>"
-                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
-                } else if target == "/s5-timings-p2" {
-                    let html = "<!doctype html><html><head><meta charset='utf-8'><link rel='icon' href='data:,'><title>Timings P2</title></head><body style='margin:0;padding:24px;background:#fff;color:#111'><h1>Timings Page 2</h1><div id='p2-st'>Loading...</div><script>fetch('/api/s5-shared-slow').then(function(){document.getElementById('p2-st').textContent='Ready';});</script></body></html>"
-                    send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html })
-                } else {
-                    send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
-                }
-                std.sys.Net.close_quiet(move conn)
-            },
-            .Err(_) => (),
-        }
-    }
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    serve_parallel(listener, stop, .Timings)
 }
 
 // Check 22: Real Chrome monotonic durations, content_ready_ms vs page_load_ms, slow_requests[] + repeat_slow_apis[], <button> EMPTY_PLACEHOLDER, line-clamp exempt, default ellipsis exempt, 0.3px below-fold lazy image skipped
 fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
     ws_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s5-c22")? }
     let tmp_dir = match move tmp_res {
@@ -3884,6 +3907,7 @@ fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
     let zero_noise_ok = false
     let cr_ms: u64 = 0u64
     let pl_ms: u64 = 0u64
+    let slow_seen = ""
 
     if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(tl) {
         let tport: u16 = match try { std.sys.Net.local_port(tl)? } { .Ok(p) => p, .Err(_) => 0u16 }
@@ -3931,6 +3955,7 @@ fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
                         let med_d: u64 = 0u64
                         let sh_d: u64 = 0u64
                         for sr in p0.slow_requests {
+                            slow_seen = "${slow_seen}${sr.url}=${sr.duration_ms}ms "
                             if sr.url.contains("/api/s5-medium-slow") { saw_med = true; med_d = sr.duration_ms }
                             if sr.url.contains("/api/s5-shared-slow") { saw_shared = true; sh_d = sr.duration_ms }
                         }
@@ -3944,6 +3969,7 @@ fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
                                 placeholder_btn_ok = true
                             }
                         }
+                        slow_seen = "${slow_seen}${slow_req_bugs_p1} SLOW_REQUEST bug(s)"
                         timings_ok = saw_med && saw_shared && med_d >= 150u64 && sh_d >= 220u64 && med_d != sh_d && slow_req_bugs_p1 == 2u64
                         // Line-clamp & default ellipsis -> 0 CLIPPED; 0.3px below-fold lazy image -> 0 EMPTY_IMAGE/BROKEN_IMAGE
                         zero_noise_ok = ar.summary.clipped == 0u64 && ar.summary.empty_image == 0u64 && ar.summary.broken_image == 0u64
@@ -3968,7 +3994,7 @@ fn check_22_real_chrome_timings_content_ready_and_placeholder_buttons(
     let detail = if passed {
         "real Chrome monotonic durations (distinct slow_requests[] once/page), content_ready=${cr_ms}ms vs page_load=${pl_ms}ms, repeat_slow_apis caught /api/s5-shared-slow x2 pages, <button> EMPTY_PLACEHOLDER caught, line-clamp + ellipsis + 0.3px lazy image = 0 FP"
     } else {
-        "timings=${timings_ok} cr=${content_ready_ok}(${cr_ms}/${pl_ms}) repeat=${repeat_slow_ok} btn_plch=${placeholder_btn_ok} zero_noise=${zero_noise_ok}"
+        "timings=${timings_ok}(${slow_seen}) cr=${content_ready_ok}(${cr_ms}/${pl_ms}) repeat=${repeat_slow_ok} btn_plch=${placeholder_btn_ok} zero_noise=${zero_noise_ok}"
     }
     TortureCaseResult { name: "real_chrome_timings_content_ready_and_placeholder_buttons", passed, elapsed_ms: elapsed, detail }
 }
@@ -4051,7 +4077,7 @@ fn run_keepalive_load_server(
 }
 
 // Check 23: HTTP/1.1 Keep-Alive connection reuse + avg_connect_ms, gradual ramp-up tripping breaker early, exact status_codes (502/503), small_sample_warning, active_req_per_sec vs wall_req_per_sec, multi-URL scenario + histogram
-fn check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let ka_ok = false
     let err_ok = false
@@ -4146,7 +4172,7 @@ fn check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios() -> TortureCaseResul
 // Check 24: Multi-framework codebase discover (<20ms, UI+API, param resolution) + pre-check --steps clicking tab 2 & catching bug inside it
 fn check_24_codebase_discover_ui_api_and_precheck_steps(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s5-c24")? }
     let tmp_dir = match move tmp_res {
@@ -4255,7 +4281,7 @@ fn check_24_codebase_discover_ui_api_and_precheck_steps(
 // Check 25: Upgraded map (href, ready, visible+aria, regions), API-only default network logs, semantic filenames, 28px top banner strip (0 overlap with top-left logo!), bview clean, and bview ignore --add
 fn check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s5-c25")? }
     let tmp_dir = match move tmp_res {
@@ -4386,7 +4412,7 @@ fn check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(
 // Check 26: TOUCHING_CONTROLS, DUPLICATE_TRUNCATED_LABEL, LOW_CONTRAST, CLIPPED_FOCUS_OUTLINE, MISSING_A11Y_NAME, SMALL_TARGET, --runs 3 median/min/max, role-diff (admin vs readonly), and zero-CDN offline report.html
 fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s5-c26")? }
     let tmp_dir = match move tmp_res {
@@ -4506,7 +4532,7 @@ fn check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(
 // Check 27: Async audit preserves session_id, catches login-redirect auth_lost loudly, creates missing parent dirs for report.html, joins base_url + relative urls (rejects bad URLs as invalid_url), cancels active async job immediately, and doctor shows daemon/chrome PIDs
 fn check_27_slice51_async_auth_cancel_and_urls(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s51-c27")? }
     let tmp_dir = match move tmp_res {
@@ -4611,7 +4637,7 @@ fn check_27_slice51_async_auth_cancel_and_urls(
     let (_, doc_out, _) = run_bview_cli(self_bin, ["doctor", "--state-dir", state_dir.clone(), "--json"], env_list)
     let doctor_ok = false
     if try { std.json.decode<DoctorReport>(doc_out.trim())? } is .Ok(dr) {
-        doctor_ok = dr.daemon_running && dr.daemon_pid > 0u32 && dr.daemon_port > 0u16 && dr.chrome_pid > 0u32 && dr.chrome_process_count >= 1u64
+        doctor_ok = dr.daemon_running && dr.daemon_pid > 0u32 && dr.ipc == "unix" && dr.daemon_port == 0u16 && dr.chrome_pid > 0u32 && dr.chrome_process_count >= 1u64
     }
 
     let elapsed = t.elapsed_ms()
@@ -4627,7 +4653,7 @@ fn check_27_slice51_async_auth_cancel_and_urls(
 // Check 28: bview discover skips test files & extracts Python @ui_route/@api_route GET vs POST in <5ms, and read-only guard allows nav tabs/links while blocking mutating buttons
 fn check_28_slice51_discover_custom_decorators_and_tab_guard(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s51-c28")? }
     let tmp_dir = match move tmp_res {
@@ -4821,7 +4847,7 @@ fn run_slow_tail_load_server(
 // Check 30: Compact report.html (<150KB, relative paths, interactive lightbox 1/N + arrows + Clean/Annotated + human durations 1m 54s & >=Xs), grouped_bugs human label, settle_capped->ready=false, and Load 2.0 active_req_per_sec vs wall_req_per_sec + extended histogram buckets
 fn check_30_slice51_compact_report_lightbox_and_load_buckets(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s51-c30")? }
     let tmp_dir = match move tmp_res {
@@ -4950,7 +4976,7 @@ fn check_30_slice51_compact_report_lightbox_and_load_buckets(
 // Check 31: Slice 5.2 — MCP html_report:true writes <run_dir>/report.html (never literal "true"!), report.html < 900KB WITH embedded JPEG thumbnails + plain-English titles + Copy fix for agent + wrapped viewport tags + empty-filter card hiding; doctor --cleanup stops idle 0-session daemon (chrome_procs=0) while skipping busy daemon; bview_login works with url directly (no session_id)!
 fn check_31_slice52_t3_report_human_and_cleanup(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s52-c31")? }
     let tmp_dir = match move tmp_res {
@@ -5112,7 +5138,7 @@ fn check_31_slice52_t3_report_human_and_cleanup(
 fn check_32_slice52_guard_precision_untagged_and_discover(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s52-c32")? }
     let tmp_dir = match move tmp_res {
@@ -5268,7 +5294,7 @@ fn check_32_slice52_guard_precision_untagged_and_discover(
 // Check 33: Slice 5.3 — Bulletproof ref clicks on 5 identical-class rows (clicks Product 3, NEVER row 1!), signed-in async audit with /invite marks /invite as redirected without aborting remaining pages as auth_lost, and bview_map honors settle_ms (waits for 600ms spinner before ready=true, and reports ready=false when capped)!
 fn check_33_slice53_ref_click_invite_and_map_settle(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s53-c33")? }
     let tmp_dir = match move tmp_res {
@@ -5375,7 +5401,7 @@ fn check_33_slice53_ref_click_invite_and_map_settle(
 fn check_34_slice53_sharp_budget_lightbox_discover_and_untagged(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s53-c34")? }
     let tmp_dir = match move tmp_res {
@@ -5549,7 +5575,7 @@ export const routes = [
 fn check_35_slice54_webp_all_pages_zoom_and_redirect(
     ws_url: str,
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let tmp_res = try { make_isolated_profile_dir("bview-s54-c35")? }
     let tmp_dir = match move tmp_res {
@@ -5848,7 +5874,7 @@ fn w2c_decode_recovery(raw: str) -> RecoveryReport {
     }
 }
 
-fn w2c_mcp_call(state_dir: str, tool: str, args_json: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn w2c_mcp_call(state_dir: str, tool: str, args_json: str) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${json_quote(tool)},\"arguments\":${args_json}}}"
     let resp = handle_mcp_line(line, state_dir) ?? ""
     let text = match try { std.json.Cursor.new(resp).field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()? } {
@@ -5876,7 +5902,7 @@ fn w2c_cli(w: W2cEnv, args: Vec<str>) -> (u8, str) needs { std.sys.Process } {
 }
 
 // Part A: every failed action explains itself, and its first suggestion works on the next call
-fn w2c_recovery_part(w: W2cEnv) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn w2c_recovery_part(w: W2cEnv) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let app = "${w.base_url}/w2c-app"
     let _ = w2c_cli(w, ["open", app.clone(), "--session", "rec", "--settle-ms", "200"])
     let (_, map_out) = w2c_cli(w, ["map", "--session", "rec", "--full", "--settle-ms", "200"])
@@ -6020,7 +6046,7 @@ fn w2c_visual_part(w: W2cEnv, base_dir: str) -> (bool, str) needs { std.sys.Fs, 
 // Check 37: self-healing action failures (CLI + MCP) and zero-image visual baselines with one cropped WebP
 fn check_37_w2c_recovery_hints_and_visual_baseline(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let name = "w2c_recovery_hints_and_visual_baseline"
     let tmp_res = try { make_isolated_profile_dir("bview-w2c-c37")? }
@@ -6049,42 +6075,17 @@ fn check_37_w2c_recovery_hints_and_visual_baseline(
     TortureCaseResult { name, passed: rec_ok && vis_ok, elapsed_ms: t.elapsed_ms(), detail: "${rec_dbg} | ${vis_dbg}" }
 }
 
-fn raw_daemon_json_rpc(port: u16, raw_json: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let ts = std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64() + 1i64, nsec: 0i64 }
-    let fd = match try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(ts))? } {
-        .Ok(f) => move f,
-        .Err(_) => return "",
+fn raw_daemon_json_rpc(st: DaemonState, raw_json: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    match try { ipc_exchange(st, raw_json, timeout_ms)? } {
+        .Ok(reply) => reply,
+        .Err(e) => "ipc_failed ${e.code}",
     }
-    defer std.sys.Net.close_quiet(move fd)
-    let tx = std.bytes.Bytes.with_capacity(raw_json.len() + 1u64)
-    tx.push_str(raw_json)
-    tx.push_byte(10u8)
-    match try { std.sys.Net.send(fd, tx.view_of())? } {
-        .Ok(_) => (),
-        .Err(_) => return "",
-    }
-    match try { std.sys.Net.shutdown_write(fd)? } {
-        .Ok(_) => (),
-        .Err(_) => (),
-    }
-    let rx = std.bytes.Bytes.with_capacity(1024u64)
-    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
-    while std.sys.Clock.now() < deadline_ns {
-        let rem_ms = (deadline_ns - std.sys.Clock.now()) / 1000000u64 + 1u64
-        let readable = match try { poll_readable(fd, rem_ms)? } { .Ok(r) => r, .Err(_) => false }
-        if !readable { break }
-        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } { .Ok(v) => v, .Err(_) => 0u64 }
-        if n == 0u64 { break }
-        let v = rx.view_of()
-        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { break }
-    }
-    std.text.from_utf8_lossy(rx.view_of()).trim()
 }
 
 // Check 38: v1.5.1 — Strict unknown-field & empty-value rejection (daemon JSON, --steps, MCP) + true concurrent parallel sessions (desktop + mobile & parallel agents)
 fn check_38_v151_strict_json_validation_and_parallel_sessions(
     base_url: str,
-) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let name = "v151_strict_json_validation_and_parallel_sessions"
     let tmp_res = try { make_isolated_profile_dir("bview-v151-c38")? }
@@ -6179,11 +6180,11 @@ fn check_38_v151_strict_json_validation_and_parallel_sessions(
     // 3. Strict daemon JSON unknown-field & empty-value rejection (never silent false green on press!)
     let daemon_strict_ok = false
     if load_daemon_state(state_dir) is .Some(st) {
-        let r_bad_key = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"key\":\"Enter\"}", 3000u64)
-        let r_empty_press = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
-        let r_empty_type = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"type\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
-        let r_empty_eval = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"eval\",\"session_id\":\"par-desktop\",\"value\":\"   \"}", 3000u64)
-        let r_good_press = raw_daemon_json_rpc(st.daemon_port, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"Enter\"}", 3000u64)
+        let r_bad_key = raw_daemon_json_rpc(st, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"key\":\"Enter\"}", 3000u64)
+        let r_empty_press = raw_daemon_json_rpc(st, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
+        let r_empty_type = raw_daemon_json_rpc(st, "{\"token\":${json_quote(st.token)},\"cmd\":\"type\",\"session_id\":\"par-desktop\",\"value\":\"\"}", 3000u64)
+        let r_empty_eval = raw_daemon_json_rpc(st, "{\"token\":${json_quote(st.token)},\"cmd\":\"eval\",\"session_id\":\"par-desktop\",\"value\":\"   \"}", 3000u64)
+        let r_good_press = raw_daemon_json_rpc(st, "{\"token\":${json_quote(st.token)},\"cmd\":\"press\",\"session_id\":\"par-desktop\",\"value\":\"Enter\"}", 3000u64)
         daemon_strict_ok = r_bad_key.contains("\"ok\":false")
             && r_bad_key.contains("unknown_field")
             && r_bad_key.contains("key")
@@ -6230,7 +6231,7 @@ fn upload_dom_is(w: W2cEnv, expected: str) -> bool needs { std.sys.Process } {
 }
 
 // Check 39: both native events, the actual File bytes, and fail-closed dispatch.
-fn check_39_upload(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn check_39_upload(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let name = "native_file_upload"
     let .Ok(dir) = try { make_isolated_profile_dir("bview-upload")? } else {
@@ -6289,7 +6290,7 @@ fn check_39_upload(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.
 }
 
 // Check 40 exercises the same CLI and MCP paths used by callers of a warm daemon.
-fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let t = std.time.Timer.start()
     let name = "browser_actions_and_lifecycle"
     let .Ok(dir) = try { make_isolated_profile_dir("bview-actions")? } else {
@@ -6381,7 +6382,28 @@ fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.
     TortureCaseResult { name, passed, elapsed_ms: t.elapsed_ms(), detail }
 }
 
-pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
+// `--only 1,5,41` runs those checks. An empty selection means the full suite.
+pub const TORTURE_TOTAL: u64 = 46u64
+
+pub fn parse_torture_selection(csv: str) -> Vec<u64> fails { BviewError } {
+    let out: Vec<u64> = Vec.new()
+    if csv.trim().is_empty() { return out }
+    for part in csv.split(",") {
+        let id: Option<u64> = try { std.num.parse_u64(part.trim())? }
+        let .Some(n) = id else { fail berr("invalid_args", "--only needs check numbers from 1 to ${TORTURE_TOTAL}: ${part}") }
+        if n == 0u64 || n > TORTURE_TOTAL || out.contains(n) {
+            fail berr("invalid_args", "--only needs unique check numbers from 1 to ${TORTURE_TOTAL}: ${part}")
+        }
+        out.push(n)
+    }
+    out
+}
+
+fn torture_wants(only: Vec<u64>, id: u64) -> bool {
+    only.is_empty() || only.contains(id)
+}
+
+pub fn run_torture_suite(only: Vec<u64>) -> TortureReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { BviewError } {
     let total_timer = std.time.Timer.start()
 
     // Start pure-Blood loopback HTTP fixture server
@@ -6420,46 +6442,52 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
             run_fixture_server(listener, stop, bloated_html)
         }
 
-        cases.push(check_1_concurrent_10_agent_isolation(ws_url, base_url))
-        cases.push(check_2_planted_15_bugs_5_traps_zero_fp(ws_url, base_url))
-        cases.push(check_3_token_compression_95pct(ws_url, base_url))
-        cases.push(check_4_interactive_flow_and_mcp(ws_url, base_url))
-        cases.push(check_5_killswitch_and_secret_redaction(ws_url, base_url))
-        cases.push(check_6_dogfood_mobile_toolbar_clip(ws_url, base_url))
-        cases.push(check_7_load_stress_50_users_and_circuit_breaker(ws_url, base_url))
-        cases.push(check_8_pure_blood_png_diff_and_crimson_annotate(ws_url, base_url))
-        cases.push(check_9_zero_knowledge_blind_login_and_auth_clone(base_url))
-        cases.push(check_10_live_watch_visual_regression())
-        cases.push(check_11_field_regressions_8_fixes(ws_url, base_url))
-        cases.push(check_12_login_show_button_and_wrong_password(base_url))
-        cases.push(check_13_delayed_load_settle_and_stuck_spinner(ws_url, base_url))
-        cases.push(check_14_empty_image_and_row_misalignment(ws_url, base_url))
-        cases.push(check_15_zero_fp_checkboxes_sr_only_overlay_and_grouping(ws_url, base_url))
-        cases.push(check_16_existing_session_4_viewports_callout_annotations(base_url))
-        cases.push(check_17_whole_site_audit_signed_in_load_and_readonly_guard(base_url))
-        cases.push(check_18_lost_session_offline_and_login_status(base_url))
-        cases.push(check_19_checkbox_pseudo_thumbnail_lazy_zero_fp_and_placeholder(ws_url, base_url))
-        cases.push(check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(base_url))
-        cases.push(check_21_busy_daemon_resume_and_page_by_page_persistence(base_url))
-        cases.push(check_22_real_chrome_timings_content_ready_and_placeholder_buttons(ws_url))
-        cases.push(check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios())
-        cases.push(check_24_codebase_discover_ui_api_and_precheck_steps(base_url))
-        cases.push(check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(base_url))
-        cases.push(check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(base_url))
-        cases.push(check_27_slice51_async_auth_cancel_and_urls(base_url))
-        cases.push(check_28_slice51_discover_custom_decorators_and_tab_guard(base_url))
-        cases.push(check_29_slice51_precision_and_a11y_focus_ring(ws_url, base_url))
-        cases.push(check_30_slice51_compact_report_lightbox_and_load_buckets(base_url))
-        cases.push(check_31_slice52_t3_report_human_and_cleanup(base_url))
-        cases.push(check_32_slice52_guard_precision_untagged_and_discover(ws_url, base_url))
-        cases.push(check_33_slice53_ref_click_invite_and_map_settle(base_url))
-        cases.push(check_34_slice53_sharp_budget_lightbox_discover_and_untagged(ws_url, base_url))
-        cases.push(check_35_slice54_webp_all_pages_zoom_and_redirect(ws_url, base_url))
-        cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url))
-        cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url))
-        cases.push(check_38_v151_strict_json_validation_and_parallel_sessions(base_url))
-        cases.push(check_39_upload(base_url))
-        cases.push(check_40_browser_actions(base_url))
+        if torture_wants(only, 1u64) { cases.push(check_1_concurrent_10_agent_isolation(ws_url, base_url)) }
+        if torture_wants(only, 2u64) { cases.push(check_2_planted_15_bugs_5_traps_zero_fp(ws_url, base_url)) }
+        if torture_wants(only, 3u64) { cases.push(check_3_token_compression_95pct(ws_url, base_url)) }
+        if torture_wants(only, 4u64) { cases.push(check_4_interactive_flow_and_mcp(ws_url, base_url)) }
+        if torture_wants(only, 5u64) { cases.push(check_5_killswitch_and_secret_redaction(ws_url, base_url)) }
+        if torture_wants(only, 6u64) { cases.push(check_6_dogfood_mobile_toolbar_clip(ws_url, base_url)) }
+        if torture_wants(only, 7u64) { cases.push(check_7_load_stress_50_users_and_circuit_breaker(ws_url, base_url)) }
+        if torture_wants(only, 8u64) { cases.push(check_8_pure_blood_png_diff_and_crimson_annotate(ws_url, base_url)) }
+        if torture_wants(only, 9u64) { cases.push(check_9_zero_knowledge_blind_login_and_auth_clone(base_url)) }
+        if torture_wants(only, 10u64) { cases.push(check_10_live_watch_visual_regression()) }
+        if torture_wants(only, 11u64) { cases.push(check_11_field_regressions_8_fixes(ws_url, base_url)) }
+        if torture_wants(only, 12u64) { cases.push(check_12_login_show_button_and_wrong_password(base_url)) }
+        if torture_wants(only, 13u64) { cases.push(check_13_delayed_load_settle_and_stuck_spinner(ws_url, base_url)) }
+        if torture_wants(only, 14u64) { cases.push(check_14_empty_image_and_row_misalignment(ws_url, base_url)) }
+        if torture_wants(only, 15u64) { cases.push(check_15_zero_fp_checkboxes_sr_only_overlay_and_grouping(ws_url, base_url)) }
+        if torture_wants(only, 16u64) { cases.push(check_16_existing_session_4_viewports_callout_annotations(base_url)) }
+        if torture_wants(only, 17u64) { cases.push(check_17_whole_site_audit_signed_in_load_and_readonly_guard(base_url)) }
+        if torture_wants(only, 18u64) { cases.push(check_18_lost_session_offline_and_login_status(base_url)) }
+        if torture_wants(only, 19u64) { cases.push(check_19_checkbox_pseudo_thumbnail_lazy_zero_fp_and_placeholder(ws_url, base_url)) }
+        if torture_wants(only, 20u64) { cases.push(check_20_compact_audit_unique_counts_grouped_labels_and_ok_percentiles(base_url)) }
+        if torture_wants(only, 21u64) { cases.push(check_21_busy_daemon_resume_and_page_by_page_persistence(base_url)) }
+        if torture_wants(only, 22u64) { cases.push(check_22_real_chrome_timings_content_ready_and_placeholder_buttons(ws_url)) }
+        if torture_wants(only, 23u64) { cases.push(check_23_keepalive_ramp_up_exact_5xx_and_load_scenarios()) }
+        if torture_wants(only, 24u64) { cases.push(check_24_codebase_discover_ui_api_and_precheck_steps(base_url)) }
+        if torture_wants(only, 25u64) { cases.push(check_25_upgraded_map_clean_logs_margin_banner_and_ignore_writer(base_url)) }
+        if torture_wants(only, 26u64) { cases.push(check_26_a11y_spacing_dupe_labels_runs3_role_diff_and_html_report(base_url)) }
+        if torture_wants(only, 27u64) { cases.push(check_27_slice51_async_auth_cancel_and_urls(base_url)) }
+        if torture_wants(only, 28u64) { cases.push(check_28_slice51_discover_custom_decorators_and_tab_guard(base_url)) }
+        if torture_wants(only, 29u64) { cases.push(check_29_slice51_precision_and_a11y_focus_ring(ws_url, base_url)) }
+        if torture_wants(only, 30u64) { cases.push(check_30_slice51_compact_report_lightbox_and_load_buckets(base_url)) }
+        if torture_wants(only, 31u64) { cases.push(check_31_slice52_t3_report_human_and_cleanup(base_url)) }
+        if torture_wants(only, 32u64) { cases.push(check_32_slice52_guard_precision_untagged_and_discover(ws_url, base_url)) }
+        if torture_wants(only, 33u64) { cases.push(check_33_slice53_ref_click_invite_and_map_settle(base_url)) }
+        if torture_wants(only, 34u64) { cases.push(check_34_slice53_sharp_budget_lightbox_discover_and_untagged(ws_url, base_url)) }
+        if torture_wants(only, 35u64) { cases.push(check_35_slice54_webp_all_pages_zoom_and_redirect(ws_url, base_url)) }
+        if torture_wants(only, 36u64) { cases.push(check_36_slice54_below_fold_untagged_category_and_before_bg(ws_url, base_url)) }
+        if torture_wants(only, 37u64) { cases.push(check_37_w2c_recovery_hints_and_visual_baseline(base_url)) }
+        if torture_wants(only, 38u64) { cases.push(check_38_v151_strict_json_validation_and_parallel_sessions(base_url)) }
+        if torture_wants(only, 39u64) { cases.push(check_39_upload(base_url)) }
+        if torture_wants(only, 40u64) { cases.push(check_40_browser_actions(base_url)) }
+        if torture_wants(only, 41u64) { cases.push(check_41_v160_socket_ipc()) }
+        if torture_wants(only, 42u64) { cases.push(check_42_v160_readiness()) }
+        if torture_wants(only, 43u64) { cases.push(check_43_v160_visible_text_and_click()) }
+        if torture_wants(only, 44u64) { cases.push(check_44_v160_network_filters()) }
+        if torture_wants(only, 45u64) { cases.push(check_45_v160_race_scenarios()) }
+        if torture_wants(only, 46u64) { cases.push(check_46_v160_evidence_card()) }
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)
@@ -6476,7 +6504,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Fs, std
     }
     let total = cases.len()
     TortureReport {
-        ok: passed == total && total == 40u64,
+        ok: passed == total && total == (if only.is_empty() { TORTURE_TOTAL } else { only.len() }),
+        partial: !only.is_empty(),
         passed_count: passed,
         total_count: total,
         total_elapsed_ms: total_timer.elapsed_ms(),

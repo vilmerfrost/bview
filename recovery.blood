@@ -53,6 +53,8 @@ struct ActionOutcome {
     u: str = "",
     l: str = "",
     h: str = "",
+    // The target is a link that opens another URL in this tab
+    n: bool = false,
     by: str = "",
 }
 
@@ -553,24 +555,60 @@ fn session_failure(
     daemon_err_recovery(code, message, encode_recovery(code, message, live, code == "AUTH_REDIRECT", move refs, hint))
 }
 
-// After a click, let the navigation or API call it started finish (bounded), then fail loudly
-// when the page landed on a sign-in wall the caller did not ask for.
-fn detect_click_auth_redirect(
+@derive(Copy)
+struct ClickWait {
+    click_ms: u64,
+    navs: u64,
+    loads: u64,
+}
+
+const CLICK_DOC_MS: u64 = 3000u64
+const CLICK_API_MS: u64 = 1500u64
+
+// Let the navigation that a click started finish. True when the tab navigated.
+// A router can change the URL only after a script or an API call, so that work extends the wait.
+fn wait_after_click(
+    mut client: CdpClient,
+    sess: BrowserSession,
+    is_link: bool,
+    w: ClickWait,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let sid = sess.cdp_session_id
+    let seen: u64 = 0u64
+    let quiet_from = w.click_ms
+    while true {
+        client.drain_events(20u64)?
+        let now = now_ms()
+        let waited = now - w.click_ms
+        let navs = client.navs_since(sid, sess.target_id, w.navs)
+        let new_doc = for n in navs { if n.new_document { break true } } else { false }
+        let (docs, apis) = client.pending_since(sid, w.click_ms)
+        let loading = docs > 0u64 || (new_doc && client.load_count(sid) <= w.loads)
+        if navs.len() != seen || (loading && waited < CLICK_DOC_MS) || (apis > 0u64 && waited < CLICK_API_MS) {
+            seen = navs.len()
+            quiet_from = now
+            continue
+        }
+        let quiet_ms = if !navs.is_empty() { 100u64 } else if is_link { 600u64 } else { 120u64 }
+        if now - quiet_from >= quiet_ms {
+            return !navs.is_empty()
+        }
+    }
+    false
+}
+
+// After a click, wait for the page it leads to, then fail loudly when that page is a sign-in wall
+// the caller did not ask for.
+fn finish_click(
     mut client: CdpClient,
     mut sess: BrowserSession,
     out: ActionOutcome,
-    click_ms: u64,
+    w: ClickWait,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    while true {
-        let waited = now_ms() - click_ms
-        let (docs, apis) = client.pending_since(sess.cdp_session_id, click_ms)
-        if !(docs > 0u64 && waited < 3000u64) && !(apis > 0u64 && waited < 800u64) {
-            break
-        }
-        client.drain_events(40u64)?
-    }
+    let navigated = wait_after_click(mut client, sess, out.n, w)?
     let live = session_live_url(mut client, sess, false)
     let moved = live != out.u
+    sess.last_click_navigated = navigated || moved
     let expected = is_auth_intent(out.l, out.h) || is_auth_wall_url(out.u)
     if moved && !expected {
         let status = main_document_status(client, sess, live)

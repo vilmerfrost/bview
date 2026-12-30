@@ -798,7 +798,7 @@ fn random_seed_32() -> [u8; 32] needs { std.sys.Random } {
 fn drive_tls_handshake(
     move hs: tls.io.Handshake,
     deadline_ns: u64,
-) -> Result<tls.io.Stream, bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<tls.io.Stream, bool> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
@@ -848,7 +848,7 @@ fn HttpsKeepAliveConn.new() -> HttpsKeepAliveConn {
     HttpsKeepAliveConn { stream_opt: .None, rx: std.bytes.Bytes.with_capacity(2048u64), origin_key: "" }
 }
 
-fn HttpsKeepAliveConn.close(mut c: HttpsKeepAliveConn) needs { std.sys.Net } {
+fn HttpsKeepAliveConn.close(mut c: HttpsKeepAliveConn) needs { tls.Tls, std.sys.Net } {
     let old = move c.stream_opt
     c.stream_opt = .None
     match move old {
@@ -859,7 +859,7 @@ fn HttpsKeepAliveConn.close(mut c: HttpsKeepAliveConn) needs { std.sys.Net } {
     c.origin_key = ""
 }
 
-fn HttpsKeepAliveConn.dispose(move c: HttpsKeepAliveConn) needs { std.sys.Net } {
+fn HttpsKeepAliveConn.dispose(move c: HttpsKeepAliveConn) needs { tls.Tls, std.sys.Net } {
     let HttpsKeepAliveConn { stream_opt, rx: _, origin_key: _ } = move c
     match move stream_opt {
         .Some(s) => tls.io.Stream.close(move s),
@@ -867,7 +867,7 @@ fn HttpsKeepAliveConn.dispose(move c: HttpsKeepAliveConn) needs { std.sys.Net } 
     }
 }
 
-fn HttpsKeepAliveConn.set_stream(mut c: HttpsKeepAliveConn, move s: tls.io.Stream) needs { std.sys.Net } {
+fn HttpsKeepAliveConn.set_stream(mut c: HttpsKeepAliveConn, move s: tls.io.Stream) needs { tls.Tls, std.sys.Net } {
     let old = move c.stream_opt
     c.stream_opt = .Some(move s)
     match move old {
@@ -883,7 +883,7 @@ fn keepalive_https_get(
     tls_client: tls.Client,
     req_bytes: [u8],
     timeout_ms: u64,
-) -> (u64, bool, bool, u64, u64, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> (u64, bool, bool, u64, u64, bool) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if conn.origin_key != origin_key {
         conn.close()
     }
@@ -918,8 +918,12 @@ fn keepalive_https_get(
             }
             let seed = random_seed_32()
             let now_wall = std.sys.Clock.wall()
-            let hs = tls.io.Handshake.from_client(tls_client, move fd, seed, now_wall, c0 / 1000000u64, timeout_ms)
-            match drive_tls_handshake(move hs, deadline_ns) {
+            // `from_client` closes the socket itself when it fails.
+            let opened: Result<tls.io.Stream, bool> = match try { tls.io.Handshake.from_client(tls_client, move fd, seed, now_wall, c0 / 1000000u64, timeout_ms)? } {
+                .Ok(hs) => drive_tls_handshake(move hs, deadline_ns),
+                .Err(_) => .Err(false),
+            }
+            match move opened {
                 .Ok(s) => {
                     connect_us = (std.sys.Clock.now() - c0) / 1000u64
                     opened_new = true
@@ -1525,7 +1529,7 @@ fn ramp_sleep_interruptible(
 pub fn run_load_http_with_cookie(
     opts: LoadOptions,
     cookie_header: [u8],
-) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { BviewError } {
     let targets = prepare_load_targets(opts, cookie_header)?
     let target_urls: Vec<str> = Vec.new()
     let any_tls = false
@@ -1802,7 +1806,7 @@ pub fn run_load_http_with_cookie(
 
 pub fn run_load_http(
     opts: LoadOptions,
-) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { BviewError } {
+) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { BviewError } {
     let empty: Vec<u8> = Vec.new()
     run_load_http_with_cookie(opts, empty.view_of())?
 }

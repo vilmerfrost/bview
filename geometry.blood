@@ -26,6 +26,14 @@ pub struct RawMapPayload {
     pub url: str,
     pub raw_dom_bytes: u64,
     pub items: Vec<RawMapItem>,
+    pub texts: Vec<RawMapText> = [],
+    pub texts_cut: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct RawMapText {
+    pub kind: str,
+    pub text: str,
 }
 
 @derive(std.Json)
@@ -347,7 +355,41 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
     en.data.ref_id = id;
     items.push(en.data);
   }
-  return JSON.stringify({ url: location.href, raw_dom_bytes: rawBytes, items: items });
+  // Text that carries state but has no ref: small headings, status lines, codes, labels, short values
+  const shown = new Set(items.map(i => i.label.toLowerCase()));
+  const inView = [], below = [], done = new Set();
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  let plain = 0, cut = 0;
+  for (let n = walker.nextNode(), seen = 0; n && seen < 4000; n = walker.nextNode(), seen++) {
+    if (!n.nodeValue || !n.nodeValue.trim()) continue;
+    const p = n.parentElement;
+    if (!p || p.closest('script,style,noscript,template,textarea,select,button,a[href],svg,[data-bview-ref],[contenteditable="true"]')) continue;
+    let kind = 'text', box = p.closest('h4,h5,h6,[role="heading"]');
+    if (box) kind = 'heading';
+    else if ((box = p.closest('[role="status"],[role="alert"],[aria-live],output'))) kind = 'status';
+    else if ((box = p.closest('code,kbd,samp,pre'))) kind = 'code';
+    else if ((box = p.closest('label,legend,dt,th,caption'))) kind = 'label';
+    else {
+      box = p;
+      while (box.parentElement && box !== document.body && getComputedStyle(box).display === 'inline') box = box.parentElement;
+      if (box === document.body || norm(box.innerText).length > 100) box = p;
+    }
+    if (done.has(box)) continue;
+    done.add(box);
+    let t = norm(box.innerText);
+    if (!t || shown.has(t.toLowerCase()) || isHidden(box)) continue;
+    const r = box.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) continue;
+    shown.add(t.toLowerCase());
+    if (kind === 'text' && /^(?=.*\d)[A-Z0-9][A-Z0-9._\/-]{2,39}$/.test(t)) kind = 'code';
+    if (kind === 'text' && ++plain > 12) { cut++; continue; }
+    if (t.length > 100) t = t.slice(0, 99) + '…';
+    (r.bottom > 0 && r.top < vh ? inView : below).push({ kind: kind, text: t });
+  }
+  const texts = inView.concat(below);
+  cut += Math.max(0, texts.length - 40);
+  return JSON.stringify({ url: location.href, raw_dom_bytes: rawBytes, items: items, texts: texts.slice(0, 40), texts_cut: cut });
 })()"#
 
 // Single fast JS geometry snapshot collector for `bview check`.
@@ -1564,6 +1606,15 @@ pub fn build_map_report_opts(
         }
     }
 
+    if !raw.texts.is_empty() {
+        if wrote_any_line { text_buf.push_byte(10u8) }
+        text_buf.push_str("== text ==")
+        for t in raw.texts {
+            text_buf.push_str("\n${t.kind} \"${redact_text(t.text)}\"")
+        }
+        if raw.texts_cut > 0u64 { text_buf.push_str("\n(+${raw.texts_cut} more)") }
+    }
+
     let compact_text = std.text.from_utf8_lossy(text_buf.view_of())
     let raw_bytes = raw.raw_dom_bytes
     let out_elems: Vec<MapElement> = if include_elements {
@@ -1580,6 +1631,7 @@ pub fn build_map_report_opts(
         url: redact_text(raw.url),
         viewport: viewport_name.clone(),
         ref_count: full_elements.len(),
+        text_count: raw.texts.len(),
         elements: move out_elems,
         compact_text,
         raw_dom_bytes: raw_bytes,

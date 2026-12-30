@@ -1,0 +1,271 @@
+namespace bview
+
+// App-level readiness: let the caller say what "ready" means on a page that never goes quiet
+
+@derive(std.Json, std.Eq)
+pub struct ReadyRules {
+    pub text: str = "",
+    pub selector: str = "",
+    // Part of a request URL whose response must have arrived
+    pub api: str = "",
+    pub ignore_polling: bool = false,
+}
+
+pub fn ReadyRules.has_condition(r: ReadyRules) -> bool {
+    !r.text.is_empty() || !r.selector.is_empty() || !r.api.is_empty()
+}
+
+fn ReadyRules.is_default(r: ReadyRules) -> bool {
+    r == ReadyRules {}
+}
+
+fn ready_rule_fields() -> Vec<str> {
+    ["text", "selector", "api", "ignore_polling"]
+}
+
+fn ready_rules_or_default(rules: Option<ReadyRules>) -> ReadyRules {
+    match rules {
+        .Some(r) => r.clone(),
+        .None => ReadyRules {},
+    }
+}
+
+fn parse_ready_rules(c: std.json.Cursor) -> ReadyRules fails { BviewError } {
+    validate_json_object_keys(c, ready_rule_fields(), "ready")?
+    try { std.json.decode<ReadyRules>(cursor_raw_str(c))? } catch {
+        e => fail berr("invalid_args", "invalid 'ready' (${e.format()})")
+    }
+}
+
+// Polling is an app property, so it stays on for the session. The conditions belong to one command.
+fn apply_ready_rules(mut sess: BrowserSession, rules: Option<ReadyRules>) {
+    let sticky = sess.ready.ignore_polling
+    sess.ready = ready_rules_or_default(rules)
+    sess.ready.ignore_polling = sess.ready.ignore_polling || sticky
+}
+
+// Query keys that only defeat caches. A poll repeats the same request except for these.
+fn is_cache_buster(name: str) -> bool {
+    let low = ascii_lower(name)
+    let names: Vec<str> = ["_", "t", "ts", "_t", "timestamp", "cb", "nonce", "nocache", "rand"]
+    names.contains(low)
+}
+
+fn CdpClient.settle_in_flight(client: CdpClient, cdp_sid: str, ignore_polling: bool) -> u64 {
+    if ignore_polling { client.app_in_flight_count(cdp_sid) } else { client.in_flight_count(cdp_sid) }
+}
+
+// Public reason for a page that was not ready. Names the way out when only polling kept it busy.
+fn CdpClient.settle_reason(client: CdpClient, sess: BrowserSession) -> str {
+    if sess.last_settle_ready { return "" }
+    let why = redact_text(sess.last_settle_reason)
+    let only_polls = sess.last_settle_capped
+        && (why == "settle_capped" || why.starts_with("inflight_network"))
+        && client.poll_count(sess.cdp_session_id) > 0u64
+        && client.app_in_flight_count(sess.cdp_session_id) == 0u64
+    if only_polls && !sess.ready.ignore_polling { "${why}: the page keeps polling, so use --ignore-polling or --wait-text" } else { why }
+}
+
+// Identity of a GET for polling detection, or "" when the request can not be a poll.
+// Pages of one list differ in their query, so they stay separate requests.
+fn poll_key(method: str, url: str) -> str {
+    if method != "GET" {
+        return ""
+    }
+    let bare = if try { url.find("#")? } is .Ok(h) { url[0u64..h] } else { url[0u64..url.len()] }
+    let .Ok(q) = try { bare.find("?")? } else { return bare }
+    let kept: Vec<str> = Vec.new()
+    let query = str_slice_copy(bare, q + 1u64, bare.len())
+    for pair in query.split("&") {
+        let name = if try { pair.find("=")? } is .Ok(eq) { str_slice_copy(pair, 0u64, eq) } else { pair.clone() }
+        if !is_cache_buster(name) { kept.push(pair.clone()) }
+    }
+    "${bare[0u64..q]}?${std.text.join(kept, "&")}"
+}
+
+// In-page test shared by `wait` and the readiness rules. Returns '1' or the first unmet condition.
+fn wait_condition_js(opts: WaitOptions) -> str {
+    "(() => {
+      function isVis(el) {
+        if (!el) return false;
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+          cur = cur.parentElement;
+        }
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }
+      const sel = ${json_quote(opts.selector_or_ms)};
+      if (sel) {
+        const el = document.querySelector(sel);
+        if (!el || !isVis(el)) return 'selector=' + sel;
+      }
+      const wantText = ${json_quote(opts.text)};
+      const goneText = ${json_quote(opts.gone_text)};
+      if (wantText || goneText) {
+        const bodyTxt = document.body ? (document.body.innerText || '') : '';
+        if (wantText && !bodyTxt.includes(wantText)) return 'text=' + wantText;
+        if (goneText && bodyTxt.includes(goneText)) return 'gone_text=' + goneText;
+      }
+      const goneSel = ${json_quote(opts.gone_selector)};
+      if (goneSel) {
+        const els = document.querySelectorAll(goneSel);
+        for (const el of els) {
+          if (isVis(el)) return 'gone_selector=' + goneSel;
+        }
+      }
+      const wantUrl = ${json_quote(opts.url_contains)};
+      if (wantUrl && !window.location.href.includes(wantUrl)) return 'url_contains=' + wantUrl;
+      return '1';
+    })()"
+}
+
+// Empty when every rule holds, else the first rule that does not
+fn unmet_ready_rule(
+    mut client: CdpClient,
+    cdp_sid: str,
+    rules: ReadyRules,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if !rules.api.is_empty() && !client.has_response(cdp_sid, rules.api) {
+        return "api=${rules.api}"
+    }
+    if rules.text.is_empty() && rules.selector.is_empty() {
+        return ""
+    }
+    let js = wait_condition_js(WaitOptions { selector_or_ms: rules.selector.clone(), text: rules.text.clone(), gone_text: "", gone_selector: "", url_contains: "", timeout_ms: 0u64 })
+    match try { session_eval_raw(mut client, cdp_sid, js, 2000u64)? } {
+        .Ok(got) => if got == "1" { "" } else { got.clone() },
+        // A bad selector never becomes valid, so do not wait for it
+        .Err(e) if e.code == "eval_exception" => fail berr("invalid_args", "readiness rule failed: ${e.message}"),
+        // A page that is navigating or busy is only not ready yet
+        .Err(e) if e.code == "cdp_timeout" || e.code == "cdp_error" => "page",
+        .Err(e) => fail e,
+    }
+}
+
+@derive(std.Json, std.Eq)
+pub struct NetFilter {
+    pub route: str = "",
+    pub status: str = "",
+    pub method: str = "",
+    pub since_ms: Option<u64> = .None,
+    pub until_ms: Option<u64> = .None,
+}
+
+@derive(Copy)
+enum StatusRule { Class { hundreds: i64 }, Code { code: i64 }, Failed, Pending }
+
+fn parse_status_rules(csv: str) -> Vec<StatusRule> fails { BviewError } {
+    let out: Vec<StatusRule> = Vec.new()
+    if csv.trim().is_empty() { return out }
+    for part in csv.split(",") {
+        let p = ascii_lower(part.trim())
+        if p == "failed" {
+            out.push(.Failed)
+        } else if p == "pending" {
+            out.push(.Pending)
+        } else {
+            let class = p.len() == 3u64 && p.ends_with("xx")
+            let digits = if class { str_slice_copy(p, 0u64, 1u64) } else { p.clone() }
+            let parsed: Option<u64> = try { std.num.parse_u64(digits)? }
+            match parsed {
+                .Some(d) if class && d >= 1u64 && d <= 5u64 => out.push(.Class { hundreds: d.to_i64() }),
+                .Some(c) if !class && c >= 100u64 && c <= 599u64 => out.push(.Code { code: c.to_i64() }),
+                _ => fail berr("invalid_args", "invalid status filter '${part.trim()}' (use 404, 4xx, failed or pending, comma-separated)"),
+            }
+        }
+    }
+    out
+}
+
+fn status_matches(rules: Vec<StatusRule>, e: NetworkEntry) -> bool {
+    for r in rules {
+        let hit = match r {
+            .Class { hundreds } => e.status / 100i64 == hundreds,
+            .Code { code } => e.status == code,
+            .Failed => !e.unfinished && (!e.ok || e.status >= 400i64),
+            .Pending => e.unfinished,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+// `/api/*` matches the start of the path. Anything else matches any part of the URL.
+fn route_matches(url: str, route: str) -> bool {
+    if route.is_empty() { return true }
+    if route.ends_with("*") {
+        return url_path_only(url).starts_with(str_slice_copy(route, 0u64, route.len() - 1u64))
+    }
+    url.contains(route)
+}
+
+// Naming a route, status or method asks for those entries, so it also shows assets and cache hits.
+// A time window alone keeps the default view.
+pub fn select_network_entries(entries: Vec<NetworkEntry>, include_all: bool, f: NetFilter, now: u64) -> Vec<NetworkEntry> fails { BviewError } {
+    let rules = parse_status_rules(f.status)?
+    let named = !f.route.is_empty() || !rules.is_empty() || !f.method.is_empty()
+    let out: Vec<NetworkEntry> = Vec.new()
+    for e in filter_network_entries(entries, include_all || named) {
+        if !route_matches(e.url, f.route) || (!rules.is_empty() && !status_matches(rules, e)) {
+            continue
+        }
+        if !f.method.is_empty() && ascii_lower(e.method) != ascii_lower(f.method.trim()) {
+            continue
+        }
+        let age: Option<u64> = match e.start_ms {
+            .Some(s) => .Some(if now > s { now - s } else { 0u64 }),
+            .None => .None,
+        }
+        if f.since_ms is .Some(max) && (age ?? std.u64.MAX) > max { continue }
+        if f.until_ms is .Some(min) && (age ?? 0u64) < min { continue }
+        let shown = e.clone()
+        shown.age_ms = age
+        shown.start_ms = .None
+        out.push(move shown)
+    }
+    out
+}
+
+priv fn unit_net(url: str, status: i64, rtype: str, start_ms: u64) -> NetworkEntry {
+    NetworkEntry { url: url.clone(), method: "GET", status, ok: status > 0i64 && status < 400i64, error_text: "", resource_type: rtype.clone(), unfinished: status == 0i64, start_ms: .Some(start_ms) }
+}
+
+priv fn unit_pick(all: Vec<NetworkEntry>, f: NetFilter) -> u64 {
+    match try { select_network_entries(all, false, f, 10000u64)? } { .Ok(v) => v.len(), .Err(_) => 999u64 }
+}
+
+test "v160 polls are told apart from pages of one list" {
+    assert poll_key("GET", "http://h/api/jobs?_=17&state=on#x") == poll_key("GET", "http://h/api/jobs?_=18&state=on")
+    assert poll_key("GET", "http://h/api/jobs?page=1") != poll_key("GET", "http://h/api/jobs?page=2")
+    assert poll_key("GET", "http://h/api/jobs") == "http://h/api/jobs"
+    assert poll_key("POST", "http://h/graphql").is_empty()
+}
+
+test "v160 network filters by route, status, method and time" {
+    let all: Vec<NetworkEntry> = [
+        unit_net("http://h/api/users?role=a", 200i64, "Fetch", 1000u64),
+        unit_net("http://h/api/orders", 404i64, "Fetch", 5000u64),
+        unit_net("http://h/static/api/logo.png", 200i64, "Image", 6000u64),
+        unit_net("http://h/api/slow", 0i64, "Fetch", 9000u64),
+        unit_net("http://h/api/boom", 503i64, "XHR", 9500u64),
+    ]
+    let now = 10000u64
+    assert unit_pick(all, NetFilter {}) == 5u64
+    assert unit_pick(all, NetFilter { route: "/api/" }) == 5u64
+    assert unit_pick(all, NetFilter { route: "/api/*" }) == 4u64
+    assert unit_pick(all, NetFilter { status: "4xx" }) == 1u64
+    assert unit_pick(all, NetFilter { status: "200,503" }) == 3u64
+    assert unit_pick(all, NetFilter { status: "failed" }) == 2u64
+    assert unit_pick(all, NetFilter { status: "pending" }) == 1u64
+    assert unit_pick(all, NetFilter { since_ms: .Some(1000u64) }) == 2u64
+    assert unit_pick(all, NetFilter { until_ms: .Some(5000u64) }) == 2u64
+    assert unit_pick(all, NetFilter { method: "post" }) == 0u64
+    let one = select_network_entries(all, false, NetFilter { route: "/api/orders" }, now)?
+    assert one[0].age_ms == .Some(5000u64) && one[0].start_ms.is_none()
+    for bad in ["6xx", "abc", "99", "200,", "4x"] {
+        assert (try select_network_entries(all, false, NetFilter { status: bad.clone() }, now)).is_err()
+    }
+}

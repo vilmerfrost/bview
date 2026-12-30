@@ -12,6 +12,42 @@ pub struct PendingNetReq {
     pub start_ts: f64,
     pub has_ts: bool,
     pub received_response: bool,
+    // Real start time from Chrome. Events can wait in the socket, so our own clock is too late.
+    pub wall_ms: u64 = 0u64,
+    pub poll_key: str = "",
+    // Repeats a GET that already finished on this page
+    pub is_poll: bool = false,
+}
+
+pub struct NavEvent {
+    pub frame_id: str,
+    pub url: str,
+    // false for a client-side route change
+    pub new_document: bool,
+}
+
+@derive(std.Json)
+pub struct RedirectHop {
+    pub from: str,
+    pub to: str,
+    pub status: i64,
+}
+
+// Pause the first response that matches, until the scenario releases it
+pub struct HoldRule {
+    pub id: str,
+    pub route: str,
+    pub method: str = "",
+    pub taken: bool = false,
+}
+
+pub struct HeldResponse {
+    pub id: str,
+    pub fetch_id: str,
+    pub req_id: str,
+    pub url: str,
+    pub method: str,
+    pub status: i64,
 }
 
 pub struct CdpEventBucket {
@@ -26,6 +62,16 @@ pub struct CdpEventBucket {
     pub slowest_request_ms: u64,
     pub slowest_request_url: str,
     pub load_count: u64,
+    // Finished GETs, so that a repeat of one counts as polling
+    pub settled_gets: Set<str>,
+    pub poll_count: u64,
+    pub last_app_activity_ms: u64,
+    pub nav_count: u64,
+    pub navs: Vec<NavEvent>,
+    pub redirects: Vec<RedirectHop>,
+    pub finished_ids: Vec<str>,
+    pub hold_rules: Vec<HoldRule>,
+    pub held: Vec<HeldResponse>,
 }
 
 pub fn CdpEventBucket.new() -> CdpEventBucket {
@@ -41,6 +87,39 @@ pub fn CdpEventBucket.new() -> CdpEventBucket {
         slowest_request_ms: 0u64,
         slowest_request_url: "",
         load_count: 0u64,
+        settled_gets: Set.new(),
+        poll_count: 0u64,
+        last_app_activity_ms: 0u64,
+        nav_count: 0u64,
+        navs: Vec.new(),
+        redirects: Vec.new(),
+        finished_ids: Vec.new(),
+        hold_rules: Vec.new(),
+        held: Vec.new(),
+    }
+}
+
+fn CdpEventBucket.push_nav(mut b: CdpEventBucket, move nav: NavEvent) {
+    b.nav_count = b.nav_count + 1u64
+    b.settled_gets = Set.new()
+    if b.navs.len() >= RING_CAP { b.navs = b.navs[1u64..b.navs.len()].to_vec() }
+    b.navs.push(move nav)
+}
+
+// A request left the wire. Record its order, and remember a finished GET for polling detection.
+fn CdpEventBucket.finish_request(mut b: CdpEventBucket, req_id: str, cur_ms: u64) {
+    let _ = b.in_flight.remove(req_id)
+    b.last_net_activity_ms = cur_ms
+    if b.finished_ids.len() >= RING_CAP { b.finished_ids = b.finished_ids[1u64..b.finished_ids.len()].to_vec() }
+    b.finished_ids.push(req_id.clone())
+    match b.pending.remove(req_id) {
+        .Some(p) => {
+            if !p.is_poll { b.last_app_activity_ms = cur_ms }
+            if !p.poll_key.is_empty() && b.settled_gets.len() < 1000u64 {
+                let _ = b.settled_gets.insert(p.poll_key.clone())
+            }
+        },
+        .None => b.last_app_activity_ms = cur_ms,
     }
 }
 
@@ -418,9 +497,9 @@ fn ws_ensure_bytes(mut conn: WsConn, need: u64, deadline_ns: u64) -> bool needs 
     true
 }
 
-pub fn ws_send_frame(conn: WsConn, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { BviewError } {
+// Append one masked client frame, so several frames can leave in a single write
+fn ws_push_frame(mut frame: std.bytes.Bytes, opcode: u8, payload: [u8]) needs { std.sys.Random } {
     let plen = payload.len()
-    let frame = std.bytes.Bytes.with_capacity(plen + 14u64)
     frame.push_byte(0x80u8 | (opcode & 0x0Fu8))
     if plen <= 125u64 {
         frame.push_byte(0x80u8 | plen.to_u8())
@@ -459,11 +538,20 @@ pub fn ws_send_frame(conn: WsConn, opcode: u8, payload: [u8]) needs { std.sys.Ne
         frame.push_byte(payload[i] ^ mb)
         i = i + 1u64
     }
+}
+
+fn ws_send_raw(conn: WsConn, frames: [u8]) needs { std.sys.Net } fails { BviewError } {
     try {
-        std.sys.Net.send(conn.fd, frame.view_of())?
+        std.sys.Net.send(conn.fd, frames)?
     } catch {
         _ => fail berr("ws_send", "failed to send WebSocket frame")
     }
+}
+
+pub fn ws_send_frame(conn: WsConn, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Random } fails { BviewError } {
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 14u64)
+    ws_push_frame(mut frame, opcode, payload)
+    ws_send_raw(conn, frame.view_of())?
 }
 
 pub fn ws_send_text(conn: WsConn, text: str) needs { std.sys.Net, std.sys.Random } fails { BviewError } {
@@ -692,6 +780,7 @@ pub fn CdpClient.get_network(client: CdpClient, sid: str) -> Vec<NetworkEntry> n
                             duration_ms: dt,
                             from_cache: false,
                             unfinished: true,
+                            start_ms: wall_option(p.wall_ms),
                         })
                     }
                 }
@@ -745,12 +834,123 @@ pub fn CdpClient.load_count(client: CdpClient, sid: str) -> u64 {
 
 pub fn CdpClient.in_flight_count(client: CdpClient, sid: str) -> u64 {
     match client.buckets.get_view(sid) {
-        .Some(b) => b.in_flight.len(),
+        .Some(b) => {
+            let n: u64 = 0u64
+            for rid in b.in_flight.keys_view() {
+                if !b.is_held(rid) { n = n + 1u64 }
+            }
+            n
+        },
         .None => 0u64,
     }
 }
 
-// In-flight (document, XHR/fetch) request counts that started at or after `since_ms`
+fn CdpClient.set_holds(mut client: CdpClient, sid: str, holds: Vec<ScenarioHold>) {
+    ensure_bucket(mut client, sid)
+    if client.buckets.remove(sid) is .Some(b) {
+        b.hold_rules = Vec.new()
+        for h in holds { b.hold_rules.push(HoldRule { id: h.id.clone(), route: h.route.clone(), method: h.method.clone() }) }
+        client.buckets.insert(sid.clone(), move b)
+    }
+}
+
+fn CdpClient.held_responses(client: CdpClient, sid: str) -> Vec<HeldResponse> {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.held.clone(),
+        .None => Vec.new(),
+    }
+}
+
+fn CdpClient.take_held(mut client: CdpClient, sid: str, id: str) -> Option<HeldResponse> {
+    let .Some(b) = client.buckets.remove(sid) else { return .None }
+    let taken: Option<HeldResponse> = .None
+    let rest: Vec<HeldResponse> = Vec.new()
+    for h in b.held {
+        if h.id == id { taken = .Some(h.clone()) } else { rest.push(h.clone()) }
+    }
+    b.held = move rest
+    client.buckets.insert(sid.clone(), move b)
+    taken
+}
+
+fn CdpClient.is_finished(client: CdpClient, sid: str, req_id: str) -> bool {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.finished_ids.contains(req_id),
+        .None => false,
+    }
+}
+
+fn CdpClient.redirects(client: CdpClient, sid: str) -> Vec<RedirectHop> {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.redirects.clone(),
+        .None => Vec.new(),
+    }
+}
+
+fn wall_option(ms: u64) -> Option<u64> {
+    if ms == 0u64 { .None } else { .Some(ms) }
+}
+
+// In-flight requests that are not polls
+pub fn CdpClient.app_in_flight_count(client: CdpClient, sid: str) -> u64 {
+    let n: u64 = 0u64
+    if client.buckets.get_view(sid) is .Some(b) {
+        for rid in b.in_flight.keys_view() {
+            let poll = match b.pending.get_view(rid) {
+                .Some(p) => p.is_poll,
+                .None => false,
+            }
+            if !poll && !b.is_held(rid) { n = n + 1u64 }
+        }
+    }
+    n
+}
+
+pub fn CdpClient.last_app_activity_ms(client: CdpClient, sid: str) -> u64 {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.last_app_activity_ms,
+        .None => 0u64,
+    }
+}
+
+pub fn CdpClient.poll_count(client: CdpClient, sid: str) -> u64 {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.poll_count,
+        .None => 0u64,
+    }
+}
+
+// True when a response to a matching request has fully arrived
+pub fn CdpClient.has_response(client: CdpClient, sid: str, route: str) -> bool {
+    if client.buckets.get_view(sid) is .Some(b) {
+        for e in b.network {
+            if !e.unfinished && e.status > 0i64 && route_matches(e.url, route) { return true }
+        }
+    }
+    false
+}
+
+pub fn CdpClient.nav_count(client: CdpClient, sid: str) -> u64 {
+    match client.buckets.get_view(sid) {
+        .Some(b) => b.nav_count,
+        .None => 0u64,
+    }
+}
+
+// Navigations of one frame after the first `since` events
+pub fn CdpClient.navs_since(client: CdpClient, sid: str, frame_id: str, since: u64) -> Vec<NavEvent> {
+    let out: Vec<NavEvent> = Vec.new()
+    if client.buckets.get_view(sid) is .Some(b) {
+        let first = b.nav_count - b.navs.len()
+        for i in 0u64..b.navs.len() {
+            if first + i >= since && b.navs[i].frame_id == frame_id { out.push(b.navs[i].clone()) }
+        }
+    }
+    out
+}
+
+// In-flight (document, script/XHR/fetch) request counts that started at or after `since_ms`.
+// Polls and responses held by a scenario are not work that the page still has to do.
 pub fn CdpClient.pending_since(client: CdpClient, sid: str, since_ms: u64) -> (u64, u64) {
     let docs: u64 = 0u64
     let apis: u64 = 0u64
@@ -760,9 +960,12 @@ pub fn CdpClient.pending_since(client: CdpClient, sid: str, since_ms: u64) -> (u
                 continue
             }
             if b.pending.get_view(rid) is .Some(p) {
+                if p.is_poll || b.is_held(rid) {
+                    continue
+                }
                 if p.resource_type == "Document" {
                     docs = docs + 1u64
-                } else if p.resource_type == "XHR" || p.resource_type == "Fetch" {
+                } else if p.resource_type == "XHR" || p.resource_type == "Fetch" || p.resource_type == "Script" {
                     apis = apis + 1u64
                 }
             }
@@ -907,6 +1110,38 @@ fn extract_console_args_text(params: std.json.Cursor) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+fn CdpEventBucket.is_held(b: CdpEventBucket, req_id: str) -> bool {
+    for h in b.held {
+        if h.req_id == req_id { return true }
+    }
+    false
+}
+
+// Keep a paused response when a hold rule wants it. False means the caller must let it continue.
+fn CdpEventBucket.hold_response(mut b: CdpEventBucket, params: std.json.Cursor, fetch_id: str) -> bool {
+    let .Some(req) = cur_opt_field(params, "request") else { return false }
+    let url = cur_str_or(req, "url", "")
+    let method = cur_str_or(req, "method", "GET")
+    for i in 0u64..b.hold_rules.len() {
+        let rule = b.hold_rules[i].clone()
+        if rule.taken || !route_matches(url, rule.route) || (!rule.method.is_empty() && ascii_lower(rule.method) != ascii_lower(method)) {
+            continue
+        }
+        b.held.push(HeldResponse {
+            id: rule.id.clone(),
+            fetch_id: fetch_id.clone(),
+            req_id: cur_str_or(params, "networkId", ""),
+            url: clean_network_url(url),
+            method,
+            status: cur_i64_or(params, "responseStatusCode", 0i64),
+        })
+        rule.taken = true
+        b.hold_rules[i] = move rule
+        return true
+    }
+    false
+}
+
 fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { BviewError } {
     let bytes = std.bytes.Bytes.with_capacity(msg.len())
     bytes.push_str(msg)
@@ -927,6 +1162,19 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
 
     if method == "Page.loadEventFired" {
         bucket.load_count = bucket.load_count + 1u64
+    } else if method == "Page.navigatedWithinDocument" {
+        bucket.push_nav(NavEvent { frame_id: cur_str_or(params, "frameId", ""), url: cur_str_or(params, "url", ""), new_document: false })
+    } else if method == "Page.frameNavigated" {
+        if cur_opt_field(params, "frame") is .Some(fr) {
+            bucket.push_nav(NavEvent { frame_id: cur_str_or(fr, "id", ""), url: cur_str_or(fr, "url", ""), new_document: true })
+        }
+    } else if method == "Fetch.requestPaused" {
+        let fetch_id = cur_str_or(params, "requestId", "")
+        if !bucket.hold_response(params, fetch_id) {
+            let id = client.next_id
+            client.next_id = id + 1u64
+            ws_send_text(client.ws, cdp_request_text(id, sid, "Fetch.continueRequest", "{\"requestId\":${json_quote(fetch_id)}}"))?
+        }
     } else if method == "Page.javascriptDialogOpening" {
         // Send without waiting here. A nested call could consume the original reply.
         let id = client.next_id
@@ -1004,6 +1252,17 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
         if !req_id.is_empty() && cur_opt_field(params, "request") is .Some(req_c) {
             let raw_url = cur_str_or(req_c, "url", "")
             let meth = cur_str_or(req_c, "method", "GET")
+            if cur_opt_field(params, "redirectResponse") is .Some(rr) {
+                if bucket.redirects.len() < RING_CAP {
+                    bucket.redirects.push(RedirectHop { from: clean_network_url(cur_str_or(rr, "url", "")), to: clean_network_url(raw_url), status: cur_i64_or(rr, "status", 0i64) })
+                }
+            }
+            let is_api = rtype == "XHR" || rtype == "Fetch"
+            // A write can make the page read the same data again, and that read is not a poll
+            if is_api && meth != "GET" { bucket.settled_gets = Set.new() }
+            let key = if is_api { poll_key(meth, raw_url).clone() } else { "" }
+            let is_poll = !key.is_empty() && bucket.settled_gets.contains(key)
+            if is_poll { bucket.poll_count = bucket.poll_count + 1u64 }
             bucket.pending.insert(req_id.clone(), PendingNetReq {
                 url: clean_network_url(raw_url),
                 method: meth,
@@ -1012,10 +1271,14 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                 start_ts,
                 has_ts,
                 received_response: false,
+                wall_ms: ((cur_opt_f64(params, "wallTime") ?? 0.0) * 1000.0).to_u64(),
+                poll_key: key,
+                is_poll,
             })
             if rtype != "WebSocket" && rtype != "EventSource" && !raw_url.starts_with("data:") {
                 bucket.in_flight.insert(req_id, cur_ms)
                 bucket.last_net_activity_ms = cur_ms
+                if !is_poll { bucket.last_app_activity_ms = cur_ms }
             }
         }
     } else if method == "Network.responseReceived" {
@@ -1033,15 +1296,17 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
             let from_disk = cur_bool_or(rc, "fromDiskCache", false)
             let from_prefetch = cur_bool_or(rc, "fromPrefetchCache", false)
             let from_cache = (status == 304i64) || from_disk || from_prefetch
-            let (meth, dur_ms) = match bucket.pending.remove(req_id) {
+            let (meth, dur_ms, wall_ms, is_poll) = match bucket.pending.remove(req_id) {
                 .Some(p) => {
                     let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
                     let m = p.method.clone()
+                    let wall = p.wall_ms
+                    let poll = p.is_poll
                     p.received_response = true
                     bucket.pending.insert(req_id.clone(), move p)
-                    (m, dt)
+                    (m, dt, wall, poll)
                 },
-                .None => ("GET", 0u64),
+                .None => ("GET", 0u64, 0u64, false),
             }
             let clean_url = clean_network_url(raw_url)
             let is_ok = status >= 200i64 && status < 400i64
@@ -1051,6 +1316,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                 bucket.slowest_request_url = clean_url.clone()
             }
             bucket.last_net_activity_ms = cur_ms
+            if !is_poll { bucket.last_app_activity_ms = cur_ms }
             // Cross-site frames can finish on a different CDP session. Keep
             // timing data for documents that do finish on this connection.
             if rtype == "Document" { let _ = bucket.in_flight.remove(req_id) }
@@ -1065,6 +1331,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                 duration_ms: dur_ms,
                 from_cache,
                 unfinished: still_unfinished,
+                start_ms: wall_option(wall_ms),
             })
         }
     } else if method == "Network.loadingFinished" {
@@ -1075,7 +1342,6 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
             bucket.has_latest_ts = true
         }
         if !req_id.is_empty() {
-            let _ = bucket.in_flight.remove(req_id)
             if bucket.pending.get_view(req_id) is .Some(p) {
                 let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
                 let updated_from_cache = false
@@ -1096,7 +1362,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                     bucket.slowest_request_url = p.url.clone()
                 }
             }
-            bucket.last_net_activity_ms = cur_ms
+            bucket.finish_request(req_id, cur_ms)
         }
     } else if method == "Network.loadingFailed" {
         let req_id = cur_str_or(params, "requestId", "")
@@ -1108,18 +1374,14 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
             bucket.latest_ts = v
             bucket.has_latest_ts = true
         }
+        let (url, meth, dur_ms, wall_ms) = match bucket.pending.get_view(req_id) {
+            .Some(p) => (p.url.clone(), p.method.clone(), compute_cdp_dur_ms(p, ts_opt, cur_ms), p.wall_ms),
+            .None => ("", "GET", 0u64, 0u64),
+        }
         if !req_id.is_empty() {
-            let _ = bucket.in_flight.remove(req_id)
-            bucket.last_net_activity_ms = cur_ms
+            bucket.finish_request(req_id, cur_ms)
         }
         if !canceled {
-            let (url, meth, dur_ms) = match bucket.pending.get_view(req_id) {
-                .Some(p) => {
-                    let dt = compute_cdp_dur_ms(p, ts_opt, cur_ms)
-                    (p.url.clone(), p.method.clone(), dt)
-                },
-                .None => ("", "GET", 0u64),
-            }
             // Mark any existing responseReceived entry as finished, otherwise push failed entry
             let found_existing = false
             let ni = bucket.network.len()
@@ -1149,6 +1411,7 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
                     duration_ms: dur_ms,
                     from_cache: false,
                     unfinished: false,
+                    start_ms: wall_option(wall_ms),
                 })
             }
         }
@@ -1157,19 +1420,15 @@ fn handle_cdp_event(mut client: CdpClient, msg: str) needs { std.sys.Clock, std.
     client.buckets.insert(sid, move bucket)
 }
 
-pub fn CdpClient.call(
-    mut client: CdpClient,
-    session_id: str,
-    method: str,
-    params_json: str,
-    timeout_ms: u64,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let call_id = client.next_id
-    client.next_id = client.next_id + 1u64
+pub struct CdpCall {
+    pub method: str,
+    pub params: str = "{}",
+}
 
+fn cdp_request_text(id: u64, session_id: str, method: str, params_json: str) -> str {
     let req = std.bytes.Bytes.with_capacity(method.len() + params_json.len() + 96u64)
     req.push_str("{\"id\":")
-    req.push_u64(call_id)
+    req.push_u64(id)
     req.push_str(",\"method\":")
     std.json.push_str(mut req, method)
     if !session_id.is_empty() {
@@ -1181,46 +1440,86 @@ pub fn CdpClient.call(
         req.push_str(params_json)
     }
     req.push_str("}")
+    std.text.from_utf8_lossy(req.view_of())
+}
 
-    let req_str = std.text.from_utf8_lossy(req.view_of())
-    ws_send_text(client.ws, req_str)?
+fn unanswered_calls(calls: Vec<CdpCall>, results: Vec<Option<Result<str, BviewError>>>) -> str {
+    let names: Vec<str> = Vec.new()
+    for i in 0u64..calls.len() {
+        if results[i].is_none() { names.push(calls[i].method.clone()) }
+    }
+    std.text.join(names, ", ")
+}
 
-    let start_ns = std.sys.Clock.now()
-    let deadline_ns = start_ns + timeout_ms * 1000000u64
+// Send independent commands in one write and match the replies by request ID, in any order.
+// Every reply is read before a failure is reported, so none is left over for the next call.
+pub fn CdpClient.call_batch(
+    mut client: CdpClient,
+    session_id: str,
+    calls: Vec<CdpCall>,
+    timeout_ms: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let first_id = client.next_id
+    client.next_id = first_id + calls.len()
+    let frames = std.bytes.Bytes.with_capacity(calls.len() * 160u64)
+    for i in 0u64..calls.len() {
+        ws_push_frame(mut frames, 0x1u8, std.bytes.of_str(cdp_request_text(first_id + i, session_id, calls[i].method, calls[i].params)))
+    }
+    ws_send_raw(client.ws, frames.view_of())?
 
-    while true {
+    let results: Vec<Option<Result<str, BviewError>>> = Vec.new()
+    for _ in 0u64..calls.len() { results.push(.None) }
+    let waiting = calls.len()
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    while waiting > 0u64 {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
-            fail berr("cdp_timeout", "CDP call timed out: $method")
+            fail berr("cdp_timeout", "CDP call timed out: ${unanswered_calls(calls, results)}")
         }
         let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
-        let msg_opt = ws_recv_text(mut client.ws, rem_ms)?
-        let .Some(msg) = msg_opt else {
+        let .Some(msg) = ws_recv_text(mut client.ws, rem_ms)? else {
             if !client.ws.closed {
-                fail berr("cdp_timeout", "CDP call timed out: $method")
+                fail berr("cdp_timeout", "CDP call timed out: ${unanswered_calls(calls, results)}")
             }
-            fail berr("cdp_closed", "CDP WebSocket closed while waiting for $method")
+            fail berr("cdp_closed", "CDP WebSocket closed while waiting for ${unanswered_calls(calls, results)}")
         }
-
-        let mb = std.bytes.Bytes.with_capacity(msg.len())
-        mb.push_str(msg)
-        let cur = std.json.Cursor.new(mb.view_of())
-        if cur_opt_u64(cur, "id") is .Some(got_id) {
-            if got_id == call_id {
-                if cur_opt_field(cur, "error") is .Some(ec) {
-                    let emsg = cur_str_or(ec, "message", "CDP error")
-                    fail berr("cdp_error", "$method: ${redact_text(emsg)}")
-                }
-                if cur_opt_field(cur, "result") is .Some(rc) {
-                    return cur_raw_str(rc, "{}")
-                }
-                return "{}"
-            }
-        } else {
+        let cur = std.json.Cursor.new(msg)
+        let .Some(got_id) = cur_opt_u64(cur, "id") else {
             handle_cdp_event(mut client, msg)?
+            continue
         }
+        if got_id < first_id || got_id >= first_id + calls.len() {
+            continue
+        }
+        let at = got_id - first_id
+        if results[at].is_some() {
+            continue
+        }
+        results[at] = .Some(match cur_opt_field(cur, "error") {
+            .Some(ec) => .Err(berr("cdp_error", "${calls[at].method}: ${redact_text(cur_str_or(ec, "message", "CDP error"))}")),
+            .None => .Ok(match cur_opt_field(cur, "result") {
+                .Some(rc) => cur_raw_str(rc, "{}"),
+                .None => "{}",
+            }),
+        })
+        waiting = waiting - 1u64
     }
-    "{}"
+    let out: Vec<str> = Vec.with_capacity(calls.len())
+    for r in move results {
+        if r is .Some(done) { out.push((move done)?) }
+    }
+    out
+}
+
+pub fn CdpClient.call(
+    mut client: CdpClient,
+    session_id: str,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let out = client.call_batch(session_id, [CdpCall { method: method.clone(), params: params_json.clone() }], timeout_ms)?
+    out[0].clone()
 }
 
 pub fn CdpClient.drain_events(
@@ -1307,4 +1606,96 @@ test "parse_ws_url loopback enforcement" {
 
     let bad = try parse_ws_url("ws://203.0.113.5:9222/devtools/browser/abc")
     assert bad.is_err()
+}
+
+// A CdpClient on one end of a socket pair whose peer already wrote these server frames
+priv fn scripted_cdp(replies: [str]) -> (CdpClient, std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair()?
+    let wire = std.bytes.Bytes.new()
+    for r in replies {
+        wire.push_byte(0x81u8)
+        wire.push_byte(126u8)
+        wire.push_u16_be(r.len().to_u16())
+        wire.push_str(r)
+    }
+    errdefer std.sys.Net.close_quiet(move far)
+    errdefer std.sys.Net.close_quiet(move near)
+    std.sys.Net.send(far, wire.view_of())?
+    (CdpClient { ws: WsConn { fd: move near, rx: std.bytes.Bytes.new(), rx_pos: 0u64, closed: false }, next_id: 7u64, buckets: Map.new() }, move far)
+}
+
+test "v160 pipelined CDP replies match by ID in any order" {
+    provide { std.sys.Host } {
+        let calls: Vec<CdpCall> = [CdpCall { method: "Page.enable" }, CdpCall { method: "DOM.enable" }, CdpCall { method: "Emulation.setDeviceMetricsOverride", params: "{\"width\":390}" }]
+        let (client, peer) = scripted_cdp([
+            r#"{"id":9,"result":{"n":3}}"#,
+            r#"{"method":"Page.loadEventFired","sessionId":"S","params":{"timestamp":1}}"#,
+            r#"{"id":4,"result":{"stale":true}}"#,
+            r#"{"id":7,"result":{"n":1}}"#,
+            r#"{"id":8,"result":{"n":2}}"#,
+        ])?
+        let got = try client.call_batch("S", calls, 2000u64)
+        CdpClient.close(move client)
+        let sent = std.bytes.Bytes.new()
+        let read = try { std.sys.Net.recv(peer, mut sent)? }
+        std.sys.Net.close_quiet(move peer)
+        let _ = read?
+        let out = got?
+        assert out == ["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"]
+        assert sent.len() > 200u64
+    }
+}
+
+priv fn unit_request_event(id: str, url: str, method: str) -> str {
+    "{\"method\":\"Network.requestWillBeSent\",\"sessionId\":\"S\",\"params\":{\"requestId\":\"${id}\",\"type\":\"Fetch\",\"wallTime\":1700000000.5,\"timestamp\":1,\"request\":{\"url\":\"${url}\",\"method\":\"${method}\"}}}"
+}
+
+priv fn unit_track_events(mut client: CdpClient) needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { BviewError } {
+    handle_cdp_event(mut client, unit_request_event("1", "http://h/api/jobs?_=1", "GET"))?
+    assert client.app_in_flight_count("S") == 1u64
+    handle_cdp_event(mut client, r#"{"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":"1","timestamp":2}}"#)?
+    handle_cdp_event(mut client, unit_request_event("2", "http://h/api/jobs?_=2", "GET"))?
+    assert client.in_flight_count("S") == 1u64 && client.app_in_flight_count("S") == 0u64
+    assert client.poll_count("S") == 1u64 && client.pending_since("S", 0u64) == (0u64, 0u64)
+    // After a write, the same GET is a refresh that the page is waiting for
+    handle_cdp_event(mut client, unit_request_event("3", "http://h/api/jobs", "POST"))?
+    handle_cdp_event(mut client, unit_request_event("4", "http://h/api/jobs?_=4", "GET"))?
+    assert client.app_in_flight_count("S") == 2u64
+    assert client.get_network("S")[0].start_ms == .Some(1700000000500u64)
+
+    handle_cdp_event(mut client, r#"{"method":"Page.navigatedWithinDocument","sessionId":"S","params":{"frameId":"F","url":"http://h/b"}}"#)?
+    handle_cdp_event(mut client, r#"{"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"child","url":"http://ad/x"}}}"#)?
+    let navs = client.navs_since("S", "F", 0u64)
+    assert navs.len() == 1u64 && navs[0].url == "http://h/b" && !navs[0].new_document
+    assert client.navs_since("S", "F", client.nav_count("S")).is_empty()
+}
+
+test "v160 polling, navigations and holds are tracked per event" {
+    provide { std.sys.Host } {
+        let (client, peer) = scripted_cdp([])?
+        let res = try unit_track_events(mut client)
+        CdpClient.close(move client)
+        std.sys.Net.close_quiet(move peer)
+        res?
+    }
+}
+
+test "v160 a failed pipelined call reports its own method after all replies" {
+    provide { std.sys.Host } {
+        let calls: Vec<CdpCall> = [CdpCall { method: "Page.enable" }, CdpCall { method: "DOM.enable" }]
+        let (client, peer) = scripted_cdp([
+            r#"{"id":7,"error":{"message":"no such target"}}"#,
+            r#"{"id":8,"result":{}}"#,
+            r#"{"id":9,"result":{"next":true}}"#,
+        ])?
+        let bad = try client.call_batch("S", calls, 2000u64)
+        // The late reply to call 8 was consumed, so the next call reads its own reply
+        let next = try client.call("S", "Runtime.evaluate", "{}", 2000u64)
+        let late = try client.call("S", "Page.navigate", "{}", 50u64)
+        CdpClient.close(move client)
+        std.sys.Net.close_quiet(move peer)
+        assert bad is .Err(e) && e.code == "cdp_error" && e.message.contains("Page.enable") && e.message.contains("no such target")
+        assert next is .Ok(r) && r == "{\"next\":true}"
+        assert late is .Err(t) && t.code == "cdp_timeout" && t.message.contains("Page.navigate")
+    }
 }

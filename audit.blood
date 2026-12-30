@@ -105,6 +105,7 @@ pub struct AuditRunMeta {
     pub portable_html: bool = false,
     pub read_only: bool = false,
     pub require_auth: bool = false,
+    pub ready: ReadyRules = ReadyRules {},
     pub visual_baseline_dir: str = "",
     pub save_baseline_dir: str = "",
     pub diff_only: bool = false,
@@ -186,6 +187,7 @@ pub struct AuditOptions {
     pub portable_html: bool = false,
     pub read_only: bool = false,
     pub require_auth: bool = false,
+    pub ready: ReadyRules = ReadyRules {},
     pub state_dir: str = "",
     pub daemon_pid: u32 = 0u32,
     pub visual_baseline_dir: str = "",
@@ -953,6 +955,7 @@ fn prepare_audit_run(opts: AuditOptions) -> PreparedAudit needs { std.sys.Env, s
         eff_opts.portable_html = eff_opts.portable_html || meta.portable_html
         eff_opts.read_only = eff_opts.read_only || meta.read_only
         eff_opts.require_auth = eff_opts.require_auth || meta.require_auth
+        if eff_opts.ready.is_default() { eff_opts.ready = meta.ready.clone() }
         if eff_opts.visual_baseline_dir.is_empty() && eff_opts.save_baseline_dir.is_empty() {
             eff_opts.visual_baseline_dir = meta.visual_baseline_dir.clone()
             eff_opts.save_baseline_dir = meta.save_baseline_dir.clone()
@@ -1000,6 +1003,7 @@ fn prepare_audit_run(opts: AuditOptions) -> PreparedAudit needs { std.sys.Env, s
             portable_html: eff_opts.portable_html,
             read_only: eff_opts.read_only,
             require_auth: eff_opts.require_auth,
+            ready: eff_opts.ready.clone(),
             visual_baseline_dir: eff_opts.visual_baseline_dir.clone(),
             save_baseline_dir: eff_opts.save_baseline_dir.clone(),
             diff_only: eff_opts.diff_only,
@@ -1363,6 +1367,9 @@ pub fn run_site_audit(
     }
     let orig_vp = sess.viewport.clone()
     let orig_ro = sess.read_only
+    let orig_ready = sess.ready.clone()
+    sess.ready = eff_opts.ready.clone()
+    sess.ready.ignore_polling = sess.ready.ignore_polling || orig_ready.ignore_polling
     if eff_opts.read_only {
         sess.read_only = true
     }
@@ -1614,6 +1621,7 @@ pub fn run_site_audit(
     }
 
     sess.read_only = orig_ro
+    sess.ready = orig_ready
     if use_existing {
         match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
             .Ok(_) => (),
@@ -1733,6 +1741,7 @@ pub fn start_async_audit_job(
         portable_html: opts.portable_html,
         read_only: opts.read_only,
         require_auth: opts.require_auth || !opts.session_id.is_empty() || !browser_context_id.is_empty(),
+        ready: opts.ready.clone(),
         visual_baseline_dir: opts.visual_baseline_dir.clone(),
         save_baseline_dir: opts.save_baseline_dir.clone(),
         diff_only: opts.diff_only,
@@ -1839,6 +1848,7 @@ pub fn run_audit_job_worker(run_dir: str, state_dir: str) -> u8 needs { std.sys.
         portable_html: meta.portable_html,
         read_only: meta.read_only,
         require_auth: meta.require_auth,
+        ready: meta.ready.clone(),
         visual_baseline_dir: meta.visual_baseline_dir.clone(),
         save_baseline_dir: meta.save_baseline_dir.clone(),
         diff_only: meta.diff_only,

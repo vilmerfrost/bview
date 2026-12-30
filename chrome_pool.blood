@@ -499,7 +499,7 @@ pub fn load_daemon_state(state_dir: str) -> Option<DaemonState> needs { std.sys.
     let .Some(text) = text_opt else { return .None }
     let st_opt: Option<DaemonState> = try { std.json.decode<DaemonState>(text)? }
     let .Some(st) = st_opt else { return .None }
-    if !pid_is_alive(st.daemon_pid) || !pid_is_alive(st.chrome_pid) {
+    if !pid_is_alive(st.daemon_pid) || !pid_is_alive(st.chrome_pid) || !daemon_state_trusted(state_dir, st) {
         return .None
     }
     .Some(st)
@@ -525,72 +525,6 @@ pub fn save_daemon_state(state_dir: str, st: DaemonState) needs { std.sys.Fs } f
 
 pub fn remove_daemon_state(state_dir: str) needs { std.sys.Fs } {
     fs_remove_quiet(state_file_path(state_dir))
-}
-
-// Lightweight line-delimited JSON IPC client to talk to the local daemon (127.0.0.1 only)
-pub fn daemon_rpc(st: DaemonState, req: DaemonRequest, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BviewError } {
-    let ts = std.os.Timespec {
-        sec: (timeout_ms / 1000u64).to_i64() + 1i64,
-        nsec: 0i64,
-    }
-    let fd: std.os.Fd = try {
-        std.sys.Net.connect(std.sys.SocketAddr.localhost(st.daemon_port), .Some(ts))?
-    } catch {
-        _ => fail berr("daemon_connect", "failed to connect to bview daemon on 127.0.0.1:${st.daemon_port}")
-    }
-    defer std.sys.Net.close_quiet(move fd)
-
-    let line = std.json.encode(req)
-    let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
-    tx.push_str(line)
-    tx.push_byte(10u8)
-    try {
-        std.sys.Net.send(fd, tx.view_of())?
-    } catch {
-        _ => fail berr("daemon_send", "failed sending request to bview daemon")
-    }
-    match try { std.sys.Net.shutdown_write(fd)? } {
-        .Ok(_) => (),
-        .Err(_) => (),
-    }
-
-    let rx = std.bytes.Bytes.with_capacity(4096u64)
-    let start_ns = std.sys.Clock.now()
-    let deadline_ns = start_ns + timeout_ms * 1000000u64
-    while true {
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= deadline_ns {
-            let el = (now_ns - start_ns) / 1000000u64
-            fail berr("daemon_timeout", "timed out after ${el}ms waiting for bview daemon response")
-        }
-        let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
-        if !poll_readable(fd, rem_ms)? {
-            let el = (std.sys.Clock.now() - start_ns) / 1000000u64
-            fail berr("daemon_timeout", "timed out after ${el}ms polling bview daemon")
-        }
-        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
-            .Ok(got) => got,
-            .Err(_) => 0u64,
-        }
-        if n == 0u64 {
-            break
-        }
-        let v = rx.view_of()
-        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 {
-            break
-        }
-    }
-
-    let resp_str = try { rx.to_str()? } catch { _ => fail berr("daemon_utf8", "non-UTF8 daemon response") }
-    let trimmed = resp_str.trim()
-    if trimmed.is_empty() {
-        fail berr("daemon_empty", "empty response from bview daemon")
-    }
-    try {
-        std.json.decode<DaemonResponse>(trimmed)?
-    } catch {
-        _ => fail berr("daemon_decode", "invalid JSON response from bview daemon")
-    }
 }
 
 fn try_acquire_start_lock(lock_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
@@ -621,14 +555,20 @@ fn start_lock_owner_dead(lock_dir: str) -> bool needs { std.sys.Fs, std.sys.Proc
     }
 }
 
-fn ping_live_daemon(state_dir: str) -> Result<Option<DaemonState>, BviewError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+fn ping_live_daemon(state_dir: str) -> Result<Option<DaemonState>, BviewError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let .Some(st) = load_daemon_state(state_dir) else {
+        if load_daemon_state_raw(state_dir) is .Some(raw) && !daemon_state_trusted(state_dir, raw) {
+            return .Err(berr("daemon_untrusted", "other users can write the daemon state in ${state_dir}. Set BVIEW_STATE_DIR to a private directory"))
+        }
         return .Ok(.None)
     }
     let ping = empty_daemon_request(st.token, "status")
     let res = try { daemon_rpc(st, ping, 1500u64)? }
     if res.is_ok() {
         return .Ok(.Some(st))
+    }
+    if res is .Err(e) && e.code == "daemon_untrusted" {
+        return .Err(e)
     }
     // Daemon PID + Chrome PID still alive -> retry once briefly before reporting busy (never spawn a duplicate!)
     if pid_is_alive(st.daemon_pid) && pid_is_alive(st.chrome_pid) {
@@ -647,7 +587,7 @@ fn ping_live_daemon(state_dir: str) -> Result<Option<DaemonState>, BviewError> n
     .Ok(.None)
 }
 
-pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { BviewError } {
+pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { BviewError } {
     if is_kill_switch_on() {
         fail berr("bypassed", "BVIEW_OFF is active")
     }
@@ -789,7 +729,7 @@ pub fn ensure_daemon_running(state_dir: str) -> DaemonState needs { std.sys.Env,
     fail berr("daemon_start_timeout", msg)
 }
 
-pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let st_opt = load_daemon_state(state_dir)
     let .Some(st) = st_opt else {
         remove_daemon_state(state_dir)
@@ -818,6 +758,7 @@ pub fn stop_daemon(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, 
     if !st.user_data_dir.is_empty() {
         fs_remove_tree_quiet(st.user_data_dir)
     }
+    remove_socket_quiet(st.socket_path)
     remove_daemon_state(state_dir)
     clear_daemon_busy(state_dir)
     true
@@ -856,6 +797,7 @@ fn cleanup_stale_or_orphan_daemons(state_dir: str) -> (u64, u64, bool) needs { s
             if !st.user_data_dir.is_empty() {
                 fs_remove_tree_quiet(st.user_data_dir)
             }
+            remove_socket_quiet(st.socket_path)
             remove_daemon_state(state_dir)
             clear_daemon_busy(state_dir)
             stale_removed = true
@@ -1057,7 +999,7 @@ fn cleanup_dead_profiles() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     }
 }
 
-pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let cleaned_d: u64 = 0u64
     let cleaned_c: u64 = 0u64
     let stale_rem = false
@@ -1112,12 +1054,14 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
     let running = st_opt.is_some()
     let d_pid: u32 = 0u32
     let d_port: u16 = 0u16
+    let d_ipc = ""
     let d_uptime: u64 = 0u64
     let c_pid: u32 = 0u32
     let c_pids: Vec<u32> = Vec.new()
     if st_opt is .Some(st) {
         d_pid = st.daemon_pid
         d_port = st.daemon_port
+        d_ipc = ipc_name(st)
         c_pid = st.chrome_pid
         if st.started_ms > 0u64 {
             let now = now_ms()
@@ -1149,6 +1093,7 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
         daemon_running: running,
         daemon_pid: d_pid,
         daemon_port: d_port,
+        ipc: d_ipc,
         daemon_uptime_ms: d_uptime,
         chrome_pid: c_pid,
         chrome_child_pids: move c_pids,
@@ -1162,6 +1107,6 @@ pub fn run_doctor_opts(state_dir: str, cleanup: bool) -> DoctorReport needs { st
     }
 }
 
-pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn run_doctor(state_dir: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
     run_doctor_opts(state_dir, false)
 }

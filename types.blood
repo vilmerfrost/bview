@@ -379,7 +379,7 @@ pub fn daemon_request_all_fields() -> Vec<str> {
         "async_mode", "resume_dir", "job_id", "from_repo", "base_url", "include_mutating", "crawl", "params_csv",
         "html_report_path", "disable_html_report", "portable_html", "require_auth", "role_sessions", "users",
         "duration_ms", "ramp_ms", "mode", "max_error_pct", "ignore_status", "confirm_remote", "load_urls",
-        "auth_clone", "save_baseline_dir", "diff_only", "diff_threshold_pct",
+        "auth_clone", "save_baseline_dir", "diff_only", "diff_threshold_pct", "ready", "net", "scenario_json",
     ]
 }
 
@@ -395,15 +395,15 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
     } else if cmd == "wait" {
         ["token", "cmd", "session_id", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
     } else if cmd == "open" || cmd == "nav" {
-        ["token", "cmd", "session_id", "url", "viewport", "read_only", "settle_ms", "timeout_ms"]
+        ["token", "cmd", "session_id", "url", "viewport", "read_only", "settle_ms", "timeout_ms", "ready"]
     } else if cmd == "map" {
-        ["token", "cmd", "session_id", "url", "viewport", "include_elements", "settle_ms", "timeout_ms"]
+        ["token", "cmd", "session_id", "url", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready"]
     } else if cmd == "check" {
         [
             "token", "cmd", "session_id", "url", "viewport", "viewports", "timeout_ms", "settle_ms", "warn_ms",
             "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis", "a11y",
             "runs", "clear_errors", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
-            "diff_threshold_pct", "html_report_path", "disable_html_report", "portable_html",
+            "diff_threshold_pct", "html_report_path", "disable_html_report", "portable_html", "ready",
         ]
     } else if cmd == "audit" {
         [
@@ -411,7 +411,7 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
             "warn_ms", "annotate_path", "full_page", "include_raw_bugs", "detect_placeholders", "flag_ellipsis",
             "a11y", "runs", "read_only", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
             "diff_threshold_pct", "ignore_path", "async_mode", "resume_dir", "from_repo", "base_url",
-            "params_csv", "html_report_path", "disable_html_report", "portable_html", "require_auth",
+            "params_csv", "html_report_path", "disable_html_report", "portable_html", "require_auth", "ready",
         ]
     } else if cmd == "discover" {
         ["token", "cmd", "session_id", "from_repo", "base_url", "include_mutating", "crawl", "params_csv", "timeout_ms"]
@@ -427,9 +427,13 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
     } else if cmd == "login-status" || cmd == "console" || cmd == "close" {
         ["token", "cmd", "session_id", "timeout_ms"]
     } else if cmd == "network" {
-        ["token", "cmd", "session_id", "all_network", "timeout_ms"]
+        ["token", "cmd", "session_id", "all_network", "net", "timeout_ms"]
     } else if cmd == "screenshot" {
-        ["token", "cmd", "session_id", "viewport", "out_path", "full_page", "settle_ms", "timeout_ms"]
+        ["token", "cmd", "session_id", "viewport", "out_path", "full_page", "settle_ms", "timeout_ms", "ready"]
+    } else if cmd == "scenario" {
+        ["token", "cmd", "session_id", "viewport", "scenario_json", "steps_json", "value", "settle_ms", "timeout_ms"]
+    } else if cmd == "report" {
+        ["token", "cmd", "session_id", "url", "viewport", "out_path", "full_page", "all_network", "net", "settle_ms", "timeout_ms", "ready"]
     } else if cmd == "auth-clone" {
         ["token", "cmd", "from_session", "to_sessions", "timeout_ms"]
     } else if cmd == "audit-status" || cmd == "audit-cancel" {
@@ -712,6 +716,12 @@ pub struct NetworkEntry {
     pub duration_ms: u64 = 0u64,
     pub from_cache: bool = false,
     pub unfinished: bool = false,
+    // Wall-clock start, used inside the daemon only
+    @std.Json(omit_empty)
+    pub start_ms: Option<u64> = .None,
+    // Time since the request started, set by `bview network`
+    @std.Json(omit_empty)
+    pub age_ms: Option<u64> = .None,
 }
 
 @derive(std.Json, std.Eq)
@@ -844,11 +854,15 @@ pub struct MapReport {
     pub ok: bool,
     pub ready: bool = true,
     pub settle_capped: bool = false,
+    // Why the page was not ready
+    @std.Json(omit_empty)
+    pub settle_reason: str = "",
     pub status: str = "pass",
     pub session_id: str,
     pub url: str,
     pub viewport: str,
     pub ref_count: u64 = 0u64,
+    pub text_count: u64 = 0u64,
     @std.Json(omit_empty)
     pub elements: Vec<MapElement> = [],
     pub compact_text: str,
@@ -1000,6 +1014,8 @@ pub struct CheckReport {
     pub content_ready_ms: u64 = 0u64,
     pub settle_ms_used: u64 = 0u64,
     pub settle_capped: bool = false,
+    @std.Json(omit_empty)
+    pub settle_reason: str = "",
     pub slowest_request_ms: u64 = 0u64,
     @std.Json(omit_empty)
     pub slow_requests: Vec<SlowRequestInfo> = [],
@@ -1037,6 +1053,8 @@ pub struct SessionInfo {
     pub http_status: i64 = 0i64,
     pub ready: bool = true,
     pub status: str = "pass",
+    @std.Json(omit_empty)
+    pub settle_reason: str = "",
     pub viewport: str,
     pub console_count: u64,
     pub network_count: u64,
@@ -1055,6 +1073,7 @@ pub struct PoolStatus {
     pub chrome_bin: str,
     pub session_count: u64,
     pub ws_url: str,
+    pub ipc: str = "",
 }
 
 @derive(std.Json)
@@ -1067,6 +1086,7 @@ pub struct DoctorReport {
     pub daemon_running: bool,
     pub daemon_pid: u32 = 0u32,
     pub daemon_port: u16 = 0u16,
+    pub ipc: str = "",
     pub daemon_uptime_ms: u64 = 0u64,
     pub chrome_pid: u32 = 0u32,
     pub chrome_child_pids: Vec<u32> = [],
@@ -1100,6 +1120,9 @@ pub struct DaemonState {
     pub ws_url: str,
     pub user_data_dir: str,
     pub started_ms: u64 = 0u64,
+    // Empty for a loopback TCP daemon and for state written before 1.6.0
+    pub socket_path: str = "",
+    pub version: str = "",
 }
 
 @derive(std.Json)
@@ -1176,6 +1199,13 @@ pub struct DaemonRequest {
     pub save_baseline_dir: str = "",
     pub diff_only: bool = false,
     pub diff_threshold_pct: f64 = -1.0,
+    // New in 1.6.0. Sent only when used, so an older daemon keeps accepting other requests.
+    @std.Json(omit_empty)
+    pub ready: Option<ReadyRules> = .None,
+    @std.Json(omit_empty)
+    pub net: Option<NetFilter> = .None,
+    @std.Json(omit_empty)
+    pub scenario_json: str = "",
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {

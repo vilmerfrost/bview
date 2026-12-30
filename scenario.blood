@@ -1,0 +1,570 @@
+namespace bview
+
+// Race-condition runner. Hold chosen API responses, run the steps, then release the responses in
+// every requested order. A page that ends in a different state per order has a race.
+
+const SCENARIO_MAX_HOLDS: u64 = 5u64
+const SCENARIO_MAX_ORDERS: u64 = 6u64
+const SCENARIO_FIELDS: str = "name,url,ready,hold,steps,orders,watch,assert"
+
+@derive(std.Json)
+struct ScenarioHold {
+    id: str = "",
+    route: str = "",
+    method: str = "",
+}
+
+@derive(std.Json)
+struct ScenarioAssert {
+    text: str = "",
+    gone_text: str = "",
+    selector: str = "",
+    gone_selector: str = "",
+    url_contains: str = "",
+    api: str = "",
+    status: str = "",
+    count: Option<u64> = .None,
+    no_console_errors: bool = false,
+}
+
+struct ScenarioSpec {
+    name: str,
+    url: str,
+    ready: ReadyRules,
+    hold: Vec<ScenarioHold>,
+    steps_json: str,
+    orders: Vec<Vec<str>>,
+    watch: str,
+    asserts: Vec<ScenarioAssert>,
+}
+
+@derive(std.Json)
+struct ScenarioPending {
+    id: str,
+    method: str,
+    url: str,
+    status: i64,
+}
+
+@derive(std.Json, std.Eq)
+struct ScenarioSample {
+    after: str,
+    url: str,
+    heading: str,
+    @std.Json(omit_empty)
+    watch: str = "",
+}
+
+@derive(std.Json)
+struct ScenarioCheck {
+    check: str,
+    ok: bool,
+    @std.Json(omit_empty)
+    detail: str = "",
+}
+
+@derive(std.Json)
+struct ScenarioRun {
+    ok: bool = false,
+    status: str = "error",
+    order: Vec<str>,
+    // Responses that were all outstanding at the same time
+    pending: Vec<ScenarioPending> = [],
+    completion_order: Vec<str> = [],
+    // Requests that the page itself aborted before the release
+    @std.Json(omit_empty)
+    canceled: Vec<str> = [],
+    samples: Vec<ScenarioSample> = [],
+    @std.Json(omit_empty)
+    navigations: Vec<str> = [],
+    @std.Json(omit_empty)
+    redirects: Vec<RedirectHop> = [],
+    @std.Json(omit_empty)
+    assertions: Vec<ScenarioCheck> = [],
+    @std.Json(omit_empty)
+    error: str = "",
+    elapsed_ms: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct ScenarioReport {
+    pub ok: bool,
+    // pass, diverged, assert_failed, race_not_exercised or error
+    pub status: str,
+    pub name: str,
+    pub url: str,
+    pub diverged: bool,
+    // What the end states were compared on
+    pub compared: str,
+    runs: Vec<ScenarioRun>,
+    // Flag that repeats only the first failing order
+    @std.Json(omit_empty)
+    pub rerun: str = "",
+    pub elapsed_ms: u64,
+}
+
+fn spec_error(msg: str) -> BviewError {
+    berr("invalid_scenario", "scenario: ${msg}")
+}
+
+fn json_elements(c: std.json.Cursor, what: str) -> Vec<str> fails { BviewError } {
+    if !(cur_kind(c) is .Array) { fail spec_error("'${what}' must be an array") }
+    let out: Vec<str> = Vec.new()
+    let iter = c
+    while true {
+        let el = try { iter.next_elem()? } catch { e => fail spec_error("malformed '${what}' (${e.format()})") }
+        let .Some(item) = el else { break }
+        out.push(cursor_raw_str(item))
+    }
+    out
+}
+
+fn is_permutation(order: Vec<str>, ids: Vec<str>) -> bool {
+    order.len() == ids.len() && (for id in ids { if !order.contains(id) { break false } } else { true })
+}
+
+fn parse_order_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in csv.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+// Read and check a scenario file. `order_csv` replaces the orders of the file.
+fn parse_scenario(raw: str, order_csv: str) -> ScenarioSpec fails { BviewError } {
+    let cur = std.json.Cursor.new(raw)
+    validate_json_object_keys(cur, parse_order_csv(SCENARIO_FIELDS), "scenario")?
+    let holds: Vec<ScenarioHold> = Vec.new()
+    let ids: Vec<str> = Vec.new()
+    if cur_opt_field(cur, "hold") is .Some(hc) {
+        for item in json_elements(hc, "hold")? {
+            validate_json_object_keys(std.json.Cursor.new(item), ["id", "route", "method"], "scenario hold")?
+            let h = try { std.json.decode<ScenarioHold>(item)? } catch { e => fail spec_error("invalid hold (${e.format()})") }
+            if h.route.trim().is_empty() { fail spec_error("each hold needs a 'route', for example \"/api/users\"") }
+            if h.id.is_empty() { h.id = h.route.clone() }
+            if ids.contains(h.id) { fail spec_error("hold id '${h.id}' is used twice") }
+            ids.push(h.id.clone())
+            holds.push(move h)
+        }
+    }
+    if holds.len() > SCENARIO_MAX_HOLDS { fail spec_error("at most ${SCENARIO_MAX_HOLDS} holds") }
+
+    let orders: Vec<Vec<str>> = Vec.new()
+    if !order_csv.trim().is_empty() {
+        orders.push(parse_order_csv(order_csv))
+    } else if cur_opt_field(cur, "orders") is .Some(oc) {
+        orders = try { std.json.decode<Vec<Vec<str>>>(cursor_raw_str(oc))? } catch { _ => fail spec_error("'orders' must be a list of hold id lists") }
+    }
+    if orders.is_empty() {
+        orders.push(ids.clone())
+        if ids.len() > 1u64 {
+            let back: Vec<str> = Vec.new()
+            for i in 0u64..ids.len() { back.push(ids[ids.len() - 1u64 - i].clone()) }
+            orders.push(move back)
+        }
+    }
+    if orders.len() > SCENARIO_MAX_ORDERS { fail spec_error("at most ${SCENARIO_MAX_ORDERS} orders") }
+    for o in orders {
+        if !is_permutation(o, ids) {
+            fail spec_error("order '${std.text.join(o, ",")}' must name each hold once (holds: ${std.text.join(ids, ", ")})")
+        }
+    }
+
+    let asserts: Vec<ScenarioAssert> = Vec.new()
+    if cur_opt_field(cur, "assert") is .Some(ac) {
+        for item in json_elements(ac, "assert")? {
+            validate_json_object_keys(std.json.Cursor.new(item), ["text", "gone_text", "selector", "gone_selector", "url_contains", "api", "status", "count", "no_console_errors"], "scenario assert")?
+            let a = try { std.json.decode<ScenarioAssert>(item)? } catch { e => fail spec_error("invalid assert (${e.format()})") }
+            let page_rule = !(a.text.is_empty() && a.gone_text.is_empty() && a.selector.is_empty() && a.gone_selector.is_empty() && a.url_contains.is_empty())
+            if !page_rule && a.api.is_empty() && !a.no_console_errors { fail spec_error("an assert needs text, gone_text, selector, gone_selector, url_contains, api or no_console_errors") }
+            if a.api.is_empty() && (!a.status.is_empty() || a.count.is_some()) { fail spec_error("'status' and 'count' need 'api'") }
+            let _ = parse_status_rules(a.status)?
+            asserts.push(move a)
+        }
+    }
+
+    let steps_json = match cur_opt_field(cur, "steps") {
+        .Some(sc) => cursor_raw_str(sc),
+        .None => "",
+    }
+    if !steps_json.is_empty() { let _ = parse_pre_check_steps(steps_json)? }
+    let ready = ReadyRules {}
+    if cur_opt_field(cur, "ready") is .Some(rc) { ready = parse_ready_rules(rc)? }
+    let url = cur_str_or(cur, "url", "").trim()
+    if !url.is_empty() { let _ = parse_http_url(url)? }
+    ScenarioSpec {
+        name: cur_str_or(cur, "name", ""),
+        url,
+        ready,
+        hold: move holds,
+        steps_json,
+        orders: move orders,
+        watch: cur_str_or(cur, "watch", ""),
+        asserts: move asserts,
+    }
+}
+
+// Upper bound for the caller's wait on one scenario
+fn scenario_ipc_timeout_ms(spec: ScenarioSpec, timeout_ms: u64, settle_ms: u64) -> u64 {
+    let steps: u64 = match try { parse_pre_check_steps(spec.steps_json)? } { .Ok(s) => s.len(), .Err(_) => 0u64 }
+    spec.orders.len() * (timeout_ms * 2u64 + settle_ms * 2u64 + steps * 8000u64 + spec.hold.len() * 7000u64 + 5000u64) + 10000u64
+}
+
+// Check the scenario in the caller, so that upload paths and usage errors are handled there
+fn fill_scenario_request(mut req: DaemonRequest, raw: str, order_csv: str) fails { BviewError } {
+    let spec = parse_scenario(raw, order_csv)?
+    if spec.url.is_empty() && req.session_id.is_empty() { fail spec_error("'url' is required without a session") }
+    req.scenario_json = raw.clone()
+    req.value = order_csv.clone()
+    req.steps_json = spec.steps_json.clone()
+}
+
+fn scenario_request_timeout_ms(req: DaemonRequest) -> u64 {
+    match try { parse_scenario(req.scenario_json, req.value)? } {
+        .Ok(spec) => scenario_ipc_timeout_ms(spec, req.timeout_ms, req.settle_ms),
+        .Err(_) => req.timeout_ms + 10000u64,
+    }
+}
+
+fn scenario_sample(
+    mut client: CdpClient,
+    sess: BrowserSession,
+    watch: str,
+    after: str,
+) -> ScenarioSample needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let js = "(() => { const t = e => e ? (e.innerText || e.value || '').replace(/\\s+/g, ' ').trim().slice(0, 200) : ''; const w = ${json_quote(watch)}; const h = [...document.querySelectorAll('h1,[role=\"heading\"],h2')].find(e => e.getBoundingClientRect().height > 0); return JSON.stringify({after: ${json_quote(after)}, url: location.href, heading: t(h), watch: w ? [...document.querySelectorAll(w)].map(t).join(' | ').slice(0, 400) : ''}); })()"
+    let raw = session_eval_raw(mut client, sess.cdp_session_id, js, 5000u64)?
+    let s = try { std.json.decode<ScenarioSample>(raw)? } catch { e => fail berr("sample_decode", e.format()) }
+    s.url = clean_network_url(s.url)
+    s.heading = redact_text(s.heading)
+    s.watch = redact_text(s.watch)
+    s
+}
+
+// Let the page react to a finished response: new requests, rendering, a route change
+fn wait_reaction(
+    mut client: CdpClient,
+    cdp_sid: str,
+    from_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let quiet_from = from_ms
+    while true {
+        client.drain_events(20u64)?
+        let now = now_ms()
+        let (docs, apis) = client.pending_since(cdp_sid, from_ms)
+        if docs + apis > 0u64 && now - from_ms < CLICK_DOC_MS {
+            quiet_from = now
+            continue
+        }
+        if now - quiet_from >= 100u64 { return }
+    }
+}
+
+// Release one held response. False when the page had already aborted the request.
+fn release_held(
+    mut client: CdpClient,
+    cdp_sid: str,
+    hold_id: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let .Some(held) = client.take_held(cdp_sid, hold_id) else { return false }
+    let from = now_ms()
+    if client.is_finished(cdp_sid, held.req_id) {
+        return false
+    }
+    match try { client.call(cdp_sid, "Fetch.continueRequest", "{\"requestId\":${json_quote(held.fetch_id)}}", 3000u64)? } {
+        .Ok(_) => (),
+        .Err(e) if e.code == "cdp_error" => return false,
+        .Err(e) => fail e,
+    }
+    while !client.is_finished(cdp_sid, held.req_id) {
+        if now_ms() - from > 5000u64 {
+            fail berr("release_timeout", "response '${hold_id}' did not finish within 5000ms of its release")
+        }
+        client.drain_events(20u64)?
+    }
+    wait_reaction(mut client, cdp_sid, from)?
+    true
+}
+
+fn check_api_assert(entries: Vec<NetworkEntry>, a: ScenarioAssert, now: u64) -> ScenarioCheck fails { BviewError } {
+    let calls = select_network_entries(entries, true, NetFilter { route: a.api.clone() }, now)?
+    let hits = select_network_entries(entries, true, NetFilter { route: a.api.clone(), status: a.status.clone() }, now)?.len()
+    let seen: Vec<str> = Vec.new()
+    for c in calls {
+        if seen.len() < 10u64 { seen.push(if c.unfinished { "pending" } else if c.status == 0i64 { "failed" } else { "${c.status}" }) }
+    }
+    let want = if a.status.is_empty() { a.api.clone() } else { "${a.api} status ${a.status}" }
+    match a.count {
+        .Some(n) => ScenarioCheck { check: "api ${want} count ${n}", ok: hits == n, detail: "${hits} matching call(s), statuses: ${std.text.join(seen, ", ")}" },
+        .None => ScenarioCheck { check: "api ${want}", ok: hits > 0u64, detail: "${calls.len()} call(s), statuses: ${std.text.join(seen, ", ")}" },
+    }
+}
+
+fn run_scenario_asserts(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    asserts: Vec<ScenarioAssert>,
+) -> Vec<ScenarioCheck> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let out: Vec<ScenarioCheck> = Vec.new()
+    for a in asserts {
+        if !a.api.is_empty() {
+            out.push(check_api_assert(client.get_network(sess.cdp_session_id), a, wall_now_ms())?)
+        }
+        if a.no_console_errors {
+            let errors = console_error_texts(client.get_console(sess.cdp_session_id))
+            out.push(ScenarioCheck { check: "no_console_errors", ok: errors.is_empty(), detail: if errors.is_empty() { "" } else { "${errors.len()} error(s), first: ${str_slice_copy(errors[0], 0u64, 200u64)}" } })
+        }
+        let rules: Vec<(str, WaitOptions)> = Vec.new()
+        let none = WaitOptions { selector_or_ms: "", text: "", gone_text: "", gone_selector: "", url_contains: "", timeout_ms: 1000u64 }
+        for (kind, value) in [("text", a.text.clone()), ("gone_text", a.gone_text.clone()), ("selector", a.selector.clone()), ("gone_selector", a.gone_selector.clone()), ("url_contains", a.url_contains.clone())] {
+            if value.is_empty() { continue }
+            let w = none.clone()
+            if kind == "text" { w.text = value.clone() }
+            else if kind == "gone_text" { w.gone_text = value.clone() }
+            else if kind == "selector" { w.selector_or_ms = value.clone() }
+            else if kind == "gone_selector" { w.gone_selector = value.clone() }
+            else { w.url_contains = value.clone() }
+            rules.push(("${kind} ${value}", move w))
+        }
+        for (label, w) in rules {
+            let deadline = now_ms() + w.timeout_ms
+            let js = wait_condition_js(w)
+            let hit = false
+            while true {
+                hit = session_eval_raw(mut client, sess.cdp_session_id, js, 3000u64)? == "1"
+                if hit || now_ms() >= deadline { break }
+                client.drain_events(40u64)?
+            }
+            out.push(ScenarioCheck { check: redact_text(label), ok: hit })
+        }
+    }
+    out
+}
+
+// Drive one release order on a fresh tab and fill in `run`
+fn run_scenario_order(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    spec: ScenarioSpec,
+    url: str,
+    timeout_ms: u64,
+    settle_ms: u64,
+    mut run: ScenarioRun,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let sid = sess.cdp_session_id.clone()
+    let hold_on_load = spec.steps_json.is_empty() && !spec.hold.is_empty()
+    sess.ready = spec.ready.clone()
+    if !hold_on_load {
+        session_navigate_settled(mut client, mut sess, url, timeout_ms, settle_ms)?
+        if !sess.last_network_error.is_empty() { fail berr("network_error", sess.last_network_error) }
+    }
+    // The steps and the release have their own waits, so the page conditions no longer apply
+    sess.ready = ReadyRules { ignore_polling: spec.ready.ignore_polling }
+    if !spec.hold.is_empty() {
+        client.set_holds(sid, spec.hold)
+        let _ = client.call(sid, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Response\"},{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Response\"}]}", 5000u64)?
+    }
+    if hold_on_load {
+        let loads = client.load_count(sid)
+        let _ = client.call(sid, "Page.navigate", "{\"url\":${json_quote(url)}}", timeout_ms)?
+        let _ = client.wait_for_load(sid, loads, timeout_ms)?
+        sess.url = url.clone()
+    } else {
+        execute_pre_check_steps(mut client, mut sess, spec.steps_json, url, 0u64)?
+    }
+
+    let deadline = now_ms() + timeout_ms
+    while client.held_responses(sid).len() < spec.hold.len() && now_ms() < deadline {
+        client.drain_events(25u64)?
+    }
+    let held = client.held_responses(sid)
+    for h in held { run.pending.push(ScenarioPending { id: h.id.clone(), method: h.method.clone(), url: h.url.clone(), status: h.status }) }
+    if held.len() < spec.hold.len() {
+        let missing: Vec<str> = Vec.new()
+        for h in spec.hold {
+            let got = for x in held { if x.id == h.id { break true } } else { false }
+            if !got { missing.push("${h.id} (${h.route})") }
+        }
+        let seen: Vec<str> = Vec.new()
+        for e in client.get_network(sid) {
+            let api = e.resource_type == "XHR" || e.resource_type == "Fetch"
+            if api && seen.len() < 10u64 { seen.push("${e.method} ${url_path_only(e.url)}") }
+        }
+        run.status = "race_not_exercised"
+        run.error = redact_text("never held: ${std.text.join(missing, ", ")}. API calls seen: ${if seen.is_empty() { "none" } else { std.text.join(seen, ", ") }}")
+        return
+    }
+
+    if !held.is_empty() { run.samples.push(scenario_sample(mut client, sess, spec.watch, "hold")?) }
+    for id in run.order.clone() {
+        if release_held(mut client, sid, id)? {
+            run.completion_order.push(id.clone())
+        } else {
+            run.canceled.push(id.clone())
+        }
+        run.samples.push(scenario_sample(mut client, sess, spec.watch, "release:${id}")?)
+    }
+    if !spec.hold.is_empty() { let _ = client.call(sid, "Fetch.disable", "{}", 3000u64)? }
+    let _ = wait_for_page_settle(mut client, sid, settle_ms, sess.ready)?
+    run.samples.push(scenario_sample(mut client, sess, spec.watch, "end")?)
+    run.assertions = run_scenario_asserts(mut client, mut sess, spec.asserts)?
+    for n in client.navs_since(sid, sess.target_id, 0u64) {
+        if run.navigations.len() < 20u64 && n.url != "about:blank" { run.navigations.push(clean_network_url(n.url)) }
+    }
+    run.redirects = client.redirects(sid)
+    let failed = for c in run.assertions { if !c.ok { break true } } else { false }
+    run.status = if failed { "assert_failed" } else { "pass" }
+    run.ok = !failed
+}
+
+fn end_state(run: ScenarioRun) -> str {
+    if run.samples.is_empty() { return "" }
+    let s = run.samples[run.samples.len() - 1u64].clone()
+    "${s.url}\n${s.heading}\n${s.watch}"
+}
+
+fn build_scenario_report(spec: ScenarioSpec, url: str, move runs: Vec<ScenarioRun>, elapsed_ms: u64) -> ScenarioReport {
+    let first_end: Option<str> = .None
+    let diverged = false
+    let worst = "pass"
+    let rerun = ""
+    for r in runs {
+        if r.status != "pass" && r.status != "assert_failed" { continue }
+        match first_end {
+            .Some(f) => if f != end_state(r) { diverged = true },
+            .None => first_end = .Some(end_state(r)),
+        }
+    }
+    for want in ["assert_failed", "race_not_exercised", "error"] {
+        for r in runs {
+            if r.status == want {
+                worst = want.clone()
+                rerun = "--order ${std.text.join(r.order, ",")}"
+                break
+            }
+        }
+    }
+    // A page that ends differently per order is the finding, also when its asserts fail in one order
+    if diverged && worst != "error" && worst != "race_not_exercised" { worst = "diverged" }
+    ScenarioReport {
+        ok: worst == "pass",
+        status: worst,
+        name: spec.name.clone(),
+        url: clean_network_url(url),
+        diverged,
+        compared: if spec.watch.is_empty() { "url, heading" } else { "url, heading, ${spec.watch}" },
+        runs: move runs,
+        rerun: if spec.hold.is_empty() { "" } else { rerun },
+        elapsed_ms,
+    }
+}
+
+fn handle_scenario_request(
+    req: DaemonRequest,
+    timeout: u64,
+    mut client: CdpClient,
+    mut sessions: Map<str, BrowserSession>,
+) -> DaemonResponse needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let t = std.time.Timer.start()
+    let spec = match try { parse_scenario(req.scenario_json, req.value)? } {
+        .Ok(s) => move s,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
+    // The caller already resolved upload paths in these steps
+    if !req.steps_json.is_empty() { spec.steps_json = req.steps_json.clone() }
+    let context_id = ""
+    let url = spec.url.clone()
+    let (blind, logged_in, read_only) = (false, false, false)
+    if !req.session_id.is_empty() {
+        let .Some(s) = sessions.get_view(req.session_id) else {
+            return daemon_err("session_lost", "session '${req.session_id}' does not exist or was closed")
+        }
+        context_id = s.context_id.clone()
+        if url.is_empty() { url = s.last_seen_url.clone() }
+        blind = s.blind_locked
+        logged_in = s.logged_in
+        read_only = s.read_only
+    }
+    if url.is_empty() { return daemon_err("invalid_scenario", "scenario: 'url' is required without --session") }
+    let vp = match try { if req.viewport.is_empty() { viewport_desktop() } else { parse_viewport(req.viewport)? } } {
+        .Ok(v) => v,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
+
+    let runs: Vec<ScenarioRun> = Vec.new()
+    for order in spec.orders {
+        let rt = std.time.Timer.start()
+        let run = ScenarioRun { order: order.clone() }
+        // A new tab per order, so that one run can not leave state for the next
+        match try { session_create_in_context(mut client, "scenario", context_id, vp)? } {
+            .Err(e) => run.error = "${e.code}: ${redact_text(e.message)}",
+            .Ok(tab) => {
+                tab.blind_locked = blind
+                tab.logged_in = logged_in
+                tab.read_only = read_only
+                if try { run_scenario_order(mut client, mut tab, spec, url, timeout, req.settle_ms, mut run)? } is .Err(e) {
+                    run.status = "error"
+                    run.error = "${e.code}: ${redact_text(e.message)}"
+                }
+                session_close(mut client, tab)
+            },
+        }
+        run.elapsed_ms = rt.elapsed_ms()
+        runs.push(move run)
+    }
+    daemon_ok(std.json.encode(build_scenario_report(spec, url, move runs, t.elapsed_ms())))
+}
+
+fn format_scenario_human(rep: ScenarioReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bview scenario [${rep.status}] ${rep.name} ${rep.url} (${rep.runs.len()} order(s), ${rep.elapsed_ms} ms)")
+    for r in rep.runs {
+        out.push_str("\n  [${r.status}] ${if r.order.is_empty() { "steps" } else { std.text.join(r.order, " -> ") }}")
+        if !r.canceled.is_empty() { out.push_str(" (aborted by the page: ${std.text.join(r.canceled, ", ")})") }
+        for s in r.samples {
+            out.push_str("\n    ${s.after}: ${s.url} \"${s.heading}\"")
+            if !s.watch.is_empty() { out.push_str(" | ${s.watch}") }
+        }
+        for h in r.redirects { out.push_str("\n    redirect ${h.status}: ${h.from} -> ${h.to}") }
+        for a in r.assertions {
+            if !a.ok { out.push_str("\n    FAIL ${a.check}${if a.detail.is_empty() { "" } else { ": ${a.detail}" }}") }
+        }
+        if !r.error.is_empty() { out.push_str("\n    ${r.error}") }
+    }
+    if rep.diverged { out.push_str("\n  The page ends in a different state per order (compared: ${rep.compared}).") }
+    if !rep.rerun.is_empty() { out.push_str("\n  rerun one order: ${rep.rerun}") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn unit_run(order: Vec<str>, status: str, watch: str) -> ScenarioRun {
+    ScenarioRun { ok: status == "pass", status: status.clone(), order: order.clone(), samples: [ScenarioSample { after: "end", url: "http://h/", heading: "H", watch: watch.clone() }] }
+}
+
+test "v160 scenario files are checked and default to both orders" {
+    let spec = parse_scenario(r##"{"url":"http://h/a","hold":[{"id":"a","route":"/api/a"},{"route":"/api/b","method":"post"}],"steps":[{"action":"click","selector":"#x"}],"watch":"#out","assert":[{"text":"ok"},{"api":"/api/a","status":"2xx","count":1}]}"##, "")?
+    assert spec.orders == [["a", "/api/b"], ["/api/b", "a"]]
+    assert spec.asserts.len() == 2u64 && spec.asserts[1].count == .Some(1u64)
+    assert parse_scenario(r#"{"url":"http://h/","hold":[{"id":"a","route":"/a"},{"id":"b","route":"/b"}]}"#, "b,a")?.orders == [["b", "a"]]
+    assert parse_scenario(r#"{"url":"http://h/"}"#, "")?.orders.len() == 1u64
+    for bad in [
+        r#"{"url":"http://h/","holds":[]}"#, r#"{"url":"ftp://h/"}"#, r#"{"hold":[{"id":"a"}]}"#, r#"{"hold":{}}"#,
+        r#"{"hold":[{"route":"/a"},{"route":"/a"}]}"#, r#"{"hold":[{"id":"a","route":"/a"}],"orders":[["b"]]}"#,
+        r#"{"assert":[{}]}"#, r#"{"assert":[{"status":"200"}]}"#, r#"{"assert":[{"api":"/a","status":"9xx"}]}"#,
+        r#"{"assert":[{"txt":"a"}]}"#, r#"{"steps":[{"action":"jump"}]}"#, r#"{"ready":{"txt":"a"}}"#, r#"[]"#,
+    ] {
+        assert (try parse_scenario(bad, "")).is_err()
+    }
+}
+
+test "v160 a scenario fails when the end state depends on the order" {
+    let spec = parse_scenario(r##"{"url":"http://h/","hold":[{"id":"a","route":"/a"},{"id":"b","route":"/b"}],"watch":"#out"}"##, "")?
+    let same = build_scenario_report(spec, spec.url, [unit_run(["a", "b"], "pass", "B"), unit_run(["b", "a"], "pass", "B")], 1u64)
+    assert same.ok && same.status == "pass" && same.rerun.is_empty()
+    let race = build_scenario_report(spec, spec.url, [unit_run(["a", "b"], "pass", "B"), unit_run(["b", "a"], "assert_failed", "A")], 1u64)
+    assert !race.ok && race.status == "diverged" && race.diverged && race.rerun == "--order b,a"
+    // A run that never held its responses proves nothing, so it must not pass
+    let idle = build_scenario_report(spec, spec.url, [unit_run(["a", "b"], "race_not_exercised", ""), unit_run(["b", "a"], "pass", "B")], 1u64)
+    assert !idle.ok && idle.status == "race_not_exercised" && !idle.diverged
+}

@@ -1,7 +1,16 @@
 # bview Status
 
-**Current Version:** `1.5.3` (Blood `0.0.26`)
+**Current Version:** `1.6.0` (Blood `0.0.28`)
 **Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + parallel sessions, strict JSON and native file uploads (40 Chrome checks)
+
+### 1.6.0
+
+- Blood 0.0.28. HTTPS uses `tls.awslc`, checked against a real TLS 1.3 server with valid, unknown and wrong-name certificates.
+- Readiness rules (`--wait-text`, `--wait-selector`, `--wait-api`, `--ignore-polling`) and `settle_reason` for pages that poll.
+- `bview map` lists visible text. `bview click` waits for the navigation it starts and returns `navigated`.
+- `bview network` filters by route, status, method and time. `bview scenario` finds response-order races. `bview report` writes a redacted evidence card.
+- The daemon uses a private Unix socket with kernel peer checks. Session setup sends its CDP commands in one write. PNG chunks use a table CRC-32.
+- Torture #22 no longer flakes: its fixture answered one connection at a time, so a lazy image waited behind a slow API and was rightly reported as slow.
 
 ### 1.5.3
 
@@ -18,7 +27,7 @@
 - [x] Lightweight detached Blood daemon (`bview up`, `bview down`, `bview status`, `bview doctor [--cleanup]`) with idle context TTL reaping, busy-daemon protection, and zero-orphan cleanup.
 - [x] Pure-Blood HTTP/1.1 + RFC 6455 WebSocket client + flattened CDP JSON-RPC multiplexer with Chrome monotonic `timestamp` request durations and in-flight tracking.
 - [x] Per-session `Target.createBrowserContext` isolation (cookies, `localStorage`, viewport, bounded console & network ring buffers).
-- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 21 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_audit_cancel`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_upload`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
+- [x] Dedicated stdio JSON-RPC 2.0 MCP server exposing all 23 tools (`bview_discover`, `bview_audit`, `bview_audit_status`, `bview_audit_cancel`, `bview_check`, `bview_map`, `bview_open`, `bview_click`, `bview_fill`, `bview_upload`, `bview_wait`, `bview_console`, `bview_network`, `bview_sessions`, `bview_close`, `bview_doctor`, `bview_scenario`, `bview_report`, `bview_login`, `bview_login_status`, `bview_auth_clone`, `bview_load`, `bview_role_diff`).
 - [x] `bview upload` selects one or more local files by CSS or mapped ref. Chrome check #39 reads the filename and exact CSV text after native `input` and `change` events.
 - [x] Global kill switch (`BVIEW_OFF=1`) and automatic secret/password redaction across all outputs, logs, and screenshots.
 
@@ -117,7 +126,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`35/35` unit tests passing)
+- `blood test`: PASS (`48/48` unit tests passing)
 - `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
-- `./bview torture-check --all` runs 40 real headless Chrome checks.
+- `./bview torture-check --all` runs 46 real headless Chrome checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

@@ -1,0 +1,263 @@
+namespace bview
+
+// Daemon transport: a Unix socket in a 0700 directory, with the peer's user checked by the kernel on
+// both ends. The per-daemon token stays as a second check. Loopback TCP remains for hosts where no
+// socket can be bound, for `BVIEW_IPC=tcp`, and for a daemon that an older bview started.
+
+const SOCKET_NAME: str = "daemon.sock"
+
+fn mode_bits(path: str, want: std.sys.FileKind) -> Option<u32> needs { std.sys.Fs } {
+    // `stat` does not follow a symlink, so a planted link never counts as our directory
+    match try { std.sys.Fs.stat(path)? } {
+        .Ok(st) if st.kind == want => .Some(st.mode.to_u32() & 0o777u32),
+        _ => .None,
+    }
+}
+
+// Create `dir` as 0700, or accept it only when it already has exactly that mode.
+// Another user's 0700 directory passes here, but binding inside it then fails.
+fn private_socket_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if (try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? }).is_ok() {
+        return true
+    }
+    mode_bits(dir, .Dir) == .Some(0o700u32)
+}
+
+// `sun_path` holds about 100 bytes, so a deep state directory gets a short per-user fallback
+fn socket_candidates(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let base = absolute_path(state_dir)
+    let digest = std.hash.blake3(std.bytes.of_str(base))
+    let out: Vec<str> = Vec.new()
+    for path in [
+        std.path.join(std.path.join(base, "ipc"), SOCKET_NAME),
+        "/tmp/bview-${std.os.current_euid() ?? 0u32}/${std.enc.hex_str(digest[0u64..8u64])}.sock",
+    ] {
+        if path.len() < std.os.UNIX_PATH_MAX { out.push(path.clone()) }
+    }
+    out
+}
+
+fn is_socket(path: str) -> bool needs { std.sys.Fs } {
+    // `FileKind` has no socket case, so read the POSIX type bits
+    match try { std.sys.Fs.stat(path)? } {
+        .Ok(st) => (st.mode.to_u32() & 0o170000u32) == 0o140000u32,
+        .Err(_) => false,
+    }
+}
+
+fn remove_socket_quiet(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() && is_socket(path) {
+        fs_remove_quiet(path)
+    }
+}
+
+// Bind the daemon socket. `.None` means every candidate failed and the caller should use TCP.
+fn bind_daemon_socket(state_dir: str) -> Option<(std.os.Fd, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    for path in socket_candidates(state_dir) {
+        let dir = try { std.path.parent(path)? } catch { NotFound => continue }
+        if !private_socket_dir(dir) { continue }
+        match try { std.sys.Unix.connect(path)? } {
+            // Never take the socket of a daemon that still answers
+            .Ok(live) => {
+                std.sys.Net.close_quiet(move live)
+                continue
+            },
+            .Err(_) => remove_socket_quiet(path),
+        }
+        if try { std.sys.Unix.listen_with_mode(path, 64i32, 0o600u32)? } is .Ok(fd) {
+            return .Some((move fd, path.clone()))
+        }
+    }
+    .None
+}
+
+// The kernel reports who is on the other end. `want_pid` 0 accepts any process of this user.
+fn peer_problem(fd: std.os.Fd, want_pid: u32) -> str needs { std.sys.Unix } {
+    let peer = match try { std.sys.Unix.peer(fd)? } {
+        .Ok(p) => p,
+        .Err(e) => return "peer credentials unavailable: ${e.kind}",
+    }
+    if std.os.current_euid() != .Some(peer.uid()) {
+        return "peer runs as another user (uid ${peer.uid()})"
+    }
+    // `.None` means the peer already closed its end
+    if want_pid > 0u32 && peer.pid() is .Some(pid) && pid != want_pid.to_i32() {
+        return "peer pid ${pid} is not the daemon (pid ${want_pid})"
+    }
+    ""
+}
+
+fn wants_tcp_ipc() -> bool needs { std.sys.Env } {
+    ascii_lower((std.sys.Env.var("BVIEW_IPC") ?? "").trim()) == "tcp"
+}
+
+fn ipc_name(st: DaemonState) -> str {
+    if st.socket_path.is_empty() { "tcp" } else { "unix" }
+}
+
+// A TCP state file is only as trustworthy as whoever can write it. Its directory or the file itself
+// must be closed to other users. On a socket the peer check does this job.
+fn daemon_state_trusted(state_dir: str, st: DaemonState) -> bool needs { std.sys.Fs } {
+    !st.socket_path.is_empty()
+        || mode_bits(state_dir, .Dir) == .Some(0o700u32)
+        || mode_bits(state_file_path(state_dir), .File) == .Some(0o600u32)
+}
+
+fn connect_daemon(st: DaemonState, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Unix } fails { BviewError } {
+    if st.socket_path.is_empty() {
+        let ts = std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64() + 1i64, nsec: 0i64 }
+        return try {
+            std.sys.Net.connect(std.sys.SocketAddr.localhost(st.daemon_port), .Some(ts))?
+        } catch {
+            _ => fail berr("daemon_connect", "failed to connect to bview daemon on 127.0.0.1:${st.daemon_port}")
+        }
+    }
+    let fd = try { std.sys.Unix.connect(st.socket_path)? } catch {
+        e => fail berr("daemon_connect", "failed to connect to the bview daemon socket (${e.kind})")
+    }
+    let problem = peer_problem(fd, st.daemon_pid)
+    if !problem.is_empty() {
+        std.sys.Net.close_quiet(move fd)
+        fail berr("daemon_untrusted", "refused the bview daemon socket: ${problem}")
+    }
+    fd
+}
+
+// One request line out, one response line back
+fn ipc_exchange(st: DaemonState, line: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { BviewError } {
+    let fd = connect_daemon(st, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    tx.push_str(line)
+    tx.push_byte(10u8)
+    try {
+        std.sys.Net.send(fd, tx.view_of())?
+    } catch {
+        _ => fail berr("daemon_send", "failed sending request to bview daemon")
+    }
+    match try { std.sys.Net.shutdown_write(fd)? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1000000u64
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            let el = (now_ns - start_ns) / 1000000u64
+            fail berr("daemon_timeout", "timed out after ${el}ms waiting for bview daemon response")
+        }
+        let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
+        if !poll_readable(fd, rem_ms)? {
+            let el = (std.sys.Clock.now() - start_ns) / 1000000u64
+            fail berr("daemon_timeout", "timed out after ${el}ms polling bview daemon")
+        }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } {
+            .Ok(got) => got,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        let v = rx.view_of()
+        if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 {
+            break
+        }
+    }
+    let text = try { rx.to_str()? } catch { _ => fail berr("daemon_utf8", "non-UTF8 daemon response") }
+    text.trim()
+}
+
+// Lightweight line-delimited JSON IPC client for the local daemon
+pub fn daemon_rpc(st: DaemonState, req: DaemonRequest, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { BviewError } {
+    let reply = ipc_exchange(st, std.json.encode(req), timeout_ms)?
+    if reply.is_empty() {
+        fail berr("daemon_empty", "empty response from bview daemon")
+    }
+    let resp = try {
+        std.json.decode<DaemonResponse>(reply)?
+    } catch {
+        _ => fail berr("daemon_decode", "invalid JSON response from bview daemon")
+    }
+    // A daemon from an older release rejects options it does not know
+    if !resp.ok && resp.error_code == "unknown_field" && st.version != VERSION {
+        resp.error_message = "${resp.error_message}. The running daemon is another bview version: run bview down, then retry"
+    }
+    resp
+}
+
+test "v160 daemon socket: private directory, peer checks and stale recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bvs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let state = tmp.join("s")?
+        std.sys.Fs.create_dir_mode(state, 0o755u32)?
+        let .Some((listener, path)) = bind_daemon_socket(state) else { std.r#test.fail_msg("socket was not bound"); return }
+        defer std.sys.Net.close_quiet(move listener)
+        assert path == std.path.join(absolute_path(state), "ipc/daemon.sock")
+        assert mode_bits(std.path.join(state, "ipc"), .Dir) == .Some(0o700u32)
+        assert is_socket(path) && mode_bits(path, .Other) == .Some(0o600u32)
+
+        let me = std.sys.Process.pid()
+        let st = DaemonState { daemon_pid: me, daemon_port: 0u16, token: "t", chrome_pid: 0u32, chrome_port: 0u16, chrome_bin: "", ws_url: "", user_data_dir: "", socket_path: path.clone() }
+        let near = connect_daemon(st, 500u64)?
+        defer std.sys.Net.close_quiet(move near)
+        let far = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        let seen = peer_problem(far, me)
+        let other = peer_problem(far, me + 1u32)
+        assert seen.is_empty() && other.contains("is not the daemon")
+
+        // A socket whose listener has another PID than state.json says is refused
+        st.daemon_pid = me + 1u32
+        let wrong = try daemon_rpc(st, empty_daemon_request("t", "status"), 500u64)
+        assert wrong is .Err(e) && e.code == "daemon_untrusted"
+
+        // A second daemon must not take the live socket
+        if bind_daemon_socket(state) is .Some((second, elsewhere)) {
+            std.sys.Net.close_quiet(move second)
+            remove_socket_quiet(elsewhere)
+            assert elsewhere != path
+        }
+    }
+}
+
+test "v160 socket fallbacks: long paths, loose directories and TCP trust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bvs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let deep = tmp.path().clone()
+        while deep.len() < 120u64 { deep = std.path.join(deep, "deeper-directory") }
+        let long = socket_candidates(deep)
+        assert long.len() == 1u64 && long[0].starts_with("/tmp/bview-") && long[0].len() < std.os.UNIX_PATH_MAX
+        assert long[0] != socket_candidates("${deep}x")[0]
+
+        let loose = tmp.join("loose")?
+        std.sys.Fs.create_dir_mode(loose, 0o755u32)?
+        assert !private_socket_dir(loose)
+        let link = tmp.join("link")?
+        let real = tmp.join("real")?
+        assert private_socket_dir(real)
+        std.sys.Fs.symlink(real, link)?
+        assert !private_socket_dir(link)
+
+        // Plain files are never removed as stale sockets
+        let file = tmp.join("file")?
+        std.sys.write_text(file, "keep")?
+        remove_socket_quiet(file)
+        assert std.sys.Fs.exists(file)?
+
+        let tcp = DaemonState { daemon_pid: 1u32, daemon_port: 9u16, token: "t", chrome_pid: 0u32, chrome_port: 0u16, chrome_bin: "", ws_url: "", user_data_dir: "" }
+        let shared = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(state_file_path(loose)), .CreateNew, 0o644u32)?
+        defer std.sys.Fs.close_quiet(move shared)
+        std.sys.set_file_mode(shared, 0o644u32)?
+        assert ipc_name(tcp) == "tcp" && !daemon_state_trusted(loose, tcp) && daemon_state_trusted(real, tcp)
+        set_file_0600_quiet(state_file_path(loose))
+        assert daemon_state_trusted(loose, tcp)
+        // State written by 1.5.x has no socket_path and still decodes
+        let old = std.json.decode<DaemonState>(r#"{"daemon_pid":5,"daemon_port":4000,"token":"t","chrome_pid":6,"chrome_port":7,"chrome_bin":"","ws_url":"","user_data_dir":""}"#)?
+        assert old.socket_path.is_empty() && old.version.is_empty() && old.daemon_port == 4000u16
+    }
+}

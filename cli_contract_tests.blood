@@ -25,10 +25,10 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bview" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bview")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bview 1.5.3"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bview 1.6.0"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("Playwright/manual browser checks") && help.contains("check http://127.0.0.1:8080/")
-            for sub in "open nav check map click fill upload press type eval wait console network screenshot sessions close diff watch up down status doctor discover ignore audit audit-cancel audit-status role-diff load login login-status auth-clone clean torture-check mcp version".split(" ") {
+            for sub in "scenario report open nav check map click fill upload press type eval wait console network screenshot sessions close diff watch up down status doctor discover ignore audit audit-cancel audit-status role-diff load login login-status auth-clone clean torture-check mcp version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }

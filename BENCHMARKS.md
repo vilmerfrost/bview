@@ -1,5 +1,20 @@
 # bview Benchmarks
 
+## 1.6.0
+
+Linux x86_64, 8 vCPU, medians. "Before" is the same source with the old code path.
+
+| Measurement | Before | 1.6.0 |
+|---|---:|---:|
+| Open a page that polls every 150 ms, default settle against `--ignore-polling` | 5,602 ms | 331 ms |
+| Open a new session (25 runs, five setup commands in one write) | 222 ms | 194 ms |
+| `bview diff --out`, 2880x1800 (8 runs, table CRC-32 and chunk copies) | 199 ms | 180 ms |
+| TLS 1.3 connect to a local server (3 runs, `tls.Unaudited` against AWS-LC) | 6.1-11.8 ms | 3.7-5.4 ms |
+| `bview console` round trip | 45.9 ms | 46.4 ms |
+| Release binary (AWS-LC adds 2.26 MB) | 6,425,032 B | 8,690,776 B |
+
+The full `tools/list` reply with ID 1 and newline is 6,099 bytes for 23 tools, within the 6,144-byte budget.
+
 ## 1.5.3 startup and MCP
 
 Three isolated `bview up --json` runs per build on Apple Silicon took 1,310, 1,180 and 1,230 ms on 1.5.2 and 410, 280 and 290 ms on 1.5.3. Each run used a fresh Chrome profile. Linux x86_64 took 1,460, 1,440 and 1,550 ms on 1.5.2. Two sets of 1.5.3 runs took 540, 350 and 360 ms, then 760, 460 and 710 ms. The full MCP `tools/list` reply with ID 1 and newline grew from 6,034 to 6,052 bytes, within the 6,144-byte budget.

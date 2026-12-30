@@ -35,6 +35,8 @@ pub struct BrowserSession {
     pub last_stuck_y: f64,
     pub last_stuck_w: f64,
     pub last_stuck_h: f64,
+    pub ready: ReadyRules = ReadyRules {},
+    pub last_click_navigated: bool = false,
 }
 
 pub struct SettleResult {
@@ -63,22 +65,55 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000u64
 }
 
+// Wall-clock time, comparable with the times that Chrome puts on requests
+fn wall_now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000i64).to_u64()
+}
+
 pub const DEFAULT_SETTLE_MS: u64 = 5000u64
 pub const MAX_SETTLE_MS: u64 = 15000u64
 pub const QUIET_WINDOW_MS: u64 = 250u64
 pub const DEFAULT_WARN_MS: u64 = 3000u64
+
+fn BrowserSession.record_settle(mut sess: BrowserSession, sr: SettleResult) {
+    sess.last_settle_ready = sr.ready
+    sess.last_settle_reason = sr.reason.clone()
+    sess.last_settle_capped = sr.capped
+    if !sr.network_error.is_empty() {
+        sess.last_network_error = sr.network_error.clone()
+    }
+    sess.last_stuck_selector = sr.stuck_selector.clone()
+    sess.last_stuck_x = sr.stuck_x
+    sess.last_stuck_y = sr.stuck_y
+    sess.last_stuck_w = sr.stuck_w
+    sess.last_stuck_h = sr.stuck_h
+}
+
+fn viewport_params(vp: ViewportSpec) -> str {
+    let mob_str = if vp.mobile { "true" } else { "false" }
+    let dpr_i = vp.dpr.to_i64()
+    "{\"width\":${vp.width},\"height\":${vp.height},\"deviceScaleFactor\":${dpr_i},\"mobile\":${mob_str},\"screenWidth\":${vp.width},\"screenHeight\":${vp.height}}"
+}
 
 pub fn session_set_viewport(
     mut client: CdpClient,
     mut sess: BrowserSession,
     vp: ViewportSpec,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
-    let mob_str = if vp.mobile { "true" } else { "false" }
-    let dpr_i = vp.dpr.to_i64()
-    let params = "{\"width\":${vp.width},\"height\":${vp.height},\"deviceScaleFactor\":${dpr_i},\"mobile\":${mob_str},\"screenWidth\":${vp.width},\"screenHeight\":${vp.height}}"
-    let _ = client.call(sess.cdp_session_id, "Emulation.setDeviceMetricsOverride", params, 5000u64)?
+    let _ = client.call(sess.cdp_session_id, "Emulation.setDeviceMetricsOverride", viewport_params(vp), 5000u64)?
     sess.viewport = vp.clone()
     sess.last_used_ms = now_ms()
+}
+
+// The new tab is attached: these five commands do not depend on each other, so they share one round trip
+fn session_setup_calls(vp: ViewportSpec) -> Vec<CdpCall> {
+    [
+        CdpCall { method: "Page.enable" },
+        CdpCall { method: "Runtime.enable" },
+        CdpCall { method: "Network.enable" },
+        CdpCall { method: "DOM.enable" },
+        CdpCall { method: "Emulation.setDeviceMetricsOverride", params: viewport_params(vp) },
+    ]
 }
 
 pub fn session_create(
@@ -106,12 +141,9 @@ pub fn session_create(
         .None => fail berr("cdp_attach", "Target.attachToTarget did not return sessionId"),
     }
 
-    let _ = client.call(cdp_sid, "Page.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "Runtime.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "Network.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "DOM.enable", "{}", 5000u64)?
+    let _ = client.call_batch(cdp_sid, session_setup_calls(vp), 5000u64)?
 
-    let sess = BrowserSession {
+    BrowserSession {
         session_id: session_id.clone(),
         context_id,
         owns_context: true,
@@ -141,8 +173,6 @@ pub fn session_create(
         last_stuck_w: 0.0,
         last_stuck_h: 0.0,
     }
-    session_set_viewport(mut client, mut sess, vp)?
-    sess
 }
 
 // Create a tab inside an EXISTING authenticated browserContextId (shares cookies & localStorage purely in RAM;
@@ -170,12 +200,9 @@ pub fn session_create_in_context(
         .None => fail berr("cdp_attach", "Target.attachToTarget did not return sessionId"),
     }
 
-    let _ = client.call(cdp_sid, "Page.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "Runtime.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "Network.enable", "{}", 5000u64)?
-    let _ = client.call(cdp_sid, "DOM.enable", "{}", 5000u64)?
+    let _ = client.call_batch(cdp_sid, session_setup_calls(vp), 5000u64)?
 
-    let sess = BrowserSession {
+    BrowserSession {
         session_id: session_id.clone(),
         context_id: context_id.clone(),
         owns_context: false,
@@ -205,8 +232,6 @@ pub fn session_create_in_context(
         last_stuck_w: 0.0,
         last_stuck_h: 0.0,
     }
-    session_set_viewport(mut client, mut sess, vp)?
-    sess
 }
 
 pub fn session_is_alive(
@@ -414,29 +439,44 @@ const CHECK_PAGE_READY_JS: str = r#"(() => {
   return JSON.stringify({ ready: true, reason: '', selector: '', x: 0, y: 0, w: 0, h: 0 });
 })()"#
 
-// Real polling settle barrier up to settle_ms (default 3000ms, max 15000ms):
-// Waits for document.readyState === "complete", document.fonts.ready, visible <img> complete,
-// zero in-flight XHR/fetch requests (quiet window >= 250ms), and no visible loading spinners/skeletons/"Loading…".
+fn SettleResult.now(ready: bool, reason: str, elapsed_ms: u64) -> SettleResult {
+    SettleResult { ready, reason: reason.clone(), network_error: "", capped: false, stuck_selector: "", stuck_x: 0.0, stuck_y: 0.0, stuck_w: 0.0, stuck_h: 0.0, elapsed_ms }
+}
+
+// The page is broken for good, so waiting longer can not help
+fn network_error_settle(p: ReadyProbe, elapsed_ms: u64) -> Option<SettleResult> {
+    if p.ready || !p.reason.starts_with("network_error:") {
+        return .None
+    }
+    let r = SettleResult.now(false, "network_error", elapsed_ms)
+    r.network_error = str_slice_copy(p.reason, 14u64, p.reason.len())
+    r.stuck_selector = "document"
+    .Some(r)
+}
+
+fn probe_page_ready(mut client: CdpClient, cdp_sid: str, timeout_ms: u64) -> Option<ReadyProbe> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try { std.json.decode<ReadyProbe>(session_eval_raw(mut client, cdp_sid, CHECK_PAGE_READY_JS, timeout_ms)?)? }
+}
+
+fn document_probe(reason: str) -> ReadyProbe {
+    ReadyProbe { ready: false, reason: reason.clone(), selector: "document", x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+// Wait up to settle_ms (default 5000ms, max 15000ms) until the page is ready.
+// Always required: document loaded, fonts loaded, visible images complete, no visible spinner or "Loading...".
+// Then either the caller's readiness condition holds, or the network stays quiet for the quiet window.
+// `ignore_polling` leaves repeated GETs out of the quiet test.
 pub fn wait_for_page_settle(
     mut client: CdpClient,
     cdp_sid: str,
     settle_ms: u64,
+    rules: ReadyRules,
 ) -> SettleResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let timer = std.time.Timer.start()
-    if settle_ms == 0u64 {
+    let has_condition = rules.has_condition()
+    if settle_ms == 0u64 && !has_condition {
         client.drain_events(10u64)?
-        return SettleResult {
-            ready: true,
-            reason: "",
-            network_error: "",
-            capped: false,
-            stuck_selector: "",
-            stuck_x: 0.0,
-            stuck_y: 0.0,
-            stuck_w: 0.0,
-            stuck_h: 0.0,
-            elapsed_ms: timer.elapsed_ms(),
-        }
+        return SettleResult.now(true, "", timer.elapsed_ms())
     }
     let cap_ms = if settle_ms > MAX_SETTLE_MS { MAX_SETTLE_MS } else { settle_ms }
     let quiet_ms = if cap_ms >= 500u64 {
@@ -447,83 +487,37 @@ pub fn wait_for_page_settle(
         25u64
     }
 
-    let start_ns = std.sys.Clock.now()
-    let deadline_ns = start_ns + cap_ms * 1000000u64
+    let deadline_ns = std.sys.Clock.now() + cap_ms * 1000000u64
     let first_ready_ms: u64 = 0u64
-    let last_reason = "not_ready"
-    let last_sel = "document"
-    let last_x = 0.0
-    let last_y = 0.0
-    let last_w = 0.0
-    let last_h = 0.0
-
+    let last = document_probe("not_ready")
     while true {
         client.drain_events(40u64)?
-        let in_flight = client.in_flight_count(cdp_sid)
+        let in_flight = client.settle_in_flight(cdp_sid, rules.ignore_polling)
         let probe_ready = false
-        if try { session_eval_raw(mut client, cdp_sid, CHECK_PAGE_READY_JS, 2000u64)? } is .Ok(raw) {
-            if try { std.json.decode<ReadyProbe>(raw)? } is .Ok(p) {
-                probe_ready = p.ready
-                if !p.ready {
-                    if p.reason.starts_with("network_error:") {
-                        let code = str_slice_copy(p.reason, 14u64, p.reason.len())
-                        return SettleResult {
-                            ready: false,
-                            reason: "network_error",
-                            network_error: code,
-                            capped: false,
-                            stuck_selector: "document",
-                            stuck_x: 0.0,
-                            stuck_y: 0.0,
-                            stuck_w: 0.0,
-                            stuck_h: 0.0,
-                            elapsed_ms: timer.elapsed_ms(),
-                        }
-                    }
-                    last_reason = p.reason
-                    last_sel = p.selector
-                    last_x = p.x
-                    last_y = p.y
-                    last_w = p.w
-                    last_h = p.h
-                }
-            }
+        if probe_page_ready(mut client, cdp_sid, 2000u64) is .Some(p) {
+            if network_error_settle(p, timer.elapsed_ms()) is .Some(r) { return r }
+            probe_ready = p.ready
+            if !p.ready { last = move p }
         }
 
         let cur_ms = now_ms()
-        if probe_ready && in_flight == 0u64 {
-            if first_ready_ms == 0u64 {
-                first_ready_ms = cur_ms
-            }
-            let last_act = client.last_net_activity_ms(cdp_sid)
-            let net_quiet_ok = if last_act == 0u64 {
-                cur_ms >= first_ready_ms && (cur_ms - first_ready_ms) >= quiet_ms
-            } else {
-                cur_ms >= last_act && (cur_ms - last_act) >= quiet_ms
-            }
-            if net_quiet_ok {
-                return SettleResult {
-                    ready: true,
-                    reason: "",
-                    network_error: "",
-                    capped: false,
-                    stuck_selector: "",
-                    stuck_x: 0.0,
-                    stuck_y: 0.0,
-                    stuck_w: 0.0,
-                    stuck_h: 0.0,
-                    elapsed_ms: timer.elapsed_ms(),
-                }
-            }
-        } else {
+        if !probe_ready {
             first_ready_ms = 0u64
-            if in_flight > 0u64 && probe_ready {
-                last_reason = "inflight_network(${in_flight})"
-                last_sel = "document"
-                last_x = 0.0
-                last_y = 0.0
-                last_w = 0.0
-                last_h = 0.0
+        } else if has_condition {
+            let unmet = unmet_ready_rule(mut client, cdp_sid, rules)?
+            if unmet.is_empty() {
+                return SettleResult.now(true, "", timer.elapsed_ms())
+            }
+            last = document_probe("waiting_for(${unmet})")
+        } else if in_flight > 0u64 {
+            first_ready_ms = 0u64
+            last = document_probe("inflight_network(${in_flight})")
+        } else {
+            if first_ready_ms == 0u64 { first_ready_ms = cur_ms }
+            let last_act = if rules.ignore_polling { client.last_app_activity_ms(cdp_sid) } else { client.last_net_activity_ms(cdp_sid) }
+            let quiet_from = if last_act == 0u64 { first_ready_ms } else { last_act }
+            if cur_ms >= quiet_from && cur_ms - quiet_from >= quiet_ms {
+                return SettleResult.now(true, "", timer.elapsed_ms())
             }
         }
 
@@ -532,61 +526,34 @@ pub fn wait_for_page_settle(
         }
     }
 
-    // Final check right at deadline: settle hit the settle_ms ceiling (capped=true)!
+    // Look once more at the deadline, then report the page as capped
     client.drain_events(15u64)?
-    let final_in_flight = client.in_flight_count(cdp_sid)
-    if try { session_eval_raw(mut client, cdp_sid, CHECK_PAGE_READY_JS, 1500u64)? } is .Ok(raw) {
-        if try { std.json.decode<ReadyProbe>(raw)? } is .Ok(p) {
-            if !p.ready && p.reason.starts_with("network_error:") {
-                let code = str_slice_copy(p.reason, 14u64, p.reason.len())
-                return SettleResult {
-                    ready: false,
-                    reason: "network_error",
-                    network_error: code,
-                    capped: false,
-                    stuck_selector: "document",
-                    stuck_x: 0.0,
-                    stuck_y: 0.0,
-                    stuck_w: 0.0,
-                    stuck_h: 0.0,
-                    elapsed_ms: timer.elapsed_ms(),
-                }
+    if probe_page_ready(mut client, cdp_sid, 1500u64) is .Some(p) {
+        if network_error_settle(p, timer.elapsed_ms()) is .Some(r) { return r }
+        if !p.ready {
+            last = move p
+        } else if has_condition {
+            let unmet = unmet_ready_rule(mut client, cdp_sid, rules)?
+            if unmet.is_empty() {
+                return SettleResult.now(true, "", timer.elapsed_ms())
             }
-            if p.ready && final_in_flight == 0u64 {
-                return SettleResult {
-                    ready: false,
-                    reason: "settle_capped",
-                    network_error: "",
-                    capped: true,
-                    stuck_selector: "",
-                    stuck_x: 0.0,
-                    stuck_y: 0.0,
-                    stuck_w: 0.0,
-                    stuck_h: 0.0,
-                    elapsed_ms: timer.elapsed_ms(),
-                }
-            }
-            if !p.ready {
-                last_reason = p.reason
-                last_sel = p.selector
-                last_x = p.x
-                last_y = p.y
-                last_w = p.w
-                last_h = p.h
-            }
+            last = document_probe("waiting_for(${unmet})")
+        } else if client.settle_in_flight(cdp_sid, rules.ignore_polling) == 0u64 {
+            let r = SettleResult.now(false, "settle_capped", timer.elapsed_ms())
+            r.capped = true
+            return r
         }
     }
-
     SettleResult {
         ready: false,
-        reason: last_reason,
+        reason: last.reason.clone(),
         network_error: "",
         capped: true,
-        stuck_selector: last_sel,
-        stuck_x: last_x,
-        stuck_y: last_y,
-        stuck_w: last_w,
-        stuck_h: last_h,
+        stuck_selector: last.selector.clone(),
+        stuck_x: last.x,
+        stuck_y: last.y,
+        stuck_w: last.w,
+        stuck_h: last.h,
         elapsed_ms: timer.elapsed_ms(),
     }
 }
@@ -634,22 +601,15 @@ pub fn session_navigate_settled(
     }
     let _ = client.wait_for_load(sess.cdp_session_id, prev_loads, timeout_ms)?
     let page_load_ms = load_timer.elapsed_ms()
-    let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
+    let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms, sess.ready)?
     let content_ready_ms = load_timer.elapsed_ms()
     sess.url = url.clone()
     retire_refs(mut sess)
     sess.last_page_load_ms = page_load_ms
     sess.last_content_ready_ms = content_ready_ms
+    sess.last_network_error = ""
+    sess.record_settle(sr)
     sess.last_settle_ms_used = sr.elapsed_ms
-    sess.last_settle_capped = sr.capped
-    sess.last_settle_ready = sr.ready
-    sess.last_settle_reason = sr.reason
-    sess.last_network_error = sr.network_error
-    sess.last_stuck_selector = sr.stuck_selector
-    sess.last_stuck_x = sr.stuck_x
-    sess.last_stuck_y = sr.stuck_y
-    sess.last_stuck_w = sr.stuck_w
-    sess.last_stuck_h = sr.stuck_h
     // Capture page title, final_url, and Document HTTP status for upgraded open/map reports
     let meta_js = "JSON.stringify({title:(document.title||'').slice(0,200),url:location.href||''})"
     if try { session_eval_raw(mut client, sess.cdp_session_id, meta_js, 2000u64)? } is .Ok(mraw) {
@@ -904,18 +864,10 @@ pub fn execute_pre_check_steps(
     }
     if ran_any {
         let re_settle = if settle_ms == 0u64 { 150u64 } else if settle_ms > 2000u64 { 2000u64 } else { settle_ms }
-        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, re_settle)?
-        sess.last_settle_ready = sr.ready
-        sess.last_settle_reason = sr.reason
-        sess.last_settle_capped = sr.capped
-        if !sr.network_error.is_empty() {
-            sess.last_network_error = sr.network_error
-        }
-        sess.last_stuck_selector = sr.stuck_selector
-        sess.last_stuck_x = sr.stuck_x
-        sess.last_stuck_y = sr.stuck_y
-        sess.last_stuck_w = sr.stuck_w
-        sess.last_stuck_h = sr.stuck_h
+        // The steps may have left the page that the caller's rule describes. Quiet polling stays ignored.
+        let after = ReadyRules { ignore_polling: sess.ready.ignore_polling || sess.ready.has_condition() }
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, re_settle, after)?
+        sess.record_settle(sr)
     }
 }
 
@@ -937,19 +889,9 @@ priv fn session_map_opts_settled(
 ) -> MapReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
     let t = std.time.Timer.start()
     if run_settle && settle_ms > 0u64 {
-        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
-        sess.last_settle_ready = sr.ready
-        sess.last_settle_reason = sr.reason
-        sess.last_settle_capped = sr.capped
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms, sess.ready)?
+        sess.record_settle(sr)
         sess.last_settle_ms_used = sr.elapsed_ms
-        if !sr.network_error.is_empty() {
-            sess.last_network_error = sr.network_error
-        }
-        sess.last_stuck_selector = sr.stuck_selector
-        sess.last_stuck_x = sr.stuck_x
-        sess.last_stuck_y = sr.stuck_y
-        sess.last_stuck_w = sr.stuck_w
-        sess.last_stuck_h = sr.stuck_h
     }
     let raw_json = session_eval_raw(mut client, sess.cdp_session_id, EXTRACT_MAP_JS, 8000u64)?
     let elapsed = t.elapsed_ms()
@@ -957,6 +899,7 @@ priv fn session_map_opts_settled(
     let map_ready = sess.last_network_error.is_empty() && sess.last_settle_ready && !sess.last_settle_capped
     report.ready = map_ready
     report.settle_capped = sess.last_settle_capped
+    report.settle_reason = client.settle_reason(sess)
     report.status = if !sess.last_network_error.is_empty() {
         "network_error"
     } else if sess.last_settle_capped {
@@ -1095,19 +1038,9 @@ pub fn session_check_opts(
     let run_settle = opts.run_settle
     let t = std.time.Timer.start()
     if run_settle && sess.last_network_error.is_empty() {
-        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms)?
-        sess.last_settle_ready = sr.ready
-        sess.last_settle_reason = sr.reason
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, settle_ms, sess.ready)?
+        sess.record_settle(sr)
         sess.last_settle_ms_used = sr.elapsed_ms
-        sess.last_settle_capped = sr.capped
-        if !sr.network_error.is_empty() {
-            sess.last_network_error = sr.network_error
-        }
-        sess.last_stuck_selector = sr.stuck_selector
-        sess.last_stuck_x = sr.stuck_x
-        sess.last_stuck_y = sr.stuck_y
-        sess.last_stuck_w = sr.stuck_w
-        sess.last_stuck_h = sr.stuck_h
     } else {
         client.drain_events(40u64)?
     }
@@ -1218,13 +1151,14 @@ pub fn session_check_opts(
                     h: sess.last_stuck_h,
                 })
             } else {
+                let what = if sess.last_settle_reason.starts_with("waiting_for(") { "readiness condition not met" } else { "request/media still fetching" }
                 bugs.push(Bug {
                     kind: "STILL_FETCHING",
                     severity: "medium",
                     viewport: sess.viewport.name.clone(),
                     selector: stuck_sel,
                     label: "still_fetching",
-                    detail: "request/media still fetching after ${settle_ms}ms (${sess.last_settle_reason})",
+                    detail: "${what} after ${settle_ms}ms (${sess.last_settle_reason})",
                     x: sess.last_stuck_x,
                     y: sess.last_stuck_y,
                     w: sess.last_stuck_w,
@@ -1450,6 +1384,7 @@ pub struct MultiCheckOpts {
     pub always_vp_suffix: bool = false,
     pub save_jpeg_clean: bool = false,
     pub visual: VisualOpts = VisualOpts {},
+    pub ready: ReadyRules = ReadyRules {},
 }
 
 // Check an EXISTING (e.g. logged-in) session across ALL requested viewports,
@@ -1659,6 +1594,7 @@ priv fn check_single_viewport_isolated(
             fail e
         },
     }
+    sess.ready = opts.ready.clone()
     let nav_res = try { session_navigate_settled(mut client, mut sess, url, opts.timeout_ms, opts.settle_ms)? }
     if nav_res is .Err(e) {
         session_close(mut client, sess)
@@ -2233,11 +2169,10 @@ pub fn session_click_opts(
         }
     }
 
-    let click_ms = now_ms()
-    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.closest(':disabled')) return __bvOut('DISABLED'); el.scrollIntoView({block:'center',inline:'center'}); if (!el.isConnected) return __bvOut('DETACHED'); const cov = __bvCoverOf(el); if (cov) { window.__bvCover = cov; return __bvOut('OBSCURED', {by: __bvName(cov)}); } const lk = el.closest('a[href]'); const res = __bvOut('OK', {l: __bvLabel(el), h: lk ? lk.href : ''}); el.click(); return res; })()"
+    let wait = ClickWait { click_ms: now_ms(), navs: client.nav_count(sess.cdp_session_id), loads: client.load_count(sess.cdp_session_id) }
+    let js = "(() => { ${resolve_fn} const el = __bvResolve(); if (!el) return __bvOut('NOT_FOUND'); if (el.closest(':disabled')) return __bvOut('DISABLED'); el.scrollIntoView({block:'center',inline:'center'}); if (!el.isConnected) return __bvOut('DETACHED'); const cov = __bvCoverOf(el); if (cov) { window.__bvCover = cov; return __bvOut('OBSCURED', {by: __bvName(cov)}); } const lk = el.closest('a[href]'); const go = lk && /^https?:/.test(lk.href) && lk.href !== location.href && !lk.hasAttribute('download') && (!lk.target || lk.target === '_self'); const res = __bvOut('OK', {l: __bvLabel(el), h: lk ? lk.href : '', n: !!go}); el.click(); return res; })()"
     let out = run_action_js(mut client, sess, js, "click", target_sel, opts.by_ref, opts.timeout_ms)?
-    client.drain_events(40u64)?
-    detect_click_auth_redirect(mut client, mut sess, out, click_ms)?
+    finish_click(mut client, mut sess, out, wait)?
     sess.last_used_ms = now_ms()
     target_sel
 }
@@ -2388,42 +2323,7 @@ pub fn session_wait_opts(
     let timeout_ms = if opts.timeout_ms == 0u64 { 10000u64 } else { opts.timeout_ms }
     let start_ns = std.sys.Clock.now()
     let deadline_ns = start_ns + timeout_ms * 1000000u64
-    let check_js = "(() => {
-      function isVis(el) {
-        if (!el) return false;
-        let cur = el;
-        while (cur && cur.nodeType === 1) {
-          const cs = getComputedStyle(cur);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
-          cur = cur.parentElement;
-        }
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      }
-      const sel = ${json_quote(opts.selector_or_ms)};
-      if (sel) {
-        const el = document.querySelector(sel);
-        if (!el || !isVis(el)) return 'selector=' + sel;
-      }
-      const wantText = ${json_quote(opts.text)};
-      const goneText = ${json_quote(opts.gone_text)};
-      if (wantText || goneText) {
-        const bodyTxt = document.body ? (document.body.innerText || '') : '';
-        if (wantText && !bodyTxt.includes(wantText)) return 'text=' + wantText;
-        if (goneText && bodyTxt.includes(goneText)) return 'gone_text=' + goneText;
-      }
-      const goneSel = ${json_quote(opts.gone_selector)};
-      if (goneSel) {
-        const els = document.querySelectorAll(goneSel);
-        for (const el of els) {
-          if (isVis(el)) return 'gone_selector=' + goneSel;
-        }
-      }
-      const wantUrl = ${json_quote(opts.url_contains)};
-      if (wantUrl && !window.location.href.includes(wantUrl)) return 'url_contains=' + wantUrl;
-      return '1';
-    })()"
-
+    let check_js = wait_condition_js(opts)
     let found = "condition"
     while std.sys.Clock.now() < deadline_ns {
         found = session_eval_raw(mut client, sess.cdp_session_id, check_js, 3000u64)?

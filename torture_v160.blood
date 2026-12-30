@@ -1,0 +1,317 @@
+namespace bview
+
+// Torture checks for bview 1.6.0: socket IPC, readiness rules, visible text, navigation-aware
+// clicks, network filters, race scenarios and evidence cards. Every check has a broken twin that must fail.
+
+const POLL_HTML: str = r##"<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Jobs</title></head><body style="font-family:sans-serif;background:#fff;color:#111">
+<h1>Jobs</h1><p id="state">starting</p><button id="wipe" onclick="document.querySelector('#state').remove()">Clear state</button><h4>Queue details</h4><code>JOB-4711</code><p>Depth 3</p><label for="q">Filter jobs</label> <input id="q">
+<input type="password" value="hunter2-secret"><p style="display:none">hidden-note</p><p>api_key=sk-live-abcdef1234567890</p>
+<script>const poll = async () => { await (await fetch('/api/jobs?_=' + Date.now())).json(); }; setInterval(poll, 120); poll();
+setTimeout(() => { state.textContent = '3 jobs running'; }, 600);</script></body></html>"##
+
+const POLL_STUCK_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="data:,"><title>Stuck</title></head><body><h1>Stuck</h1><div class="spinner" style="width:40px;height:40px;background:#ccc"></div>
+<script>setInterval(() => fetch('/api/jobs?_=' + Date.now()), 120);</script></body></html>"##
+
+const SPA_NAV_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="data:,"><title>SPA</title></head><body><h1 id="h">Home</h1>
+<a id="slow" href="/orders">Orders</a> <button id="btn">Users</button> <button id="noop">Noop</button> <a id="old" href="/old">Old</a> <a id="tab" href="/new" target="_blank">New tab</a>
+<script>const go = (p, t) => { history.pushState({}, '', p); document.querySelector('#h').textContent = t; };
+document.querySelector('#slow').onclick = async e => { e.preventDefault(); await fetch('/api/slow'); go('/orders', 'Orders'); };
+document.querySelector('#btn').onclick = () => setTimeout(() => go('/users', 'Users'), 40);</script></body></html>"##
+
+const RACE_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="data:,"><title>Race</title></head><body><h1>Tenant</h1><button id="a">A</button><button id="b">B</button><p id="out">none</p><p id="who"></p>
+<script>const mode = location.pathname.slice(6); let turn = 0, ctl = null;
+document.querySelector('#who').textContent = document.cookie;
+async function load(id) {
+  const mine = ++turn; if (mode === 'abort' && ctl) ctl.abort(); ctl = new AbortController();
+  try { const j = await (await fetch('/api/tenant/' + id, { signal: ctl.signal })).json();
+    if (mode === 'guard' && mine !== turn) return;
+    document.querySelector('#out').textContent = 'Tenant ' + j.id; } catch (e) {}
+}
+document.querySelector('#a').onclick = () => load('a'); document.querySelector('#b').onclick = () => load('b');</script></body></html>"##
+
+const CALLS_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="data:,"><title>Calls</title></head><body><h1>Orders | &lt;b&gt;x&lt;/b&gt; `y`</h1><img src="/static/pic.svg" alt="pic" width="20" height="20">
+<script>fetch('/api/ok'); fetch('/api/missing?email=kim@example.com'); fetch('/api/boom', { method: 'POST' }); console.error('save failed for kim@example.com token=abcdef1234567890 @team');</script></body></html>"##
+
+fn v160_response(target: str) -> FixtureResp {
+    let path = url_path_only(target)
+    let html = if path == "/poll" { POLL_HTML } else if path == "/stuck" { POLL_STUCK_HTML } else if path == "/spa" { SPA_NAV_HTML }
+        else if path.starts_with("/race/") { RACE_HTML } else if path == "/calls" { CALLS_HTML }
+        else if path == "/new" { "<!doctype html><link rel=icon href=data:,><h1>New page</h1>" } else { "" }
+    if !html.is_empty() {
+        return FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body: html.clone() }
+    }
+    if path == "/old" { return FixtureResp { status: "302 Found", content_type: "text/plain", extra_headers: "Location: /new\r\n", body: "" } }
+    if path == "/static/pic.svg" { return FixtureResp { status: "200 OK", content_type: "image/svg+xml", extra_headers: "", body: "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20'/></svg>" } }
+    let (status, body) = if path.starts_with("/api/tenant/") { ("200 OK", "{\"id\":\"${str_slice_copy(path, 12u64, path.len())}\"}") }
+        else if path == "/api/boom" { ("500 Internal Server Error", "{}") }
+        else if path == "/api/jobs" || path == "/api/slow" || path == "/api/ok" || path == "/api/late" { ("200 OK", "{}") }
+        else { ("404 Not Found", "{}") }
+    FixtureResp { status: status.clone(), content_type: "application/json", extra_headers: "", body }
+}
+
+fn serve_v160_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let ready = match try { poll_readable(conn, 100u64)? } { .Ok(r) => r, .Err(_) => false }
+    if !ready || (try { std.sys.Net.recv(conn, mut rx)? }).is_err() || rx.is_empty() { return }
+    let target = parse_http_target(std.text.from_utf8_lossy(rx.view_of()))
+    if target == "/api/slow" { std.time.sleep(std.time.millis(350i64)) }
+    send_http_response(conn, v160_response(target))
+}
+
+// A fresh state directory, its own daemon, and the live-QA fixture for one check
+struct V160Lab {
+    w: W2cEnv,
+    dir: str,
+}
+
+fn with_v160_lab(
+    name: str,
+    extra_env: str,
+    part: u64,
+) -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let t = std.time.Timer.start()
+    let res = TortureCaseResult { name: name.clone(), passed: false, elapsed_ms: 0u64, detail: "lab setup failed" }
+    if try { make_isolated_profile_dir("bview-v160")? } is .Ok(dir) {
+        let state = std.path.join(dir, "state")
+        if try { std.sys.Process.self_path()? } is .Ok(bin) && try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(listener) {
+            let port: u16 = match try { std.sys.Net.local_port(listener)? } { .Ok(p) => p, .Err(_) => 0u16 }
+            let env_list: Vec<str> = []
+            for pair in std.sys.Env.vars() {
+                if pair.0 != "BVIEW_OFF" && pair.0 != "BVIEW_IPC" && pair.0 != "BVIEW_RUNS_DIR" { env_list.push("${pair.0}=${pair.1}") }
+            }
+            env_list.push("BVIEW_RUNS_DIR=${std.path.join(dir, "runs")}")
+            if !extra_env.is_empty() { env_list.push(extra_env.clone()) }
+            let lab = V160Lab { w: W2cEnv { bin, state_dir: state.clone(), runs_dir: std.path.join(dir, "runs"), base_url: "http://127.0.0.1:${port}", env_list }, dir: dir.clone() }
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { serve_parallel(listener, stop, .LiveQa) }
+                let (ok, detail) = if part == 41u64 { v160_ipc_part(lab) } else if part == 42u64 { v160_ready_part(lab) } else if part == 43u64 { v160_click_part(lab) }
+                    else if part == 44u64 { v160_network_part(lab) } else if part == 45u64 { v160_race_part(lab) } else if part == 46u64 { v160_card_part(lab) } else { v160_tcp_part(lab) }
+                res.passed = ok
+                res.detail = detail
+                let _ = stop_daemon(state)
+                stop.store(true, std.sync.Ordering.Release)
+                std.tasks.Task.join_ok(move srv)
+            }
+            std.sys.Net.close_quiet(move listener)
+        }
+        fs_remove_tree_quiet(dir)
+    }
+    res.elapsed_ms = t.elapsed_ms()
+    res
+}
+
+// Report every part by name, so that a failure says which promise broke
+fn v160_verdict(parts: Vec<(str, bool)>, evidence: str) -> (bool, str) {
+    let bad: Vec<str> = Vec.new()
+    for (name, ok) in parts { if !ok { bad.push(name.clone()) } }
+    if bad.is_empty() { (true, "${parts.len()} parts OK") } else { (false, "failed: ${std.text.join(bad, ", ")} | ${str_slice_copy(evidence, 0u64, 700u64)}") }
+}
+
+fn v160_ipc_part(lab: V160Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let w = lab.w.clone()
+    let (up, _) = w2c_cli(w, ["up"])
+    let st = load_daemon_state(w.state_dir) ?? DaemonState { daemon_pid: 0u32, daemon_port: 1u16, token: "", chrome_pid: 0u32, chrome_port: 0u16, chrome_bin: "", ws_url: "", user_data_dir: "" }
+    let private = is_socket(st.socket_path) && mode_bits(st.socket_path, .Other) == .Some(0o600u32)
+        && mode_bits(std.path.parent(st.socket_path) ?? "", .Dir) == .Some(0o700u32)
+    let (_, status) = w2c_cli(w, ["status"])
+    let refused = raw_daemon_json_rpc(st, "{\"token\":\"wrong\",\"cmd\":\"sessions\"}", 3000u64)
+    // A crashed daemon leaves its socket behind. The next command must start a new one.
+    kill_quiet(st.daemon_pid, std.sys.SIGKILL)
+    kill_quiet(st.chrome_pid, std.sys.SIGKILL)
+    std.time.sleep(std.time.millis(150i64))
+    let stale = is_socket(st.socket_path)
+    let (again, _) = w2c_cli(w, ["up"])
+    let next = load_daemon_state(w.state_dir)
+    let (down, _) = w2c_cli(w, ["down"])
+    v160_verdict([
+        ("up", up == 0u8), ("no TCP port", st.daemon_port == 0u16), ("private socket", private), ("status names unix", status.contains("\"ipc\":\"unix\"")),
+        ("wrong token refused", refused.contains("unauthorized")), ("stale socket", stale),
+        ("restart", again == 0u8 && next is .Some(n) && n.daemon_pid != st.daemon_pid), ("socket removed", down == 0u8 && !is_socket(st.socket_path)),
+    ], "${status} ${refused}")
+}
+
+fn v160_tcp_part(lab: V160Lab) -> (bool, str) needs { std.sys.Process } {
+    let (up, _) = w2c_cli(lab.w, ["up"])
+    let (_, status) = w2c_cli(lab.w, ["status"])
+    let (opened, _) = w2c_cli(lab.w, ["open", "${lab.w.base_url}/new"])
+    v160_verdict([("tcp up", up == 0u8 && opened == 0u8), ("tcp named", status.contains("\"ipc\":\"tcp\"") && !status.contains("\"daemon_port\":0,"))], status)
+}
+
+fn check_41_v160_socket_ipc() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let unix = with_v160_lab("unix_socket_ipc_private_peer_checked_and_tcp_fallback", "", 41u64)
+    if !unix.passed { return unix }
+    let tcp = with_v160_lab(unix.name, "BVIEW_IPC=tcp", 0u64)
+    tcp.elapsed_ms = tcp.elapsed_ms + unix.elapsed_ms
+    if tcp.passed { tcp.detail = "0600 socket in a 0700 directory, no TCP port, wrong token refused, stale socket replaced, BVIEW_IPC=tcp still works" }
+    tcp
+}
+
+fn v160_ready_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let w = lab.w.clone()
+    let poll = "${w.base_url}/poll"
+    let (_, plain) = w2c_cli(w, ["open", poll.clone(), "--session", "a", "--settle-ms", "1200"])
+    let t = std.time.Timer.start()
+    let (_, quiet) = w2c_cli(w, ["open", poll.clone(), "--session", "b", "--ignore-polling"])
+    let quiet_ms = t.elapsed_ms()
+    // The rule stays on for the session, so the next command does not wait for the polls either
+    let (_, kept) = w2c_cli(w, ["map", "--session", "b"])
+    let (_, text) = w2c_cli(w, ["open", poll.clone(), "--session", "c", "--wait-text", "3 jobs running"])
+    let (_, seen) = w2c_cli(w, ["eval", "document.querySelector('#state').textContent", "--session", "c"])
+    let (api_code, api) = w2c_cli(w, ["check", poll.clone(), "--wait-api", "/api/jobs", "--wait-selector", "#state"])
+    let (never_code, never) = w2c_cli(w, ["check", poll.clone(), "--wait-text", "4 jobs running", "--settle-ms", "900"])
+    // Rules must not hide a page that is still loading
+    let (stuck_code, stuck) = w2c_cli(w, ["check", "${w.base_url}/stuck", "--ignore-polling", "--wait-text", "Stuck", "--settle-ms", "900"])
+    let (bad_code, bad) = w2c_cli(w, ["open", poll.clone(), "--wait-selector", "#["])
+    // Steps that change the page must not leave the first page's rule waiting
+    let (steps_code, steps) = w2c_cli(w, ["check", poll.clone(), "--wait-text", "3 jobs running", "--steps", "[{\"action\":\"fill\",\"selector\":\"#q\",\"value\":\"x\"},{\"action\":\"click\",\"selector\":\"#wipe\"}]"])
+    let (lost_code, _) = w2c_cli(w, ["console", "--wait-text", "x"])
+    let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_open", "{\"url\":${json_quote(poll)},\"session_id\":\"m\",\"ready\":{\"ignore_polling\":true,\"text\":\"3 jobs\"}}")
+    v160_verdict([
+        ("default says why", plain.contains("\"ready\":false") && plain.contains("--ignore-polling")),
+        ("ignore polling", quiet.contains("\"ready\":true") && quiet_ms < 3000u64), ("sticky", kept.contains("\"ready\":true") && kept.contains("\"settle_capped\":false")),
+        ("wait text", text.contains("\"ready\":true") && seen.contains("3 jobs running")), ("wait api", api_code == 0u8 && api.contains("\"status\":\"pass\"")),
+        ("unmet text fails", never_code == 1u8 && never.contains("SETTLE_CAPPED") && never.contains("waiting_for(text=4 jobs running)")),
+        ("spinner still blocks", stuck_code == 1u8 && stuck.contains("STUCK_LOADING")), ("bad selector", bad_code == 1u8 && bad.contains("invalid_args")),
+        ("steps after a rule", steps_code == 0u8 && steps.contains("\"status\":\"pass\"")), ("misplaced rule", lost_code == 2u8),
+        ("mcp ready", !m_err && m_out.contains("\"ready\":true")),
+    ], "quiet=${quiet_ms}ms ${steps} ${plain} ${never}")
+}
+
+fn check_42_v160_readiness() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    with_v160_lab("app_readiness_rules_on_a_polling_page", "", 42u64)
+}
+
+fn v160_click_part(lab: V160Lab) -> (bool, str) needs { std.sys.Process, std.sys.Clock } {
+    let w = lab.w.clone()
+    let _ = w2c_cli(w, ["open", "${w.base_url}/poll", "--session", "t", "--wait-text", "3 jobs running"])
+    let (_, raw) = w2c_cli(w, ["map", "--session", "t", "--ignore-polling"])
+    let map = match try { std.json.decode<MapReport>(raw)? } { .Ok(m) => m.compact_text.clone(), .Err(_) => "" }
+    let spa = "${w.base_url}/spa"
+    let got: Vec<(str, u64)> = Vec.new()
+    for sel in ["#slow", "#btn", "#old", "#noop", "#tab"] {
+        let _ = w2c_cli(w, ["open", spa.clone(), "--session", "s", "--settle-ms", "500"])
+        let t = std.time.Timer.start()
+        let (_, out) = w2c_cli(w, ["click", sel.clone(), "--session", "s"])
+        got.push((out, t.elapsed_ms()))
+    }
+    v160_verdict([
+        ("heading", map.contains("heading \"Queue details\"")), ("code", map.contains("code \"JOB-4711\"")), ("status text", map.contains("3 jobs running")),
+        ("ref label not repeated", !map.contains("label \"Filter jobs\"")), ("hidden text stays out", !map.contains("hidden-note") && !map.contains("hunter2")),
+        ("secret text redacted", !map.contains("abcdef1234567890")),
+        ("route change after an API call", got[0].0.contains("/orders\"") && got[0].0.contains("\"navigated\":true")),
+        ("delayed route change", got[1].0.contains("/users\"") && got[1].0.contains("\"navigated\":true")),
+        ("redirect", got[2].0.contains("/new\"") && got[2].0.contains("\"navigated\":true")),
+        ("plain button", got[3].0.contains("/spa\"") && got[3].0.contains("\"navigated\":false") && got[3].1 < 1500u64),
+        ("new tab link", got[4].0.contains("/spa\"") && got[4].0.contains("\"navigated\":false")),
+    ], "${map} ${got[0].0} ${got[1].0} ${got[2].0} ${got[3].0} ${got[3].1}ms ${got[4].0}")
+}
+
+fn check_43_v160_visible_text_and_click() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    with_v160_lab("map_visible_text_and_navigation_aware_click", "", 43u64)
+}
+
+fn v160_net_count(w: W2cEnv, flags: Vec<str>) -> u64 needs { std.sys.Process } {
+    let args: Vec<str> = ["network", "--session", "n"]
+    for f in flags { args.push(f.clone()) }
+    let (_, out) = w2c_cli(w, args)
+    match try { std.json.decode<Vec<NetworkEntry>>(out)? } { .Ok(v) => v.len(), .Err(_) => 999u64 }
+}
+
+fn v160_network_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let w = lab.w.clone()
+    let _ = w2c_cli(w, ["open", "${w.base_url}/calls", "--session", "n"])
+    let api = v160_net_count(w, ["--route", "/api/*"])
+    let missing = v160_net_count(w, ["--status", "404"])
+    let failed = v160_net_count(w, ["--status", "4xx,5xx", "--method", "post"])
+    let asset = v160_net_count(w, ["--route", "pic.svg"])
+    let none = v160_net_count(w, ["--route", "/nowhere"])
+    std.time.sleep(std.time.millis(1200i64))
+    let _ = w2c_cli(w, ["eval", "fetch('/api/late').then(r => r.status)", "--session", "n"])
+    let recent = v160_net_count(w, ["--route", "/api/*", "--since-ms", "1000"])
+    let older = v160_net_count(w, ["--route", "/api/*", "--until-ms", "1000"])
+    let (bad_code, bad) = w2c_cli(w, ["network", "--session", "n", "--status", "teapot"])
+    let (misuse_code, _) = w2c_cli(w, ["console", "--session", "n", "--route", "/api"])
+    let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_network", "{\"session_id\":\"n\",\"route\":\"/api/\",\"status\":\"failed\"}")
+    let m_count = match try { std.json.decode<Vec<NetworkEntry>>(m_out)? } { .Ok(v) => v.len(), .Err(_) => 999u64 }
+    v160_verdict([
+        ("route", api == 3u64), ("status code", missing == 1u64), ("class and method", failed == 1u64), ("named asset is shown", asset == 1u64), ("no match", none == 0u64),
+        ("since", recent == 1u64), ("until", older == 3u64), ("bad status", bad_code == 1u8 && bad.contains("invalid status filter")),
+        ("wrong command", misuse_code == 2u8), ("mcp", !m_err && m_count == 2u64),
+    ], "api=${api} missing=${missing} failed=${failed} asset=${asset} none=${none} recent=${recent} older=${older} mcp=${m_count} misuse=${misuse_code} ${bad}")
+}
+
+fn check_44_v160_network_filters() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    with_v160_lab("network_filters_route_status_method_time", "", 44u64)
+}
+
+fn v160_race_file(lab: V160Lab, mode: str, second_route: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(lab.dir, "race-${mode}.json")
+    // A call that the page aborts never completes, so it does not count
+    let calls = if mode == "abort" { 1u64 } else { 2u64 }
+    let spec = "{\"name\":\"${mode}\",\"url\":\"${lab.w.base_url}/race/${mode}\",\"hold\":[{\"id\":\"a\",\"route\":\"/api/tenant/a\"},{\"id\":\"b\",\"route\":\"${second_route}\"}],\"steps\":[{\"action\":\"click\",\"selector\":\"#a\"},{\"action\":\"click\",\"selector\":\"#b\"}],\"watch\":\"#out\",\"assert\":[{\"text\":\"Tenant b\"},{\"api\":\"/api/tenant/\",\"count\":${calls}},{\"no_console_errors\":true}]}"
+    // A missing file makes the scenario command fail, and the check with it
+    if (try { std.sys.write_text(path, spec)? }).is_err() { std.path.join(lab.dir, "not-written.json") } else { path }
+}
+
+fn v160_race_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let w = lab.w.clone()
+    let (bad_code, bad) = w2c_cli(w, ["scenario", v160_race_file(lab, "plain", "/api/tenant/b")])
+    let (good_code, good) = w2c_cli(w, ["scenario", v160_race_file(lab, "guard", "/api/tenant/b")])
+    let (abort_code, abort) = w2c_cli(w, ["scenario", v160_race_file(lab, "abort", "/api/tenant/b")])
+    let (one_code, one) = w2c_cli(w, ["scenario", v160_race_file(lab, "plain", "/api/tenant/b"), "--order", "a,b"])
+    let (miss_code, miss) = w2c_cli(w, ["scenario", v160_race_file(lab, "typo", "/api/tenant/zz"), "--order", "a,b", "--timeout-ms", "700"])
+    let (order_code, order) = w2c_cli(w, ["scenario", v160_race_file(lab, "guard", "/api/tenant/b"), "--order", "a,c"])
+    // A session lends its cookies, and its own tab stays where it is
+    let _ = w2c_cli(w, ["open", "${w.base_url}/spa", "--session", "kim"])
+    let _ = w2c_cli(w, ["eval", "document.cookie = 'who=kim; path=/'; 1", "--session", "kim"])
+    let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_scenario", "{\"session_id\":\"kim\",\"scenario\":{\"url\":\"${w.base_url}/race/guard\",\"assert\":[{\"text\":\"who=kim\"}]}}")
+    let (_, home) = w2c_cli(w, ["eval", "location.pathname", "--session", "kim"])
+    let redirect_spec = "{\"scenario\":{\"url\":\"${w.base_url}/spa\",\"steps\":[{\"action\":\"click\",\"selector\":\"#old\"}],\"assert\":[{\"url_contains\":\"/new\"}]}}"
+    let (redirect, _) = w2c_mcp_call(w.state_dir, "bview_scenario", redirect_spec)
+    v160_verdict([
+        ("race found", bad_code == 1u8 && bad.contains("\"status\":\"diverged\"") && bad.contains("\"rerun\":\"--order b,a\"") && bad.contains("\"completion_order\":[\"b\",\"a\"]")),
+        ("both held together", bad.contains("/api/tenant/a\",\"status\":200},{\"id\":\"b\"")),
+        ("guarded page passes", good_code == 0u8 && good.contains("\"diverged\":false")), ("aborting page passes", abort_code == 0u8 && abort.contains("\"canceled\":[\"a\"]")),
+        ("one lucky order passes", one_code == 0u8 && one.contains("\"status\":\"pass\"")),
+        ("a missed hold is no pass", miss_code == 1u8 && miss.contains("race_not_exercised") && miss.contains("never held: b")),
+        ("bad order", order_code == 2u8 && order.contains("invalid_scenario")), ("session cookies", !m_err && m_out.contains("\"status\":\"pass\"")),
+        ("session tab untouched", home.contains("/spa")), ("redirects", redirect.contains("\"status\":302") && redirect.contains("\"status\":\"pass\"")),
+    ], "${bad_code}/${good_code}/${abort_code}/${one_code}/${miss_code}/${order_code} ${abort} || ${bad} || ${m_out} || ${redirect}")
+}
+
+fn check_45_v160_race_scenarios() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    with_v160_lab("scenario_finds_response_order_races", "", 45u64)
+}
+
+fn v160_card_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    let w = lab.w.clone()
+    let card = std.path.join(lab.dir, "card.md")
+    let url = "${w.base_url}/calls?token=qwertyuiop123456&tab=2"
+    let (code, out) = w2c_cli(w, ["report", url.clone(), "--out", card.clone()])
+    let md_text: Option<str> = try { std.sys.Fs.read_text(card)? }
+    let md = md_text ?? ""
+    let png_path = std.path.join(lab.dir, "card.png")
+    let png_bytes: Option<Vec<u8>> = try { std.sys.Fs.read(png_path)? }
+    let png = png_bytes ?? Vec.new()
+    let _ = w2c_cli(w, ["open", url.clone(), "--session", "r"])
+    let (_, only) = w2c_cli(w, ["report", "--session", "r", "--status", "5xx", "--out", card.clone()])
+    let (_, auto) = w2c_cli(w, ["report", "--session", "r"])
+    let auto_path = json_get_str_field(auto, "path") ?? ""
+    let had = auto_path.starts_with(w.runs_dir) && fs_exists_ok(auto_path)
+    let _ = w2c_cli(w, ["clean", "--older-than-hours", "0"])
+    let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_report", "{\"url\":${json_quote(url)},\"route\":\"/api/missing\",\"out\":${json_quote(card)}}")
+    v160_verdict([
+        ("written", code == 0u8 && out.contains("\"ok\":true")), ("screenshot", png.len() > 1000u64 && png[1] == 80u8 && md.contains("![Screenshot](card.png)")),
+        ("private files", mode_bits(card, .File) == .Some(0o600u32) && mode_bits(png_path, .File) == .Some(0o600u32)),
+        ("heading can not break the table", md.contains("`Orders \\| <b>x</b> 'y'`")), ("console", md.contains("Console errors (") && md.contains("save failed")),
+        ("calls", md.contains("| 404 |") && md.contains("| 500 |") && md.contains("/api/ok")),
+        ("no secrets", !md.contains("qwertyuiop") && !md.contains("abcdef1234567890") && !md.contains("kim@example.com") && !out.contains("kim@example.com")),
+        ("status filter", only.contains("\"calls_shown\":1,") && only.contains("/api/boom") && !only.contains("/api/missing")),
+        ("default folder and clean", had && !fs_exists_ok(auto_path)), ("mcp", !m_err && m_out.contains("\"calls_total\":1,")),
+    ], "${md} ${only}")
+}
+
+fn check_46_v160_evidence_card() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
+    with_v160_lab("redacted_markdown_evidence_card", "", 46u64)
+}

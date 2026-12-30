@@ -3,17 +3,17 @@ Lock {
     LockedDep {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
-      version: "0.1.0"
-      commit: "bd21c96f58007b7b8d8dda26775241bd849f531b"
-      hash: "blake3:d48adef95198c10bfe761948d36d2b4eb18a66d29fb807f44e765f7ff6803c01"
+      version: "0.2.0"
+      commit: "839f35092bdcdc82355c5e0a6dfef49075e0d879"
+      hash: "blake3:9d464c81b2f71f41425df3921042b5918ec428874eb86a61149217fcec29339a"
       caps: [.Fs]
     }
     LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
-      version: "0.1.0"
-      commit: "eadbecc12be38da4d1345de07addf2e2ac8194b0"
-      hash: "blake3:5df061bf00a73b18fa103480f5fa588d71dc8ff92755dec900181ebfd92446e6"
+      version: "0.2.0"
+      commit: "ad4e056526c23d89d77528fbc64b3ecd3861dc85"
+      hash: "blake3:9022d96ada220e4405ae14e95d9109ef26a84186173f3b484b9279ee3513284c"
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
     }
@@ -21,19 +21,31 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.awslc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:98b8932e6a95c2ff68dc594a4225324963a6cd4fb8377d0703b2c62691bff8a5"
+      path: "pkg/tls/awslc"
+      deps: ["tls"]
+      caps: [.Fs, .Random]
+      allow_ffi: true
     }
     LockedDep {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
