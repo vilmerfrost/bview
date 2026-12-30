@@ -1,7 +1,21 @@
 # bview Status
 
-**Current Version:** `1.6.0` (Blood `0.0.28`)
-**Scope Completed:** Slice 1 + Slice 2 + Slice 3 + Slice 4 + Slice 4.1 + Slice 5 + Slice 5.1 + Slice 5.2 + Slice 5.3 + Slice 5.4 (Sharp WebP Embedded Screenshots, Working 150–300% Zoom, Below-Fold `Untagged` + Zero Category-Tag FP, Redirect Card Matching & `::before` Contrast) + Wave 2C (Recovery Hints & Visual Baselines) + parallel sessions, strict JSON and native file uploads (40 Chrome checks)
+**Current Version:** `1.8.0` (Blood `0.0.28`, `bsafe 0.4.0`, `btelemetry 0.4.0`)
+**Scope Completed:** Slices 1–5.4 + Wave 2C + v1.6.0 Live QA + v1.7.0 Candidate-vs-Control PR QA & Session Owners + v1.8.0 Shared-Cookie Sessions, Endpoint Timings, Export Sanitizer & Offline MCP Comparison (`55/55` Chrome & offline torture checks)
+
+### 1.8.0
+
+- Explicit, opt-in shared-cookie sessions (`--cookie-jar`, `--share-session`, `--persist-jar`) with `bsafe.fence` path/symlink/`0600`/owner validation, RFC 6265 domain/path scoping, zero raw cookie leakage in JSON/logs, and ephemeral jar teardown.
+- Approved repeated endpoint timings (`bview timing` / `bview bench-endpoint`) with loopback-only default host allowlist (`--allow-host`), warmups + timed runs (`min`/`p50`/`p95`/`max`/`mean` ms, status counts, connect/browser vs app split), scoped `--cookie-jar`, and `bsafe.handle.HandleEnvelope` (`--handle`).
+- Offline `< 30 ms` `bview export-sanitize` for HAR/JSON browser exports stripping headers, cookies, JWTs, query secrets, session IDs, and personal home paths via `bsafe.redact` + `bsafe.handle.audit_export_envelope`.
+- Offline `< 30 ms` `bview mcp-compare` with automatic JSON-RPC `result.content[0].text` unwrapping, volatile + repeatable `--ignore-field` filtering, added/removed/changed + new/fixed error reporting, and exit `2` on malformed/truncated JSON.
+- Torture checks `#53–#55` (`55/55` total) with `bsafe 0.4.0` and `btelemetry 0.4.0`.
+
+### 1.7.0
+
+- Candidate-vs-control PR comparison (`--control-url`, `--control-file`, `bview compare`) with 1-to-1 multiset matching, distinct ID preservation, origin-independent exception matching, and `new`/`pre_existing`/`fixed` tagging.
+- Role-scoped assertions (`--assert-role`, `--assert-selector`, `--scope`) with WAI-ARIA `aria-labelledby` > `aria-label` precedence and `aria-hidden="true"` exclusion, DOMRect `clipping` bounds/axis, noise classification buckets, split startup/navigation/app-ready timings, and `--session-owner` reuse + selective `doctor --cleanup --session-owner`.
+- Torture checks `#47–#52`.
 
 ### 1.6.0
 
@@ -126,7 +140,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `blood test`: PASS (`48/48` unit tests passing)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test`: PASS (`55/55` unit tests passing)
 - `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
-- `./bview torture-check --all` runs 46 real headless Chrome checks.
+- `./bview torture-check --all` runs `55/55` real headless Chrome + offline checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

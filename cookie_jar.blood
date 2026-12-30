@@ -1,0 +1,577 @@
+namespace bview
+
+// F79: Explicit, opt-in shared-cookie sessions (`--cookie-jar`, `--share-session`, `--persist-jar`)
+// - Strictly opt-in: unrelated sessions NEVER share cookies implicitly.
+// - Strict path/symlink/permission/owner validation via `bsafe.fence` + `O_NOFOLLOW` + `0600`.
+// - Scoped domain/path matching (RFC 6265) for CDP `Network.setCookies` / `Network.getCookies` and HTTP `Cookie` / `Set-Cookie`.
+// - Receipts expose ONLY `cookie_count` and `domains` — NEVER raw cookie values or `Set-Cookie` headers!
+// - Ephemeral session jars are removed on teardown unless `--persist-jar` is explicitly set.
+
+@derive(std.Json, std.Eq)
+pub struct StoredCookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str = "/",
+    pub secure: bool = false,
+    pub http_only: bool = false,
+    @std.Json(omit_empty)
+    pub same_site: str = "",
+    pub expires: f64 = -1.0,
+}
+
+@derive(std.Json)
+pub struct CookieJarFile {
+    pub version: u64 = 1u64,
+    pub owner: str = "",
+    pub share_session: str = "",
+    pub persist: bool = false,
+    pub updated_ms: u64 = 0u64,
+    pub cookies: Vec<StoredCookie> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct CookieJarReceipt {
+    pub active: bool = true,
+    pub cookie_count: u64 = 0u64,
+    pub imported_count: u64 = 0u64,
+    pub exported_count: u64 = 0u64,
+    pub domains: Vec<str> = [],
+    pub persisted: bool = false,
+    @std.Json(omit_empty)
+    pub share_session: str = "",
+    @std.Json(omit_empty)
+    pub owner: str = "",
+}
+
+@derive(std.Json)
+priv struct CdpCookieWire {
+    pub name: str = "",
+    pub value: str = "",
+    pub domain: str = "",
+    pub path: str = "/",
+    pub secure: bool = false,
+    pub httpOnly: bool = false,
+    pub sameSite: str = "",
+    pub expires: f64 = -1.0,
+}
+
+@derive(std.Json)
+priv struct CdpCookiesResp {
+    pub cookies: Vec<CdpCookieWire> = [],
+}
+
+pub fn validate_share_session_name(raw: str) -> str fails { BviewError } {
+    let name = raw.trim()
+    if name.is_empty() || name.len() > 64u64 {
+        fail berr("invalid_share_session", "--share-session name must be 1..64 ASCII characters")
+    }
+    if name.starts_with(".") || name.contains("..") {
+        fail berr("invalid_share_session", "--share-session name cannot start with '.' or contain '..'")
+    }
+    for b in std.bytes.of_str(name) {
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail berr("invalid_share_session", "--share-session name may only contain letters, digits, '.', '_' and '-'")
+        }
+    }
+    if !bsafe.fence.check_path(.default(), name).is_allowed() {
+        fail berr("cookie_jar_denied", "--share-session name blocked by secret-file fence")
+    }
+    name
+}
+
+pub fn validate_cookie_jar_path(raw_path: str) -> str needs { std.sys.Fs } fails { BviewError } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() {
+        fail berr("invalid_cookie_jar", "--cookie-jar path must be non-empty")
+    }
+    for b in std.bytes.of_str(trimmed) {
+        if b == 0u8 {
+            fail berr("invalid_cookie_jar", "--cookie-jar path contains NUL byte")
+        }
+    }
+    if !bsafe.fence.check_path(.default(), trimmed).is_allowed() {
+        fail berr("cookie_jar_denied", "cookie jar path blocked by secret-file fence")
+    }
+    let abs = absolute_path(trimmed)
+    if !bsafe.fence.check_path(.default(), abs).is_allowed() {
+        fail berr("cookie_jar_denied", "cookie jar path blocked by secret-file fence")
+    }
+    // Check parent directory resolution against symlink escape into fenced paths.
+    if try { std.path.parent(abs)? } is .Ok(parent) && !parent.is_empty() && fs_exists_ok(parent) {
+        let resolved_parent = try { std.sys.Fs.resolve(parent)? } catch {
+            _ => fail berr("invalid_cookie_jar", "cannot resolve cookie jar parent directory")
+        }
+        let fname = std.path.file_name(abs) ?? ""
+        if fname.is_empty() {
+            fail berr("invalid_cookie_jar", "cookie jar path must name a file")
+        }
+        let joined = std.path.join(resolved_parent, fname)
+        if !bsafe.fence.check_path(.default(), joined).is_allowed() {
+            fail berr("cookie_jar_denied", "resolved cookie jar path blocked by secret-file fence")
+        }
+        abs = joined
+    }
+    // If the jar already exists, refuse symlinks, non-regular files, and loose permissions (>0600).
+    if fs_exists_ok(abs) {
+        let fd = try { std.sys.Fs.open(abs, .ReadNonBlockNoFollow)? } catch {
+            _ => fail berr("cookie_jar_denied", "cookie jar must be a readable regular file (symlinks refused)")
+        }
+        let meta = try { std.sys.Fs.stat_fd(fd)? }
+        std.sys.Fs.close_quiet(move fd)
+        let .Ok(info) = meta else {
+            fail berr("invalid_cookie_jar", "cannot stat cookie jar file")
+        }
+        if !(info.kind is .File) {
+            fail berr("cookie_jar_denied", "cookie jar path must be a regular file")
+        }
+        if info.mode != 0u16 && (info.mode & 0o077u16) != 0u16 {
+            fail berr("cookie_jar_unsafe_perms", "cookie jar permissions must be 0600 (owner-only)")
+        }
+        let resolved = try { std.sys.Fs.resolve(abs)? } catch {
+            _ => fail berr("invalid_cookie_jar", "cannot resolve cookie jar path")
+        }
+        if !bsafe.fence.check_path(.default(), resolved).is_allowed() {
+            fail berr("cookie_jar_denied", "resolved cookie jar path blocked by secret-file fence")
+        }
+        return resolved
+    }
+    abs
+}
+
+pub fn resolve_cookie_jar_target(
+    cookie_jar: str,
+    share_session: str,
+    state_dir: str,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { BviewError } {
+    let cj = cookie_jar.trim()
+    let ss = share_session.trim()
+    if !cj.is_empty() && !ss.is_empty() {
+        fail berr("invalid_args", "cannot combine --cookie-jar and --share-session")
+    }
+    if !ss.is_empty() {
+        let safe = validate_share_session_name(ss)?
+        let dir = std.path.join(state_dir, "shared-jars")
+        ensure_dir_0700(dir)
+        let path = std.path.join(dir, "${safe}.jar.json")
+        let valid = validate_cookie_jar_path(path)?
+        return .Some((valid, safe))
+    }
+    if !cj.is_empty() {
+        let valid = validate_cookie_jar_path(cj)?
+        return .Some((valid, ""))
+    }
+    .None
+}
+
+fn is_ip_host(host: str) -> bool {
+    if host.contains(":") { return true }
+    if (try { std.sys.Ipv4Addr.parse(host)? }).is_ok() { return true }
+    false
+}
+
+fn normalize_host_for_cookie(host: str) -> str {
+    let h = ascii_lower(host.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() > 2u64 {
+        str_slice_copy(h, 1u64, h.len() - 1u64)
+    } else {
+        h
+    }
+}
+
+pub fn cookie_matches_url(c: StoredCookie, url: ParsedHttpUrl) -> bool {
+    if c.name.trim().is_empty() {
+        return false
+    }
+    if c.secure && url.scheme != "https" {
+        return false
+    }
+    let req_host = normalize_host_for_cookie(url.host)
+    let raw_dom = ascii_lower(c.domain.trim())
+    if raw_dom.is_empty() {
+        return false
+    }
+    let dom_ok = if raw_dom.starts_with(".") {
+        let bare = str_slice_copy(raw_dom, 1u64, raw_dom.len())
+        req_host == bare || (!is_ip_host(req_host) && req_host.ends_with(raw_dom))
+    } else {
+        req_host == raw_dom
+    }
+    if !dom_ok {
+        return false
+    }
+    let req_path = url_path_only(url.path)
+    let cp = if c.path.trim().is_empty() { "/" } else { c.path.trim() }
+    if cp == "/" || req_path == cp {
+        return true
+    }
+    if req_path.starts_with(cp) {
+        if cp.ends_with("/") {
+            return true
+        }
+        if req_path.len() > cp.len() && req_path.byte(cp.len()) == 47u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn load_cookie_jar(path: str, req_owner: str) -> CookieJarFile needs { std.sys.Fs } fails { BviewError } {
+    let valid = validate_cookie_jar_path(path)?
+    let want_owner = req_owner.trim()
+    if !fs_exists_ok(valid) {
+        return CookieJarFile { owner: want_owner }
+    }
+    let raw = try { std.sys.Fs.read_text(valid)? } catch {
+        _ => fail berr("cookie_jar_read", "failed to read cookie jar file")
+    }
+    let jar = try { std.json.decode<CookieJarFile>(raw)? } catch {
+        _ => fail berr("cookie_jar_malformed", "cookie jar file is not valid JSON")
+    }
+    if !jar.owner.is_empty() && jar.owner != want_owner {
+        fail berr("cookie_jar_owner_mismatch", "cookie jar is owned by '${jar.owner}', refusing access for '${if want_owner.is_empty() { "(unowned)" } else { want_owner }}'")
+    }
+    if jar.owner.is_empty() && !want_owner.is_empty() {
+        jar.owner = want_owner
+    }
+    jar
+}
+
+fn ephemeral_jar_index_path(state_dir: str) -> str {
+    std.path.join(state_dir, "ephemeral-jars.txt")
+}
+
+fn record_ephemeral_jar_path(state_dir: str, jar_path: str) needs { std.sys.Fs } {
+    if state_dir.trim().is_empty() || jar_path.trim().is_empty() {
+        return
+    }
+    ensure_dir_0700(state_dir)
+    let idx = ephemeral_jar_index_path(state_dir)
+    let lines: Vec<str> = Vec.new()
+    if fs_exists_ok(idx) {
+        let txt_opt: Option<str> = try { std.sys.Fs.read_text(idx)? }
+        if txt_opt is .Some(txt) {
+            for l in txt.lines() {
+                let t = l.trim()
+                if !t.is_empty() && !lines.contains(t) {
+                    lines.push(t)
+                }
+            }
+        }
+    }
+    if !lines.contains(jar_path) {
+        lines.push(jar_path.clone())
+    }
+    let body = "${std.text.join(lines, "\n")}\n"
+    if (try { std.sys.write_text(idx, body)? }).is_ok() {
+        set_file_0600_quiet(idx)
+    }
+}
+
+pub fn save_cookie_jar(
+    path: str,
+    mut jar: CookieJarFile,
+    persist_flag: bool,
+    share_session: str,
+    state_dir: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { BviewError } {
+    let valid = validate_cookie_jar_path(path)?
+    if persist_flag {
+        jar.persist = true
+    }
+    if !share_session.trim().is_empty() {
+        jar.share_session = share_session.trim()
+    }
+    jar.updated_ms = wall_now_ms()
+    ensure_parent_dir(valid)?
+    let encoded = std.json.encode(jar)
+    try { std.sys.write_text(valid, encoded)? } catch {
+        _ => fail berr("cookie_jar_write", "failed to write cookie jar file")
+    }
+    set_file_0600_quiet(valid)
+    if !jar.persist {
+        record_ephemeral_jar_path(state_dir, valid)
+    }
+}
+
+pub fn teardown_cookie_jar_if_ephemeral(path: str) needs { std.sys.Fs } {
+    let p = path.trim()
+    if p.is_empty() || !fs_exists_ok(p) {
+        return
+    }
+    let raw_opt: Option<str> = try { std.sys.Fs.read_text(p)? }
+    if raw_opt is .Some(raw) {
+        if try { std.json.decode<CookieJarFile>(raw)? } is .Ok(jar) {
+            if jar.persist {
+                return
+            }
+        }
+    }
+    match try { std.sys.write_text(p, "")? } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    fs_remove_quiet(p)
+}
+
+pub fn cleanup_ephemeral_cookie_jars(state_dir: str) needs { std.sys.Fs } {
+    if state_dir.trim().is_empty() {
+        return
+    }
+    let shared_dir = std.path.join(state_dir, "shared-jars")
+    if fs_exists_ok(shared_dir) {
+        if try { std.sys.Fs.list(shared_dir)? } is .Ok(entries) {
+            for ent in entries {
+                if ent.kind == std.sys.FileKind.File && ent.name.ends_with(".jar.json") {
+                    teardown_cookie_jar_if_ephemeral(std.path.join(shared_dir, ent.name))
+                }
+            }
+        }
+    }
+    let idx = ephemeral_jar_index_path(state_dir)
+    if fs_exists_ok(idx) {
+        let txt_opt: Option<str> = try { std.sys.Fs.read_text(idx)? }
+        if txt_opt is .Some(txt) {
+            for l in txt.lines() {
+                teardown_cookie_jar_if_ephemeral(l)
+            }
+        }
+        fs_remove_quiet(idx)
+    }
+}
+
+pub fn merge_cookie_into_jar(mut jar: CookieJarFile, move cookie: StoredCookie) {
+    let key_name = cookie.name.clone()
+    let key_dom = ascii_lower(cookie.domain.trim())
+    let key_path = if cookie.path.trim().is_empty() { "/" } else { cookie.path.trim() }
+    let i: u64 = 0u64
+    while i < jar.cookies.len() {
+        let cur = jar.cookies[i]
+        if cur.name == key_name && ascii_lower(cur.domain.trim()) == key_dom && cur.path == key_path {
+            jar.cookies[i] = move cookie
+            return
+        }
+        i = i + 1u64
+    }
+    jar.cookies.push(move cookie)
+}
+
+pub fn cookie_jar_receipt(jar: CookieJarFile, imported: u64, exported: u64) -> CookieJarReceipt {
+    let domains: Vec<str> = Vec.new()
+    for c in jar.cookies {
+        let d = ascii_lower(c.domain.trim())
+        if !d.is_empty() && !domains.contains(d) {
+            domains.push(d)
+        }
+    }
+    domains.sort()
+    CookieJarReceipt {
+        active: true,
+        cookie_count: jar.cookies.len(),
+        imported_count: imported,
+        exported_count: exported,
+        domains,
+        persisted: jar.persist,
+        share_session: jar.share_session.clone(),
+        owner: jar.owner.clone(),
+    }
+}
+
+pub fn cookie_jar_header_for_url(jar: CookieJarFile, url: ParsedHttpUrl) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for c in jar.cookies {
+        if cookie_matches_url(c, url) {
+            if !first {
+                out.push_str("; ")
+            }
+            first = false
+            out.push_str(c.name)
+            out.push_byte('=')
+            out.push_str(c.value)
+        }
+    }
+    out
+}
+
+pub fn parse_set_cookie_header(header_val: str, default_domain: str, default_path: str) -> Option<StoredCookie> {
+    let parts = header_val.split(";")
+    if parts.is_empty() {
+        return .None
+    }
+    let first = parts[0].trim()
+    let eq = match try { first.find("=")? } {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let name = str_slice_copy(first, 0u64, eq).trim()
+    let value = str_slice_copy(first, eq + 1u64, first.len()).trim()
+    if name.is_empty() {
+        return .None
+    }
+    let c = StoredCookie {
+        name,
+        value,
+        domain: normalize_host_for_cookie(default_domain),
+        path: if default_path.trim().is_empty() { "/" } else { default_path.trim() },
+    }
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let attr = parts[i].trim()
+        let low = ascii_lower(attr)
+        if low == "secure" {
+            c.secure = true
+        } else if low == "httponly" {
+            c.http_only = true
+        } else if try { attr.find("=")? } is .Ok(aeq) {
+            let ak = ascii_lower(str_slice_copy(attr, 0u64, aeq).trim())
+            let av = str_slice_copy(attr, aeq + 1u64, attr.len()).trim()
+            if ak == "domain" && !av.is_empty() {
+                c.domain = ascii_lower(av)
+            } else if ak == "path" && !av.is_empty() {
+                c.path = av
+            } else if ak == "samesite" && !av.is_empty() {
+                c.same_site = av
+            }
+        }
+        i = i + 1u64
+    }
+    .Some(c)
+}
+
+pub fn cookie_jar_import_cdp(
+    mut client: CdpClient,
+    cdp_sid: str,
+    target_url: str,
+    jar: CookieJarFile,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if jar.cookies.is_empty() || target_url.trim().is_empty() {
+        return 0u64
+    }
+    let parsed = parse_http_url(target_url)?
+    let matched: Vec<StoredCookie> = Vec.new()
+    for c in jar.cookies {
+        if cookie_matches_url(c, parsed) {
+            matched.push(c.clone())
+        }
+    }
+    if matched.is_empty() {
+        return 0u64
+    }
+    let payload = std.bytes.Bytes.with_capacity(256u64)
+    defer zeroize_bytes(mut payload)
+    payload.push_str("{\"cookies\":[")
+    let i: u64 = 0u64
+    while i < matched.len() {
+        if i > 0u64 { payload.push_byte(',') }
+        let c = matched[i]
+        payload.push_str("{\"name\":")
+        std.json.push_str(mut payload, c.name)
+        payload.push_str(",\"value\":")
+        std.json.push_str(mut payload, c.value)
+        payload.push_str(",\"domain\":")
+        std.json.push_str(mut payload, c.domain)
+        payload.push_str(",\"path\":")
+        std.json.push_str(mut payload, if c.path.is_empty() { "/" } else { c.path })
+        payload.push_str(",\"secure\":${c.secure},\"httpOnly\":${c.http_only}")
+        if !c.same_site.is_empty() {
+            payload.push_str(",\"sameSite\":")
+            std.json.push_str(mut payload, c.same_site)
+        }
+        if c.expires > 0.0 {
+            payload.push_str(",\"expires\":${c.expires}")
+        }
+        payload.push_byte('}')
+        i = i + 1u64
+    }
+    payload.push_str("]}")
+    let params = std.text.from_utf8_lossy(payload.view_of())
+    let _ = client.call(cdp_sid, "Network.setCookies", params, 5000u64)?
+    matched.len()
+}
+
+pub fn cookie_jar_export_cdp(
+    mut client: CdpClient,
+    cdp_sid: str,
+    target_url: str,
+    mut jar: CookieJarFile,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    if target_url.trim().is_empty() {
+        return 0u64
+    }
+    let parsed = parse_http_url(target_url)?
+    let params = "{\"urls\":[${json_quote(target_url)}]}"
+    let resp = client.call(cdp_sid, "Network.getCookies", params, 5000u64)?
+    let dec = try { std.json.decode<CdpCookiesResp>(resp)? }
+    let .Ok(wire) = dec else { return 0u64 }
+    let exported: u64 = 0u64
+    for wc in wire.cookies {
+        let sc = StoredCookie {
+            name: wc.name.clone(),
+            value: wc.value.clone(),
+            domain: if wc.domain.is_empty() { normalize_host_for_cookie(parsed.host) } else { wc.domain.clone() },
+            path: if wc.path.is_empty() { "/" } else { wc.path.clone() },
+            secure: wc.secure,
+            http_only: wc.httpOnly,
+            same_site: wc.sameSite.clone(),
+            expires: wc.expires,
+        }
+        if cookie_matches_url(sc, parsed) {
+            merge_cookie_into_jar(mut jar, move sc)
+            exported = exported + 1u64
+        }
+    }
+    exported
+}
+
+test "v180 cookie jar scoping, fence validation, owner checks and zero leakage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bview-jar")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Fence blocks secret paths and bad share-session names
+        assert (try validate_cookie_jar_path(tmp.join(".env")?)) is .Err(e) && e.code == "cookie_jar_denied"
+        assert (try validate_cookie_jar_path(tmp.join("id_rsa")?)) is .Err(e) && e.code == "cookie_jar_denied"
+        assert (try validate_share_session_name("../escape")).is_err()
+        assert (try validate_share_session_name(".env")).is_err()
+        assert validate_share_session_name("auth-flow_1")? == "auth-flow_1"
+
+        // Scoped domain/path matching
+        let url_ok = parse_http_url("http://127.0.0.1:8080/app/profile")?
+        let url_other_path = parse_http_url("http://127.0.0.1:8080/public")?
+        let url_other_host = parse_http_url("http://localhost:8080/app/profile")?
+        let sc = parse_set_cookie_header("sid=super_secret_token_999; Path=/app; HttpOnly", "127.0.0.1", "/")
+        assert sc is .Some(c)
+            && cookie_matches_url(c, url_ok)
+            && !cookie_matches_url(c, url_other_path)
+            && !cookie_matches_url(c, url_other_host)
+
+        // Save 0600, verify owner enforcement, verify receipt leaks 0 raw cookie values
+        let jar_path = tmp.join("session.jar.json")?
+        let jar = CookieJarFile { owner: "agent-alpha" }
+        if sc is .Some(c2) {
+            merge_cookie_into_jar(mut jar, move c2)
+        }
+        save_cookie_jar(jar_path, mut jar, false, "", tmp.path())?
+        let loaded = load_cookie_jar(jar_path, "agent-alpha")?
+        assert loaded.cookies.len() == 1u64
+        assert (try load_cookie_jar(jar_path, "agent-beta")) is .Err(oe) && oe.code == "cookie_jar_owner_mismatch"
+        assert (try load_cookie_jar(jar_path, "")) is .Err(oe2) && oe2.code == "cookie_jar_owner_mismatch"
+
+        let receipt = cookie_jar_receipt(loaded, 1u64, 1u64)
+        let rjson = std.json.encode(receipt)
+        assert receipt.cookie_count == 1u64 && receipt.domains == ["127.0.0.1"]
+        assert !rjson.contains("super_secret_token_999") && !rjson.contains("sid=")
+
+        // Ephemeral jar removed on teardown; persisted jar kept
+        teardown_cookie_jar_if_ephemeral(jar_path)
+        assert !std.sys.Fs.exists(jar_path)?
+
+        let pjar_path = tmp.join("persisted.jar.json")?
+        let pjar = CookieJarFile { owner: "agent-alpha" }
+        save_cookie_jar(pjar_path, mut pjar, true, "", tmp.path())?
+        teardown_cookie_jar_if_ephemeral(pjar_path)
+        assert std.sys.Fs.exists(pjar_path)?
+    }
+}

@@ -38,6 +38,8 @@ pub struct BrowserSession {
     pub ready: ReadyRules = ReadyRules {},
     pub last_click_navigated: bool = false,
     pub owner: str = "",
+    pub cookie_jar_path: str = "",
+    pub persist_jar: bool = false,
 }
 
 pub struct SettleResult {

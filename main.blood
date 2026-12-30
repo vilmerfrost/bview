@@ -2,16 +2,17 @@ namespace bview
 
 // bview CLI Entrypoint
 
-const VERSION: str = "1.7.0"
+const VERSION: str = "1.8.0"
 
 const USAGE: str = r#"Use this instead of Playwright/manual browser checks
   bview check <url>
   bview check http://127.0.0.1:8080/ --a11y --json
   bview compare <control-url|control.json> <candidate-url> --viewports desktop,iphone15 --a11y --json
+  bview timing http://127.0.0.1:8080/api/health --runs 5 --warmup 1 --json
 
-Page checks     check  compare  scenario  discover  audit  audit-status  audit-cancel  role-diff  load
+Page checks     check  compare  scenario  discover  audit  audit-status  audit-cancel  role-diff  load  timing  bench-endpoint
 Browser         open  nav  map  click  fill  upload  type  press  wait  eval
-Evidence        report  console  network  screenshot  diff  watch  ignore
+Evidence        report  console  network  screenshot  diff  watch  ignore  export-sanitize  mcp-compare
 Sessions        login  login-status  auth-clone  sessions  close
 Operations      up  down  status  doctor  clean  torture-check  mcp
 
@@ -39,7 +40,13 @@ const READY_HELP: str = "\n\nA page that polls never goes quiet, so tell bview w
 
 pub fn subcommand_usage(cmd: str) -> str {
     if cmd == "check" {
-        "Usage: bview check (<url> | --session ID) [--session ID] [--session-owner ID] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--control-url URL | --control-file JSON] [--assert-role ROLE[:NAME]] [--assert-selector CSS] [--scope CSS] [--steps JSON] [--a11y] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic headless visual-QA geometry (with DOMRect clipping bounds/axis), a11y, stuck-loading, split timings (browser_startup_ms, navigation_ms, app_ready_ms), noise buckets (status_0_aborted, polling_noise, favicon_missing, console_warning, page_exception), and compact per_viewport counts.\n  --control-url URL       Compare candidate against a live control (base) URL; tags findings new/pre_existing/fixed so PRs are never blamed for pre-existing issues\n  --control-file JSON     Compare candidate against a saved control CheckReport JSON file\n  --assert-role R[:NAME]  Repeatable ARIA/implicit role assertion (e.g. button:Save, navigation, heading:Dashboard)\n  --assert-selector CSS   Repeatable visible selector assertion (respects --scope)\n  --scope CSS             Scope --assert-role and --assert-selector checks inside a container element\n  --session-owner ID      Tag/reuse a session owned by ID without colliding with other parallel agents\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --steps JSON            Pre-check actions array; valid fields per action: click/hover(action,selector,timeout_ms,url), fill(action,selector,value,timeout_ms,url), upload(action,selector|ref,file|files,timeout_ms,url), press/type(action,value,timeout_ms,url; use 'value', not 'key'), wait(action,selector,text,timeout_ms,url)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 5000)\n  --wait-text T           Ready when this text is visible, even if the network never goes quiet (applies before --steps; add a wait step for the page after them)\n  --wait-selector CSS     Ready when this element is visible\n  --wait-api R            Ready when a response from this route has arrived\n  --ignore-polling        Do not wait for GET requests that the page repeats\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit JSON. A failed check exits 1 in either format."
+        "Usage: bview check (<url> | --session ID) [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewport desktop|iphone15|WxH] [--viewports desktop,iphone15] [--control-url URL | --control-file JSON] [--assert-role ROLE[:NAME]] [--assert-selector CSS] [--scope CSS] [--steps JSON] [--a11y] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--timeout-ms N] [--json]\n\nRun deterministic headless visual-QA geometry (with DOMRect clipping bounds/axis), a11y, stuck-loading, split timings (browser_startup_ms, navigation_ms, app_ready_ms), noise buckets (status_0_aborted, polling_noise, favicon_missing, console_warning, page_exception), and compact per_viewport counts.\n  --control-url URL       Compare candidate against a live control (base) URL; tags findings new/pre_existing/fixed so PRs are never blamed for pre-existing issues\n  --control-file JSON     Compare candidate against a saved control CheckReport JSON file\n  --assert-role R[:NAME]  Repeatable ARIA/implicit role assertion (e.g. button:Save, navigation, heading:Dashboard)\n  --assert-selector CSS   Repeatable visible selector assertion (respects --scope)\n  --scope CSS             Scope --assert-role and --assert-selector checks inside a container element\n  --session-owner ID      Tag/reuse a session owned by ID without colliding with other parallel agents\n  --cookie-jar PATH       Explicit opt-in scoped cookie jar (0600, validated via bsafe.fence; never shares implicitly)\n  --share-session NAME    Explicit opt-in named shared cookie jar under state dir (removed on teardown unless --persist-jar)\n  --persist-jar           Keep the shared cookie jar on disk across session teardown\n  --viewports CSV         Comma-separated viewports (works on new URLs AND existing sessions!)\n  --steps JSON            Pre-check actions array; valid fields per action: click/hover(action,selector,timeout_ms,url), fill(action,selector,value,timeout_ms,url), upload(action,selector|ref,file|files,timeout_ms,url), press/type(action,value,timeout_ms,url; use 'value', not 'key'), wait(action,selector,text,timeout_ms,url)\n  --settle-ms N           Max ms to wait for async SPA loads, network idle, fonts, images, and spinners (default 5000)\n  --wait-text T           Ready when this text is visible, even if the network never goes quiet (applies before --steps; add a wait step for the page after them)\n  --wait-selector CSS     Ready when this element is visible\n  --wait-api R            Ready when a response from this route has arrived\n  --ignore-polling        Do not wait for GET requests that the page repeats\n  --warn-ms N             Timing threshold for SLOW_PAGE/SLOW_REQUEST warnings (default 3000)\n  --annotate PATH         Save grouped non-overlapping callout-annotated PNG(s) + clean *-clean.png\n  --full-page             Capture full scrollable document (captureBeyondViewport)\n  --full-bugs             Inline full ungrouped bugs[] array (default writes 0600 raw_bugs_path sidecar)\n  --detect-placeholders   Warn on empty thumbnail/avatar/media placeholder slots (EMPTY_PLACEHOLDER)\n  --clear-errors          Clear stale console/network ring buffers before check\n  --save-baseline DIR     Save (or update) one PNG per page and viewport in DIR\n  --baseline DIR          Compare with DIR; adds visual_diff to the report\n  --diff-only             Return only the compact verdict: 0 images when clean, 1 cropped WebP (<= 60 KB) on regression; exit 1 unless clean\n  --diff-threshold PCT    Tolerated changed pixels in percent (default 0.5, and any dense local change fails)\n  --timeout-ms N          Navigation timeout in ms (default 10000)\n  --json                  Emit JSON. A failed check exits 1 in either format."
+    } else if cmd == "timing" || cmd == "bench-endpoint" {
+        "Usage: bview timing <url> [--runs N] [--warmup K] [--mode http|browser] [--allow-host HOST]... [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--session-owner ID] [--handle] [--timeout-ms N] [--json]\n\nApproved repeated endpoint timing (alias: bench-endpoint). Enforces an explicit host allowlist (defaults to localhost/127.0.0.1/::1; refuses external hosts unless approved with --allow-host HOST).\nRuns K warmups + N timed fetches and reports min, p50, p95, max, mean ms, HTTP status counts, split connect/browser vs app response time, optional scoped --cookie-jar, and a verified bsafe.handle.HandleEnvelope receipt when --handle is passed."
+    } else if cmd == "export-sanitize" {
+        "Usage: bview export-sanitize <input_json_or_har> [-o <output> | --out <output>] [--json]\n\nOffline (<30ms) share-safe sanitizer for browser JSON/HAR exports (0 Chrome spawns). Strips Authorization, Cookie, Set-Cookie, X-Api-Key, X-Auth-*, Bearer/JWT tokens, query-string secrets (?token=, ?api_key=, ?password=), session IDs, and personal local home paths (/Users/..., /home/...) via bsafe.redact + bsafe.handle.audit_export_envelope."
+    } else if cmd == "mcp-compare" {
+        "Usage: bview mcp-compare <baseline.json> <candidate.json> [--ignore-field <path>]... [--json]\n\nOffline (<30ms) structural diff of two saved browser/MCP JSON payloads (0 Chrome spawns). Automatically unwraps JSON-RPC result.content[0].text, ignores volatile fields (timestamp, elapsed_ms, session_id, port + repeatable --ignore-field), and reports added/removed/changed fields plus new vs fixed errors. Exits 0 when equivalent, 1 when regressed, 2 on malformed/truncated JSON."
     } else if cmd == "compare" {
         "Usage: bview compare (<control-url|control.json> <candidate-url> | <candidate-url> --control-url URL | <candidate-url> --control-file JSON) [--viewports desktop,iphone15] [--a11y] [--assert-role ROLE[:NAME]] [--assert-selector CSS] [--scope CSS] [--session-owner ID] [--settle-ms N] [--warn-ms N] [--full-bugs] [--timeout-ms N] [--json]\n\nCandidate-vs-control QA diff (headless Chrome). Compares layout, DOMRect clipping, WCAG a11y, console, and network findings between control (base) and candidate (PR).\nEach finding is tagged new, pre_existing, or fixed; pre-existing control issues never fail the PR verdict (exits 0 when new_count==0, exits 1 on new regressions).\nReports split timings (browser_startup_ms, navigation_ms, app_ready_ms), noise buckets, and compact per_viewport counts."
     } else if cmd == "scenario" {
@@ -63,11 +70,11 @@ pub fn subcommand_usage(cmd: str) -> str {
     } else if cmd == "load" {
         "Usage: bview load <url> [--session ID] [--users N] [--duration-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]\n\nRun pure-Blood HTTP/HTTPS or headless-Chrome virtual-user load test.\n  --session ID         Pull logged-in session cookies strictly in RAM for GET-only load testing\n  --users N            Concurrent virtual users (default 10)\n  --duration-ms N      Test duration in ms (default 2000)\n  --mode http|browser  Pure-Blood HTTP/HTTPS TLS or Chrome contexts (default http)\n  --max-error-pct N    Auto circuit-breaker threshold on 5xx/timeouts/errors (default 15)\n  --ignore-status CSV  Expected HTTP status codes not counted as errors (default 401)\n  --confirm-remote     Required to target non-loopback hosts\n  --timeout-ms N       Per-request timeout in ms (default 3000)\n  --json               Emit machine-readable JSON report"
     } else if cmd == "open" {
-        "Usage: bview open <url> [--session ID] [--session-owner ID] [--viewport desktop|iphone15|WxH] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nOpen a URL in an isolated headless browser session (own cookies, localStorage, viewport; reports browser_startup_ms, navigation_ms, app_ready_ms). Use --session-owner ID to tag and safely reuse sessions across parallel agents.${READY_HELP}"
+        "Usage: bview open <url> [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewport desktop|iphone15|WxH] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nOpen a URL in an isolated headless browser session (own cookies, localStorage, viewport; reports browser_startup_ms, navigation_ms, app_ready_ms). Use --session-owner ID to tag and safely reuse sessions across parallel agents, or --cookie-jar / --share-session to explicitly share scoped cookies.${READY_HELP}"
     } else if cmd == "nav" {
-        "Usage: bview nav <url> [--session ID] [--session-owner ID] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nNavigate an existing session to a URL (enforces --session-owner if set).${READY_HELP}"
+        "Usage: bview nav <url> [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nNavigate an existing session to a URL (enforces --session-owner if set).${READY_HELP}"
     } else if cmd == "map" {
-        "Usage: bview map [<url>] [--session ID] [--session-owner ID] [--viewport desktop|iphone15|WxH] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nExtract an ultra-compact map: interactive elements with integer --ref IDs, then visible text (headings, status lines, codes, labels, short values).${READY_HELP}"
+        "Usage: bview map [<url>] [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewport desktop|iphone15|WxH] [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling] [--settle-ms N] [--timeout-ms N] [--json]\n\nExtract an ultra-compact map: interactive elements with integer --ref IDs, then visible text (headings, status lines, codes, labels, short values).${READY_HELP}"
     } else if cmd == "click" {
         "Usage: bview click (<selector|@eN> | --ref <N>) [--session ID] [--read-only] [--timeout-ms N] [--json]\n\nClick an element by CSS selector or ref from `bview map`. Waits briefly for the navigation or route change that the click starts, then returns url and navigated. Disabled targets fail. A failure returns error_code, current_url, auth_redirected and the top 3 live suggested_refs.\nMCP/JSON fields: selector or ref, session_id, read_only, timeout_ms."
     } else if cmd == "upload" {
@@ -201,6 +208,15 @@ struct ParsedArgs {
     assert_selectors: Vec<str>,
     scope_selector: str,
     session_owner: str,
+    cookie_jar: str,
+    share_session: str,
+    persist_jar: bool,
+    runs_set: bool,
+    warmup: u64,
+    warmup_set: bool,
+    allow_hosts: Vec<str>,
+    emit_handle: bool,
+    ignore_fields: Vec<str>,
 }
 
 fn parse_ms_flag(flag: str, raw: str) -> u64 fails { BviewError } {
@@ -291,6 +307,15 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         assert_selectors: Vec.new(),
         scope_selector: "",
         session_owner: "",
+        cookie_jar: "",
+        share_session: "",
+        persist_jar: false,
+        runs_set: false,
+        warmup: 1u64,
+        warmup_set: false,
+        allow_hosts: Vec.new(),
+        emit_handle: false,
+        ignore_fields: Vec.new(),
     }
     let seen = Set.new<str>()
     let n = raw.len()
@@ -298,7 +323,7 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
     while i < n {
         let flag_index = i
         let a = raw[i]
-        if a.starts_with("--") && a != "--param" && a != "--assert-role" && a != "--assert-selector" && !seen.insert(a.clone()) {
+        if a.starts_with("--") && a != "--param" && a != "--assert-role" && a != "--assert-selector" && a != "--allow-host" && a != "--ignore-field" && !seen.insert(a.clone()) {
             fail berr("repeated_flag", "repeated option $a")
         }
         if a == "-h" || a == "--help" {
@@ -363,6 +388,29 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         } else if a == "--session-owner" && i + 1u64 < n {
             i = i + 1u64
             pa.session_owner = raw[i].clone()
+        } else if a == "--cookie-jar" && i + 1u64 < n {
+            i = i + 1u64
+            pa.cookie_jar = raw[i].clone()
+        } else if a == "--share-session" && i + 1u64 < n {
+            i = i + 1u64
+            pa.share_session = raw[i].clone()
+        } else if a == "--persist-jar" {
+            pa.persist_jar = true
+        } else if a == "--warmup" && i + 1u64 < n {
+            i = i + 1u64
+            let w: u64 = try { std.num.parse_u64(raw[i])? } catch {
+                _ => fail berr("invalid_warmup", "invalid --warmup value: ${raw[i]}")
+            }
+            pa.warmup = w
+            pa.warmup_set = true
+        } else if a == "--allow-host" && i + 1u64 < n {
+            i = i + 1u64
+            pa.allow_hosts.push(raw[i].clone())
+        } else if a == "--handle" {
+            pa.emit_handle = true
+        } else if a == "--ignore-field" && i + 1u64 < n {
+            i = i + 1u64
+            pa.ignore_fields.push(raw[i].clone())
         } else if a == "--control-url" && i + 1u64 < n {
             i = i + 1u64
             pa.control_url = raw[i].clone()
@@ -470,6 +518,7 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
                 _ => fail berr("invalid_runs", "invalid --runs value: ${raw[i]}")
             }
             pa.runs = if rn == 0u64 { 1u64 } else { rn }
+            pa.runs_set = true
         } else if a == "--steps" && i + 1u64 < n {
             i = i + 1u64
             pa.steps_json = raw[i].clone()
@@ -519,7 +568,10 @@ fn parse_cli_args(raw: Vec<str>, default_state: str) -> ParsedArgs fails { Bview
         } else if a == "--ignore-status" && i + 1u64 < n {
             i = i + 1u64
             pa.ignore_status = raw[i].clone()
-        } else if a == "--out" && i + 1u64 < n {
+        } else if (a == "--out" || a == "-o") && i + 1u64 < n {
+            if a == "-o" && !seen.insert("--out") {
+                fail berr("repeated_flag", "repeated option -o / --out")
+            }
             i = i + 1u64
             pa.out_path = raw[i].clone()
         } else if a == "--only" && i + 1u64 < n {
@@ -628,11 +680,26 @@ fn reject_misplaced_flags(pa: ParsedArgs) fails { BviewError } {
         let owner_cmds: Vec<str> = [
             "open", "nav", "map", "check", "compare", "audit", "click", "fill", "upload", "type", "press",
             "wait", "eval", "console", "network", "screenshot", "scenario", "report", "login", "login-status",
-            "sessions", "close", "doctor", "discover", "load",
+            "sessions", "close", "doctor", "discover", "load", "timing", "bench-endpoint",
         ]
         if !owner_cmds.contains(pa.cmd) {
             fail berr("invalid_flag", "--session-owner is not supported on ${pa.cmd}")
         }
+    }
+    if !pa.cookie_jar.is_empty() && !pa.share_session.is_empty() {
+        fail berr("invalid_flag", "cannot combine --cookie-jar and --share-session")
+    }
+    if !pa.cookie_jar.is_empty() || !pa.share_session.is_empty() || pa.persist_jar {
+        let jar_cmds: Vec<str> = ["open", "nav", "map", "check", "compare", "timing", "bench-endpoint"]
+        if !jar_cmds.contains(pa.cmd) {
+            fail berr("invalid_flag", "--cookie-jar, --share-session and --persist-jar work with ${std.text.join(jar_cmds, ", ")}")
+        }
+    }
+    if (pa.warmup_set || !pa.allow_hosts.is_empty() || pa.emit_handle) && pa.cmd != "timing" && pa.cmd != "bench-endpoint" {
+        fail berr("invalid_flag", "--warmup, --allow-host and --handle work with timing / bench-endpoint")
+    }
+    if !pa.ignore_fields.is_empty() && pa.cmd != "mcp-compare" {
+        fail berr("invalid_flag", "--ignore-field works with mcp-compare")
     }
 }
 
@@ -1421,6 +1488,7 @@ fn resolve_request_paths(mut req: DaemonRequest) needs { std.sys.Fs } {
     req.ignore_path = absolute_path(req.ignore_path)
     req.config_path = absolute_path(req.config_path)
     req.control_file = absolute_path(req.control_file)
+    req.cookie_jar = absolute_path(req.cookie_jar)
     if req.annotate_path != "auto" { req.annotate_path = absolute_path(req.annotate_path) }
     let modes: Vec<str> = ["", "auto", "__auto__", "true", "false", "0", "1", "none", "off"]
     if !modes.contains(ascii_lower(req.html_report_path.trim())) {
@@ -1433,6 +1501,9 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
     let req = empty_daemon_request("", cmd)
     req.session_id = pa.session_id.clone()
     req.session_owner = pa.session_owner.clone()
+    req.cookie_jar = pa.cookie_jar.clone()
+    req.share_session = pa.share_session.clone()
+    if pa.persist_jar { req.persist_jar = .Some(true) }
     req.control_url = pa.control_url.clone()
     req.control_file = pa.control_file.clone()
     req.assert_roles = pa.assert_roles.clone()
@@ -1561,6 +1632,97 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
     }
 }
 
+fn cli_timing(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if pa.pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: bview timing <url> [--runs N] [--warmup K] [--allow-host HOST] [--cookie-jar PATH] [--handle] [--json]")
+        return 2u8
+    }
+    let opts = TimingOptions {
+        url: pa.pos[0].clone(),
+        runs: if pa.runs_set { pa.runs } else { 5u64 },
+        warmup: pa.warmup,
+        mode: if pa.mode.is_empty() { "http" } else { pa.mode.clone() },
+        allow_hosts: pa.allow_hosts.clone(),
+        cookie_jar: pa.cookie_jar.clone(),
+        share_session: pa.share_session.clone(),
+        persist_jar: pa.persist_jar,
+        session_owner: pa.session_owner.clone(),
+        timeout_ms: pa.timeout_ms,
+        state_dir: pa.state_dir.clone(),
+        emit_handle: pa.emit_handle,
+    }
+    match try { run_endpoint_timing(opts)? } {
+        .Ok(rep) => {
+            if pa.json_out {
+                out_println(std.json.encode(rep))
+            } else {
+                out_println(format_timing_human(rep))
+            }
+            if rep.ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            if pa.json_out {
+                out_println(format_error_json(e.code, e.message))
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            if e.code == "invalid_runs" || e.code == "invalid_warmup" || e.code == "invalid_mode" || e.code == "invalid_url" { 2u8 } else { 1u8 }
+        },
+    }
+}
+
+fn cli_export_sanitize(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if pa.pos.is_empty() {
+        std.sys.Stdio.eprintln("usage: bview export-sanitize <input_json_or_har> [-o <output>] [--json]")
+        return 2u8
+    }
+    match try { run_export_sanitize_file(pa.pos[0], pa.out_path, pa.json_out)? } {
+        .Ok((sanitized, receipt)) => {
+            if pa.json_out {
+                out_println(std.json.encode(receipt))
+            } else if !pa.out_path.trim().is_empty() {
+                out_println("bview export-sanitize: wrote ${receipt.output_file} (${receipt.bytes_out} B, redacted=${receipt.redacted_fields_count}, ${receipt.elapsed_ms}ms)")
+            } else {
+                out_println(sanitized)
+            }
+            0u8
+        },
+        .Err(e) => {
+            if pa.json_out {
+                out_println(format_error_json(e.code, e.message))
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            if e.code == "malformed_json" || e.code == "invalid_file" { 2u8 } else { 1u8 }
+        },
+    }
+}
+
+fn cli_mcp_compare(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if pa.pos.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bview mcp-compare <baseline.json> <candidate.json> [--ignore-field <path>]... [--json]")
+        return 2u8
+    }
+    match try { run_mcp_compare_files(pa.pos[0], pa.pos[1], pa.ignore_fields)? } {
+        .Ok(rep) => {
+            if pa.json_out {
+                out_println(std.json.encode(rep))
+            } else {
+                out_println(format_mcp_compare_human(rep))
+            }
+            if rep.ok { 0u8 } else { 1u8 }
+        },
+        .Err(e) => {
+            if pa.json_out {
+                out_println(format_error_json(e.code, e.message))
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            }
+            if e.code == "malformed_json" || e.code == "invalid_file" { 2u8 } else { 1u8 }
+        },
+    }
+}
+
 fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     let cmd = pa.cmd
     if pa.help_flag || cmd.is_empty() || cmd == "help" {
@@ -1659,7 +1821,13 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         return if rep.ok { 0u8 } else { 1u8 }
     }
 
-    // Pure-Blood local utilities: `bview clean` and `bview ignore --add` (0 Chrome spawns!)
+    // Pure-Blood offline utilities (0 Chrome spawns!)
+    if cmd == "export-sanitize" {
+        return cli_export_sanitize(pa)
+    }
+    if cmd == "mcp-compare" {
+        return cli_mcp_compare(pa)
+    }
     if cmd == "clean" {
         let rep = run_clean_runs(pa.older_than_hours)
         if pa.json_out {
@@ -1777,6 +1945,9 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
     if cmd == "load" {
         return cli_load(pa)
     }
+    if cmd == "timing" || cmd == "bench-endpoint" {
+        return cli_timing(pa)
+    }
     if cmd == "diff" {
         return cli_diff(pa)
     }
@@ -1821,7 +1992,7 @@ fn telemetry_cmd(cmd: str) -> str {
     if cmd == "__audit_job" { return "audit-job" }
     for known in ["check", "compare", "scenario", "report", "discover", "audit", "audit-status", "audit-cancel", "role-diff", "clean", "ignore",
         "open", "nav", "map", "click", "fill", "upload", "type", "press", "wait", "eval", "console", "network", "screenshot",
-        "diff", "watch", "load", "login", "login-status", "auth-clone", "sessions", "close", "up", "down", "status",
+        "diff", "watch", "load", "timing", "bench-endpoint", "export-sanitize", "mcp-compare", "login", "login-status", "auth-clone", "sessions", "close", "up", "down", "status",
         "doctor", "mcp", "torture-check"] {
         if cmd == known { return known.clone() }
     }
@@ -1962,4 +2133,20 @@ test "check_first_and_strict_flags" {
     assert USAGE.contains("Headless bview QA vs interactive shared browser (D44)")
     assert subcommand_usage("compare").contains("pre_existing")
     assert subcommand_usage("doctor").contains("--session-owner")
+
+    // v1.8.0 flags: timing/bench-endpoint, export-sanitize, mcp-compare, --cookie-jar/--share-session/--persist-jar
+    let pa_t = parse_cli_args([
+        "timing", "http://127.0.0.1:8080/api", "--runs", "5", "--warmup", "1",
+        "--allow-host", "api.example.com", "--handle", "--cookie-jar", "jar.json", "--json",
+    ], ".")?
+    assert pa_t.cmd == "timing" && pa_t.runs == 5u64 && pa_t.warmup == 1u64
+        && pa_t.allow_hosts == ["api.example.com"] && pa_t.emit_handle && pa_t.cookie_jar == "jar.json"
+    let pa_es = parse_cli_args(["export-sanitize", "trace.har", "-o", "clean.har", "--json"], ".")?
+    assert pa_es.cmd == "export-sanitize" && pa_es.pos == ["trace.har"] && pa_es.out_path == "clean.har"
+    let pa_mc = parse_cli_args(["mcp-compare", "a.json", "b.json", "--ignore-field", "meta.id", "--ignore-field", "req_id", "--json"], ".")?
+    assert pa_mc.cmd == "mcp-compare" && pa_mc.ignore_fields.len() == 2u64
+    assert (try parse_cli_args(["open", "http://127.0.0.1/", "--cookie-jar", "a.json", "--share-session", "s1"], ".")).is_err()
+    assert (try parse_cli_args(["check", "http://127.0.0.1/", "--warmup", "2"], ".")).is_err()
+    assert (try parse_cli_args(["check", "http://127.0.0.1/", "--ignore-field", "ts"], ".")).is_err()
+    assert (try parse_cli_args(["up", "--cookie-jar", "a.json"], ".")).is_err()
 }

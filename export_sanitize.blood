@@ -1,0 +1,608 @@
+namespace bview
+
+// F79: Sanitized Browser Exports (`bview export-sanitize <input_json_or_har> [-o <output>] [--json]`)
+// Offline (<30ms cold, 0 Chrome spawns) deep sanitizer for HAR and browser/MCP JSON exports.
+// Strips/redacts Authorization, Cookie, Set-Cookie, X-Api-Key, X-Auth-*, Bearer/JWT tokens,
+// query-string secrets (?token=, ?api_key=, ?password=, ...), session IDs, and personal local
+// home paths (/Users/..., /home/...) via `bsafe.redact` + `bsafe.handle.audit_export_envelope`.
+
+@derive(std.Json)
+pub struct ExportSanitizeReceipt {
+    pub ok: bool,
+    pub input_file: str,
+    @std.Json(omit_empty)
+    pub output_file: str = "",
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub redacted_fields_count: u64,
+    pub redacted_headers: u64,
+    pub redacted_cookies: u64,
+    pub redacted_query_params: u64,
+    pub redacted_tokens: u64,
+    pub redacted_paths: u64,
+    pub audit_envelope: str,
+    @std.Json(omit_empty)
+    pub sanitized_json: str = "",
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+priv struct ExportAuditSummary {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub redacted_fields_count: u64,
+    pub redacted_headers: u64,
+    pub redacted_cookies: u64,
+    pub redacted_query_params: u64,
+    pub redacted_tokens: u64,
+    pub redacted_paths: u64,
+    pub output_sha256: str,
+}
+
+@derive(Copy)
+priv struct SanitizeStats {
+    pub redacted_fields_count: u64 = 0u64,
+    pub redacted_headers: u64 = 0u64,
+    pub redacted_cookies: u64 = 0u64,
+    pub redacted_query_params: u64 = 0u64,
+    pub redacted_tokens: u64 = 0u64,
+    pub redacted_paths: u64 = 0u64,
+}
+
+pub fn is_export_sensitive_header(name: str) -> bool {
+    let l = ascii_lower(name.trim())
+    if l.is_empty() { return false }
+    if l.starts_with("x-auth-") || l.starts_with("x-auth_") || l == "x-auth" {
+        return true
+    }
+    l == "authorization"
+        || l == "proxy-authorization"
+        || l == "cookie"
+        || l == "set-cookie"
+        || l == "x-api-key"
+        || l == "api-key"
+        || l == "apikey"
+        || l == "x-access-token"
+        || l == "x-refresh-token"
+        || l == "x-csrf-token"
+        || l == "x-xsrf-token"
+        || l == "x-session-id"
+        || l == "x-session-token"
+        || l == "x-token"
+        || l == "x-secret"
+        || bsafe.redact.is_secret_key(l)
+}
+
+pub fn is_export_secret_field(key: str) -> bool {
+    let l = ascii_lower(key.trim())
+    if l.is_empty() { return false }
+    if is_export_sensitive_header(l) {
+        return true
+    }
+    l == "session_id"
+        || l == "sessionid"
+        || l == "session_token"
+        || l == "sessiontoken"
+        || l == "session"
+        || l == "sid"
+        || l == "jsessionid"
+        || l == "phpsessid"
+        || l == "connect.sid"
+        || l == "set_cookie"
+        || l == "access_token"
+        || l == "refresh_token"
+        || l == "id_token"
+        || l == "auth_token"
+        || l == "api_key"
+        || l == "password"
+        || l == "passwd"
+        || l == "passphrase"
+        || l == "secret"
+        || l == "client_secret"
+        || l == "private_key"
+        || l == "token"
+        || l == "jwt"
+        || l == "bearer"
+}
+
+pub fn is_export_secret_query_key(key: str) -> bool {
+    let l = ascii_lower(key.trim())
+    if l.is_empty() { return false }
+    l == "token"
+        || l == "access_token"
+        || l == "refresh_token"
+        || l == "id_token"
+        || l == "auth_token"
+        || l == "auth"
+        || l == "api_key"
+        || l == "apikey"
+        || l == "api-key"
+        || l == "x-api-key"
+        || l == "key"
+        || l == "password"
+        || l == "passwd"
+        || l == "pwd"
+        || l == "secret"
+        || l == "client_secret"
+        || l == "session"
+        || l == "session_id"
+        || l == "sessionid"
+        || l == "sid"
+        || l == "jwt"
+        || l == "sig"
+        || l == "signature"
+        || l.starts_with("x-auth-")
+        || bsafe.redact.is_secret_key(l)
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '+' || b == '/' || b == '='
+}
+
+// Catch any 3-segment JWT (eyJ... . eyJ... . sig) including short synthetic tokens.
+fn redact_jwt_segments(s: str, mut hit: bool) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n < 12u64 || !s.contains("eyJ") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let fresh = i == 0u64 || !std.text.is_ascii_alnum(bytes[i - 1u64])
+        if fresh && bytes[i] == 'e' && bytes[i + 1u64] == 'y' && bytes[i + 2u64] == 'J' {
+            let p1 = i
+            while p1 < n && is_jwt_char(bytes[p1]) { p1 = p1 + 1u64 }
+            if p1 > i + 4u64 && p1 < n && bytes[p1] == '.' {
+                let p2 = p1 + 1u64
+                while p2 < n && is_jwt_char(bytes[p2]) { p2 = p2 + 1u64 }
+                if p2 > p1 + 5u64 && p2 < n && bytes[p2] == '.' {
+                    let p3 = p2 + 1u64
+                    while p3 < n && is_jwt_char(bytes[p3]) { p3 = p3 + 1u64 }
+                    if p3 > p2 + 2u64 {
+                        out.push_bytes(bytes[from..i])
+                        out.push_str(bsafe.redact.MARK)
+                        from = p3
+                        i = p3
+                        hit = true
+                        continue
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if from == 0u64 {
+        return s.clone()
+    }
+    out.push_bytes(bytes[from..n])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Redact sensitive query parameters (?token=..., &api_key=..., &password=..., &session_id=...)
+fn redact_query_string_secrets(s: str, mut count: u64) -> str {
+    if !s.contains("=") || (!s.contains("?") && !s.contains("&")) {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    let changed = false
+    while i < n {
+        if bytes[i] == '?' || bytes[i] == '&' {
+            let k_start = i + 1u64
+            let k_end = k_start
+            while k_end < n && bytes[k_end] != '=' && bytes[k_end] != '&' && bytes[k_end] != '#' && bytes[k_end] > ' ' && bytes[k_end] != '"' && bytes[k_end] != '\'' {
+                k_end = k_end + 1u64
+            }
+            if k_end > k_start && k_end < n && bytes[k_end] == '=' {
+                let key = str_slice_copy(s, k_start, k_end)
+                let v_start = k_end + 1u64
+                let v_end = v_start
+                while v_end < n && bytes[v_end] != '&' && bytes[v_end] != '#' && bytes[v_end] > ' ' && bytes[v_end] != '"' && bytes[v_end] != '\'' && bytes[v_end] != ')' && bytes[v_end] != ']' && bytes[v_end] != '}' {
+                    v_end = v_end + 1u64
+                }
+                if v_end > v_start && is_export_secret_query_key(key) {
+                    let cur_val = str_slice_copy(s, v_start, v_end)
+                    if cur_val != bsafe.redact.MARK {
+                        out.push_bytes(bytes[from..v_start])
+                        out.push_str(bsafe.redact.MARK)
+                        from = v_end
+                        i = v_end
+                        count = count + 1u64
+                        changed = true
+                        continue
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if !changed {
+        return s.clone()
+    }
+    out.push_bytes(bytes[from..n])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Redact inline `X-Auth-<anything>: <value>` lines that generic scanners might miss.
+fn redact_inline_x_auth_headers(s: str, mut hit: bool) -> str {
+    let low = ascii_lower(s)
+    if !low.contains("x-auth-") {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 7u64 <= n {
+        if match_ci_at(low, i, "x-auth-") {
+            let k_end = i + 7u64
+            while k_end < n && (std.text.is_ascii_alnum(bytes[k_end]) || bytes[k_end] == '-' || bytes[k_end] == '_') {
+                k_end = k_end + 1u64
+            }
+            if k_end < n && (bytes[k_end] == ':' || bytes[k_end] == '=') {
+                let v_start = k_end + 1u64
+                while v_start < n && (bytes[v_start] == ' ' || bytes[v_start] == '\t') {
+                    v_start = v_start + 1u64
+                }
+                let v_end = v_start
+                while v_end < n && bytes[v_end] != '\n' && bytes[v_end] != '\r' && bytes[v_end] != '"' && bytes[v_end] != '\'' && bytes[v_end] != ';' && bytes[v_end] != ',' && bytes[v_end] != '}' {
+                    v_end = v_end + 1u64
+                }
+                if v_end > v_start && str_slice_copy(s, v_start, v_end) != bsafe.redact.MARK {
+                    out.push_bytes(bytes[from..v_start])
+                    out.push_str(bsafe.redact.MARK)
+                    from = v_end
+                    i = v_end
+                    hit = true
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if from == 0u64 {
+        return s.clone()
+    }
+    out.push_bytes(bytes[from..n])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn sanitize_string_value(s: str, mut stats: SanitizeStats) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let cur = s.clone()
+    let q_hits: u64 = 0u64
+    cur = redact_query_string_secrets(cur, mut q_hits)
+    if q_hits > 0u64 {
+        stats.redacted_query_params = stats.redacted_query_params + q_hits
+        stats.redacted_fields_count = stats.redacted_fields_count + q_hits
+    }
+
+    let p1 = bsafe.handle.strip_home_paths(cur)
+    if p1 != cur {
+        stats.redacted_paths = stats.redacted_paths + 1u64
+        stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+        cur = p1
+    }
+
+    let jwt_hit = false
+    let j1 = redact_jwt_segments(cur, mut jwt_hit)
+    if jwt_hit {
+        stats.redacted_tokens = stats.redacted_tokens + 1u64
+        stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+        cur = j1
+    }
+
+    let xa_hit = false
+    let x1 = redact_inline_x_auth_headers(cur, mut xa_hit)
+    if xa_hit {
+        stats.redacted_headers = stats.redacted_headers + 1u64
+        stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+        cur = x1
+    }
+
+    let r1 = bsafe.redact.redact(cur)
+    let r2 = redact_text(r1)
+    if r2 != cur {
+        stats.redacted_tokens = stats.redacted_tokens + 1u64
+        stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+        cur = r2
+    }
+
+    let p2 = bsafe.handle.strip_home_paths(cur)
+    if p2 != cur {
+        stats.redacted_paths = stats.redacted_paths + 1u64
+        stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+        cur = p2
+    }
+    cur
+}
+
+priv fn object_named_pair_kind(v: std.json.Value, in_cookies: bool, in_query: bool) -> u64 {
+    // Returns: 0 = none, 1 = sensitive header, 2 = cookie entry, 3 = secret query param
+    if in_cookies {
+        return 2u64
+    }
+    for key in ["name", "key", "header"] {
+        if v.get_view(key) is .Some(found) {
+            if found.as_str_view() is .Some(nm) {
+                if in_query && is_export_secret_query_key(nm) {
+                    return 3u64
+                }
+                if is_export_sensitive_header(nm) {
+                    return 1u64
+                }
+            }
+        }
+    }
+    0u64
+}
+
+fn is_har_value_key(k: str) -> bool {
+    let l = ascii_lower(k)
+    l == "value" || l == "val" || l == "values"
+}
+
+priv fn write_sanitized_json(
+    v: std.json.Value,
+    hide: bool,
+    in_cookies: bool,
+    in_query: bool,
+    mut out: std.bytes.Bytes,
+    mut stats: SanitizeStats,
+) {
+    match v {
+        .Null | .Bool { .. } => out.push_str(v.encode()),
+        .Number { .. } => {
+            if hide {
+                stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+                std.json.push_str(mut out, bsafe.redact.MARK)
+            } else {
+                out.push_str(v.encode())
+            }
+        },
+        .Str { value } => {
+            if hide && !value.is_empty() && value != bsafe.redact.MARK {
+                stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+                std.json.push_str(mut out, bsafe.redact.MARK)
+            } else {
+                let clean = sanitize_string_value(value, mut stats)
+                std.json.push_str(mut out, clean)
+            }
+        },
+        .List { items } => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_sanitized_json(items[i], hide, in_cookies, in_query, mut out, mut stats)
+                i = i + 1u64
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let pair_kind = object_named_pair_kind(v, in_cookies, in_query)
+            out.push_byte('{')
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let raw_key = keys[i]
+                let clean_key = sanitize_string_value(raw_key, mut stats)
+                std.json.push_str(mut out, clean_key)
+                out.push_byte(':')
+
+                let lk = ascii_lower(raw_key.trim())
+                let val = values[i]
+                let child_cookies = lk == "cookies"
+                let child_query = lk == "querystring" || lk == "query_string" || lk == "queryparams"
+
+                let hide_here = hide
+                if !hide_here && pair_kind > 0u64 && is_har_value_key(raw_key) {
+                    hide_here = true
+                    if pair_kind == 1u64 {
+                        stats.redacted_headers = stats.redacted_headers + 1u64
+                    } else if pair_kind == 2u64 {
+                        stats.redacted_cookies = stats.redacted_cookies + 1u64
+                    } else if pair_kind == 3u64 {
+                        stats.redacted_query_params = stats.redacted_query_params + 1u64
+                    }
+                } else if !hide_here && !child_cookies && lk != "headers" && is_export_secret_field(raw_key) {
+                    // Preserve nested structure if the field is an object/list of headers, else redact directly.
+                    let is_scalar = match val {
+                        .Str { .. } | .Number { .. } => true,
+                        _ => false,
+                    }
+                    if is_scalar {
+                        hide_here = true
+                        if is_export_sensitive_header(raw_key) {
+                            stats.redacted_headers = stats.redacted_headers + 1u64
+                        } else {
+                            stats.redacted_tokens = stats.redacted_tokens + 1u64
+                        }
+                    }
+                }
+                write_sanitized_json(val, hide_here, child_cookies, child_query, mut out, mut stats)
+                i = i + 1u64
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn sanitize_export_json_text(
+    raw: str,
+    input_label: str,
+    output_label: str,
+    include_payload_in_receipt: bool,
+    now_wall_ms: u64,
+) -> (str, ExportSanitizeReceipt) fails { BviewError } {
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        e => fail berr("malformed_json", "input is not valid JSON/HAR (${e.format()})")
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
+    let stats = SanitizeStats {}
+    write_sanitized_json(parsed, false, false, false, mut out, mut stats)
+    let sanitized = std.text.from_utf8_lossy(out.view_of())
+
+    // Second-pass defense-in-depth via `bsafe.handle.audit_export_envelope`:
+    // guarantees 0 secrets known to `bsafe.redact` and 0 absolute home paths survive.
+    let in_hash = bsafe.handle.scope_hash([std.enc.hex_32(std.crypto.sha256(raw))])
+    let out_digest = std.enc.hex_32(std.crypto.sha256(sanitized))
+    let tree_h = bsafe.handle.tree_fingerprint([out_digest.clone()])
+
+    if sanitized.len() <= 4_000_000u64 {
+        let full_env = bsafe.handle.HandleEnvelope {
+            kind: .Custom { name: "export_sanitize" },
+            handle_id: "bview-sanitize-${now_wall_ms}",
+            repo_hash: in_hash.clone(),
+            tree_hash: tree_h.clone(),
+            created_epoch_ms: now_wall_ms,
+            ok: true,
+            summary: "sanitized export (${stats.redacted_fields_count} redacted)",
+            payload_json: sanitized.clone(),
+        }
+        let full_audit = bsafe.handle.audit_export_envelope(full_env)
+        if try { std.json.Cursor.new(full_audit).str_or("payload", "")? } is .Ok(audited_payload) {
+            if !audited_payload.is_empty() && audited_payload != sanitized {
+                stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+                sanitized = audited_payload
+                out_digest = std.enc.hex_32(std.crypto.sha256(sanitized))
+                tree_h = bsafe.handle.tree_fingerprint([out_digest.clone()])
+            }
+        }
+    }
+
+    let summary_payload = ExportAuditSummary {
+        bytes_in: raw.len(),
+        bytes_out: sanitized.len(),
+        redacted_fields_count: stats.redacted_fields_count,
+        redacted_headers: stats.redacted_headers,
+        redacted_cookies: stats.redacted_cookies,
+        redacted_query_params: stats.redacted_query_params,
+        redacted_tokens: stats.redacted_tokens,
+        redacted_paths: stats.redacted_paths,
+        output_sha256: out_digest,
+    }
+    let receipt_env = bsafe.handle.HandleEnvelope {
+        kind: .Custom { name: "export_sanitize" },
+        handle_id: "bview-sanitize-${now_wall_ms}",
+        repo_hash: in_hash,
+        tree_hash: tree_h,
+        created_epoch_ms: now_wall_ms,
+        ok: true,
+        summary: "export-sanitize ok: redacted=${stats.redacted_fields_count}",
+        payload_json: std.json.encode(summary_payload),
+    }
+    let audit_envelope = bsafe.handle.audit_export_envelope(receipt_env)
+
+    let receipt = ExportSanitizeReceipt {
+        ok: true,
+        input_file: bsafe.handle.strip_home_paths(input_label),
+        output_file: if output_label.is_empty() { "" } else { bsafe.handle.strip_home_paths(output_label) },
+        bytes_in: raw.len(),
+        bytes_out: sanitized.len(),
+        redacted_fields_count: stats.redacted_fields_count,
+        redacted_headers: stats.redacted_headers,
+        redacted_cookies: stats.redacted_cookies,
+        redacted_query_params: stats.redacted_query_params,
+        redacted_tokens: stats.redacted_tokens,
+        redacted_paths: stats.redacted_paths,
+        audit_envelope,
+        sanitized_json: if include_payload_in_receipt { sanitized.clone() } else { "" },
+        elapsed_ms: 0u64,
+    }
+    (sanitized, receipt)
+}
+
+pub fn run_export_sanitize_file(
+    input_path: str,
+    output_path: str,
+    include_payload_in_receipt: bool,
+) -> (str, ExportSanitizeReceipt) needs { std.sys.Fs, std.sys.Clock } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    if !bsafe.fence.check_path(.default(), input_path).is_allowed() {
+        fail berr("file_denied", "input file blocked by secret-file fence")
+    }
+    let abs_in = try { std.sys.Fs.resolve(input_path)? } catch {
+        _ => fail berr("invalid_file", "cannot read input file '${bsafe.handle.strip_home_paths(input_path)}'")
+    }
+    if !bsafe.fence.check_path(.default(), abs_in).is_allowed() {
+        fail berr("file_denied", "resolved input file blocked by secret-file fence")
+    }
+    let raw = try { std.sys.Fs.read_text(abs_in)? } catch {
+        _ => fail berr("invalid_file", "failed to read input file '${bsafe.handle.strip_home_paths(input_path)}'")
+    }
+    let out_clean = output_path.trim()
+    if !out_clean.is_empty() && !bsafe.fence.check_path(.default(), out_clean).is_allowed() {
+        fail berr("file_denied", "output path blocked by secret-file fence")
+    }
+    let (sanitized, receipt) = sanitize_export_json_text(
+        raw,
+        input_path,
+        out_clean,
+        include_payload_in_receipt && out_clean.is_empty(),
+        wall_now_ms(),
+    )?
+    if !out_clean.is_empty() {
+        ensure_parent_dir(out_clean)?
+        try { std.sys.write_text(out_clean, sanitized)? } catch {
+            _ => fail berr("write_failed", "failed to write sanitized output file")
+        }
+    }
+    receipt.elapsed_ms = timer.elapsed_ms()
+    (sanitized, receipt)
+}
+
+test "v180 export-sanitize strips headers, cookies, jwt, query params, sessions and home paths" {
+    let har = r##"{
+  "log": {
+    "entries": [{
+      "request": {
+        "url": "https://app.example.com/api/login?user=alice&token=tok_secret_111&api_key=ak_secret_222&password=pw_secret_333",
+        "headers": [
+          {"name": "Authorization", "value": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig_secret_444"},
+          {"name": "Cookie", "value": "sid=cookie_secret_555; theme=dark"},
+          {"name": "X-Api-Key", "value": "xapi_secret_666"},
+          {"name": "X-Auth-Custom", "value": "xauth_secret_777"},
+          {"name": "Accept", "value": "application/json"}
+        ],
+        "cookies": [{"name": "sid", "value": "har_cookie_secret_888"}],
+        "queryString": [
+          {"name": "user", "value": "alice"},
+          {"name": "token", "value": "qs_token_secret_999"}
+        ]
+      },
+      "response": {
+        "headers": [{"name": "Set-Cookie", "value": "sid=setcookie_secret_000; HttpOnly"}],
+        "cookies": [{"name": "sid", "value": "resp_cookie_secret_aaa"}]
+      }
+    }],
+    "session_id": "sess_secret_bbb",
+    "trace_path": "/Users/alice/projects/secret-app/trace.har",
+    "linux_path": "/home/bob/work/dump.json"
+  }
+}"##
+    let (sanitized, receipt) = sanitize_export_json_text(har, "/Users/alice/in.har", "", true, 1700000000000u64)?
+    assert receipt.ok && receipt.redacted_fields_count >= 10u64
+    assert receipt.audit_envelope.contains("\"audit\":1")
+    let combined = "${sanitized}\n${std.json.encode(receipt)}"
+    for secret in [
+        "tok_secret_111", "ak_secret_222", "pw_secret_333", "sig_secret_444",
+        "cookie_secret_555", "xapi_secret_666", "xauth_secret_777", "har_cookie_secret_888",
+        "qs_token_secret_999", "setcookie_secret_000", "resp_cookie_secret_aaa", "sess_secret_bbb",
+        "/Users/alice", "/home/bob",
+    ] {
+        assert !combined.contains(secret)
+    }
+    assert sanitized.contains("application/json")
+    assert sanitized.contains("user=alice")
+    assert sanitized.contains("[REDACTED]")
+    assert sanitized.contains("[HOME]")
+}

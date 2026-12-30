@@ -3,17 +3,17 @@ Lock {
     LockedDep {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
-      version: "0.3.0"
-      commit: "c8af70e396b0876317fa2bc334c0d1095e1dc877"
-      hash: "blake3:a41d05bf95f0719a76db797c11af0b6e758662f4dd50b88a65d097d81d5eb342"
+      version: "0.4.0"
+      commit: "5909e486fe6172e4fce9e4db148a1c7afb95220c"
+      hash: "blake3:f57363d691ae0ca1df7b59bd1100419fa2ec0463ef15cafc710ad6960cc08ef4"
       caps: [.Fs]
     }
     LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
-      version: "0.3.0"
-      commit: "7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c"
-      hash: "blake3:33d7a6c19812379c017ab086706550bca9a8387ae9cb328b124d3ca658c15ee1"
+      version: "0.4.0"
+      commit: "550f76d80d85b262344aac10eccbf5ebeb0be5d8"
+      hash: "blake3:849290a009883154425b259bc42121c2f6d36664f8ae74accd2ce5dd51d37033"
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
     }

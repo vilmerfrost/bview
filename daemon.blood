@@ -430,10 +430,62 @@ fn check_stateless(
     finish_check(mut client, ws_url, timeout, vps, req, vis, paths.html, move rep, load_samples, ready_samples)
 }
 
+fn session_import_cookie_jar(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    req: DaemonRequest,
+    state_dir: str,
+    target_url: str,
+) -> Option<(str, str, CookieJarFile, u64)> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let target = resolve_cookie_jar_target(req.cookie_jar, req.share_session, state_dir)?
+    let .Some((jar_path, share_name)) = target else { return .None }
+    let jar = load_cookie_jar(jar_path, req.session_owner)?
+    let eff_url = if !target_url.trim().is_empty() { target_url.clone() } else { sess.url.clone() }
+    let imported = if !eff_url.trim().is_empty() && eff_url.trim() != "about:blank" {
+        cookie_jar_import_cdp(mut client, sess.cdp_session_id, eff_url, jar)?
+    } else {
+        0u64
+    }
+    sess.cookie_jar_path = jar_path.clone()
+    if (req.persist_jar ?? false) || jar.persist {
+        sess.persist_jar = true
+    }
+    .Some((jar_path, share_name, move jar, imported))
+}
+
+fn session_export_cookie_jar(
+    mut client: CdpClient,
+    mut sess: BrowserSession,
+    req: DaemonRequest,
+    state_dir: str,
+    target_url: str,
+    move imported_state: Option<(str, str, CookieJarFile, u64)>,
+) -> Option<CookieJarReceipt> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { BviewError } {
+    let .Some((jar_path, share_name, jar, imported)) = move imported_state else { return .None }
+    let eff_url = if !sess.last_final_url.trim().is_empty() && looks_like_url(sess.last_final_url) {
+        sess.last_final_url.clone()
+    } else if !target_url.trim().is_empty() {
+        target_url.clone()
+    } else {
+        sess.url.clone()
+    }
+    let exported = if !eff_url.trim().is_empty() && eff_url.trim() != "about:blank" {
+        cookie_jar_export_cdp(mut client, sess.cdp_session_id, eff_url, mut jar)?
+    } else {
+        0u64
+    }
+    save_cookie_jar(jar_path, mut jar, req.persist_jar ?? false, share_name, state_dir)?
+    if jar.persist {
+        sess.persist_jar = true
+    }
+    .Some(cookie_jar_receipt(jar, imported, exported))
+}
+
 // Cases B and C: check one session (existing, or created for this URL) on one or more viewports
 fn check_on_session(
     req: DaemonRequest,
     ws_url: str,
+    state_dir: str,
     timeout: u64,
     vps: Vec<ViewportSpec>,
     vis: VisualOpts,
@@ -445,6 +497,10 @@ fn check_on_session(
     let ready_samples: Vec<u64> = Vec.new()
     let requested = if req.url.is_empty() { sess.last_seen_url.clone() } else { req.url.clone() }
     let page_target = RecoveryTarget { action: "check" }
+    let jar_state = match try { session_import_cookie_jar(mut client, mut sess, req, state_dir, requested)? } {
+        .Ok(js) => move js,
+        .Err(e) => return daemon_err(e.code, e.message),
+    }
     if !req.url.is_empty() {
         let eff_runs = if req.runs <= 1u64 { 1u64 } else { req.runs }
         let ri: u64 = 0u64
@@ -528,6 +584,12 @@ fn check_on_session(
             if !late.is_empty() {
                 return session_failure(mut client, mut sess, page_target, berr("AUTH_REDIRECT", late))
             }
+            if jar_state.is_some() {
+                match try { session_export_cookie_jar(mut client, mut sess, req, state_dir, requested, move jar_state)? } {
+                    .Ok(receipt_opt) => rep.cookie_jar = receipt_opt,
+                    .Err(e) => return daemon_err(e.code, e.message),
+                }
+            }
             finish_check(mut client, ws_url, timeout, vps, req, vis, paths.html, move rep, load_samples, ready_samples)
         },
         .Err(e) => session_failure(mut client, mut sess, page_target, e),
@@ -537,6 +599,7 @@ fn check_on_session(
 fn handle_check_request(
     req: DaemonRequest,
     st: DaemonState,
+    state_dir: str,
     timeout: u64,
     mut client: CdpClient,
     mut sessions: Map<str, BrowserSession>,
@@ -564,8 +627,22 @@ fn handle_check_request(
         }
     }
     let paths = resolve_check_paths(req)
-    if req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && !vps.is_empty() {
+    let has_jar_req = !req.cookie_jar.trim().is_empty() || !req.share_session.trim().is_empty()
+    if !has_jar_req && req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && !vps.is_empty() {
         return check_stateless(req, st.ws_url, timeout, vps, vis, paths, mut client)
+    }
+    if has_jar_req && req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() {
+        let vp = if !vps.is_empty() { vps[0].clone() } else if !req.viewport.is_empty() {
+            match try { parse_viewport(req.viewport)? } { .Ok(v) => v, .Err(e) => return daemon_err(e.code, e.message) }
+        } else { viewport_desktop() }
+        let sess = match try { session_create(mut client, "cookie-check-${now_ms()}", vp)? } {
+            .Ok(s) => move s,
+            .Err(e) => return daemon_err(e.code, e.message),
+        }
+        apply_ready_rules(mut sess, req.ready)
+        let out = check_on_session(req, st.ws_url, state_dir, timeout, vps, vis, paths, mut client, mut sess)
+        session_close(mut client, sess)
+        return out
     }
     let sid = if req.session_id.is_empty() { "default" } else { req.session_id.clone() }
     let vp_str = if vps.is_empty() { req.viewport.clone() } else { "" }
@@ -587,7 +664,7 @@ fn handle_check_request(
         return daemon_err(e.code, e.message)
     }
     apply_ready_rules(mut sess, req.ready)
-    let out = check_on_session(req, st.ws_url, timeout, vps, vis, paths, mut client, mut sess)
+    let out = check_on_session(req, st.ws_url, state_dir, timeout, vps, vis, paths, mut client, mut sess)
     sessions.insert(sess.session_id.clone(), move sess)
     out
 }
@@ -1124,9 +1201,27 @@ fn handle_daemon_request(
             sess.read_only = true
         }
         apply_ready_rules(mut sess, req.ready)
+        let jar_state = match try { session_import_cookie_jar(mut client, mut sess, req, state_dir, req.url)? } {
+            .Ok(js) => move js,
+            .Err(e) => {
+                sessions.insert(sess.session_id.clone(), move sess)
+                return (daemon_err(e.code, e.message), false)
+            },
+        }
         let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
         let out = match nav_res {
             .Ok(_) => {
+                let jar_receipt: Option<CookieJarReceipt> = if jar_state.is_some() {
+                    match try { session_export_cookie_jar(mut client, mut sess, req, state_dir, req.url, move jar_state)? } {
+                        .Ok(r) => r,
+                        .Err(e) => {
+                            sessions.insert(sess.session_id.clone(), move sess)
+                            return (daemon_err(e.code, e.message), false)
+                        },
+                    }
+                } else {
+                    .None
+                }
                 let open_ready = sess.last_network_error.is_empty() && sess.last_settle_ready
                 let open_status = if !sess.last_network_error.is_empty() {
                     "network_error"
@@ -1156,6 +1251,7 @@ fn handle_daemon_request(
                     browser_startup_ms: req.browser_startup_ms ?? 0u64,
                     navigation_ms: sess.last_page_load_ms,
                     app_ready_ms: sess.last_content_ready_ms,
+                    cookie_jar: jar_receipt,
                 }
                 daemon_ok(std.json.encode(info))
             },
@@ -1181,6 +1277,13 @@ fn handle_daemon_request(
             return (daemon_err(e.code, e.message), false)
         }
         apply_ready_rules(mut sess, req.ready)
+        let jar_state = match try { session_import_cookie_jar(mut client, mut sess, req, state_dir, req.url)? } {
+            .Ok(js) => move js,
+            .Err(e) => {
+                sessions.insert(sess.session_id.clone(), move sess)
+                return (daemon_err(e.code, e.message), false)
+            },
+        }
         let navigated = false
         if !req.url.is_empty() {
             let nav_res = try { session_navigate_settled(mut client, mut sess, req.url, timeout, req.settle_ms)? }
@@ -1189,6 +1292,12 @@ fn handle_daemon_request(
                 return (daemon_err(e.code, e.message), false)
             }
             navigated = true
+        }
+        if jar_state.is_some() {
+            if try { session_export_cookie_jar(mut client, mut sess, req, state_dir, req.url, move jar_state)? } is .Err(e) {
+                sessions.insert(sess.session_id.clone(), move sess)
+                return (daemon_err(e.code, e.message), false)
+            }
         }
         // Always honor settle_ms before snapshotting when mapping an already-open session!
         let map_res = try { session_map_opts_settled(mut client, mut sess, req.include_elements, req.settle_ms, !navigated)? }
@@ -1201,7 +1310,7 @@ fn handle_daemon_request(
     }
 
     if cmd == "check" {
-        return (handle_check_request(req, st, timeout, mut client, mut sessions), false)
+        return (handle_check_request(req, st, state_dir, timeout, mut client, mut sessions), false)
     }
 
     if cmd == "discover" {
@@ -1446,7 +1555,8 @@ fn req_can_create_session(req: DaemonRequest) -> bool {
 fn req_is_stateless_pooled(req: DaemonRequest) -> bool {
     let cmd = req.cmd
     if cmd == "check" {
-        return req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && !req.viewports.is_empty()
+        let has_jar = !req.cookie_jar.trim().is_empty() || !req.share_session.trim().is_empty()
+        return req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty() && (!req.viewports.is_empty() || has_jar)
     }
     if cmd == "report" {
         return req.session_id.is_empty() && req.session_owner.trim().is_empty() && !req.url.is_empty()
@@ -1828,8 +1938,22 @@ fn handle_pooled_request(
             (move to_close, rem, has_busy_mine)
         }
         let cleaned_n = reaped.len()
+        let closed_jars: Vec<str> = Vec.new()
         for ls in move reaped {
+            if !ls.sess.cookie_jar_path.is_empty() && !ls.sess.persist_jar && !closed_jars.contains(ls.sess.cookie_jar_path) {
+                closed_jars.push(ls.sess.cookie_jar_path.clone())
+            }
             close_live_session(move ls)
+        }
+        for jp in closed_jars {
+            let still_used = pool.with { mut p =>
+                for s in p.idle {
+                    if s.sess.cookie_jar_path == jp { break true }
+                } else { false }
+            }
+            if !still_used {
+                teardown_cookie_jar_if_ephemeral(jp)
+            }
         }
         return daemon_ok(std.json.encode(OwnerCleanupResult {
             session_owner: owner,
@@ -1950,7 +2074,19 @@ fn handle_pooled_request(
                 if !want_owner.is_empty() && !ls.sess.owner.is_empty() && ls.sess.owner != want_owner {
                     (daemon_err("session_owner_mismatch", "session '${eff_sid}' is owned by '${ls.sess.owner}', not '${want_owner}'"), .Some(move ls))
                 } else {
+                    let jp = ls.sess.cookie_jar_path.clone()
+                    let pjar = ls.sess.persist_jar
                     close_live_session(move ls)
+                    if !jp.is_empty() && !pjar {
+                        let still_used = pool.with { mut p =>
+                            for s in p.idle {
+                                if s.sess.cookie_jar_path == jp { break true }
+                            } else { false }
+                        }
+                        if !still_used {
+                            teardown_cookie_jar_if_ephemeral(jp)
+                        }
+                    }
                     (daemon_ok("{\"closed\":true,\"session_id\":${json_quote(eff_sid)}}"), .None)
                 }
             },
@@ -2209,6 +2345,7 @@ pub fn run_daemon_main(state_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, st
     for ls in move final_idle {
         close_live_session(move ls)
     }
+    cleanup_ephemeral_cookie_jars(state_dir)
     std.sys.Net.close_quiet(move listener)
     remove_socket_quiet(socket_path)
     ChromeInstance.shutdown(move chrome)

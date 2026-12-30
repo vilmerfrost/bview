@@ -3,6 +3,14 @@
   <img src="logo/wordmark-light.svg" alt="bview" height="56">
 </picture>
 
+## Version 1.8.0
+
+- **Explicit shared-cookie sessions (`--cookie-jar`, `--share-session`, `--persist-jar`).** Opt-in scoped cookie reuse across requests (`open`, `nav`, `check`, `map`, `timing`) with strict `bsafe.fence` path/symlink/0600/owner validation and RFC 6265 domain/path scoping — unrelated sessions never share cookies implicitly. JSON receipts expose only `cookie_count` and `domains` (zero raw cookie or `Set-Cookie` leakage), and ephemeral jars are automatically removed on teardown unless `--persist-jar` is explicitly passed.
+- **Approved repeated endpoint timings (`bview timing` / `bview bench-endpoint`).** Runs `K` warmups (`--warmup`, default `1`) + `N` timed HTTP/HTTPS or browser fetches (`--runs`, default `5`), reporting `min`, `p50`, `p95`, `max`, `mean` ms, HTTP status counts, split connect/browser vs app response time, optional scoped `--cookie-jar`, and a verified `bsafe.handle.HandleEnvelope` receipt (`--handle`). Defaults strictly to loopback (`localhost`/`127.0.0.1`/`::1`) and refuses unapproved external hosts unless explicitly allowlisted via `--allow-host HOST`.
+- **Offline share-safe browser export sanitizer (`bview export-sanitize`).** `< 30 ms` pure-Blood offline sanitizer (0 Chrome spawns) for browser JSON and HAR exports (`-o <output>` / `--json`). Strips `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-*`, Bearer/JWT tokens, query-string secrets (`?token=`, `?api_key=`, `?password=`), session IDs, and personal local home paths (`/Users/...`, `/home/...`) via `bsafe.redact` + `bsafe.handle.audit_export_envelope`, returning a `redacted_fields_count` receipt with zero leaked bytes.
+- **Offline MCP & API response comparison (`bview mcp-compare`).** `< 30 ms` pure-Blood offline structural diff (0 Chrome spawns) of two saved browser/MCP JSON payloads. Automatically unwraps JSON-RPC 2.0 `result.content[0].text`, ignores volatile fields (`timestamp`, `elapsed_ms`, `session_id`, `port`, plus repeatable `--ignore-field`), reports exact added/removed/changed fields + new vs fixed errors, and exits `0` when equivalent, `1` when regressed, and `2` on truncated or malformed JSON.
+- **Wave 1 shared libraries:** Pinned `bsafe 0.4.0` and `btelemetry 0.4.0`, preserving all 52 prior live Chrome torture checks and adding checks `#53–#55` (`55/55`).
+
 ## Version 1.7.0
 
 - **Candidate-vs-control PR comparison (`--control-url`, `--control-file`, `bview compare`).** Compares layout, DOMRect clipping, WCAG a11y, console, and network findings between control (base) and candidate (PR), tagging every finding **`new`**, **`pre_existing`**, or **`fixed`**. Pre-existing control issues never fail a PR verdict (`ok: true`, exit `0` when `new_count == 0`).
@@ -87,10 +95,10 @@ bview discover [DIR] [--base-url URL] [--session ID] [--include-mutating] [--cra
 
 # READY = [--wait-text T] [--wait-selector CSS] [--wait-api R] [--ignore-polling]
 # Navigation, region-grouped map with visible text, single-page check, candidate-vs-control compare & whole-site audit
-bview open <url> [--session ID] [--session-owner ID] [--viewport desktop|iphone15|WxH] [--read-only] [READY] [--settle-ms N] [--json]
-bview nav <url> [--session ID] [--session-owner ID] [--read-only] [READY] [--settle-ms N] [--json]
-bview map [<url>] [--session ID] [--session-owner ID] [--viewport ...] [--full] [READY] [--settle-ms N] [--json]
-bview check (<url> | --session ID) [--session-owner ID] [--viewports ...] [--control-url URL | --control-file JSON] [--assert-role R[:NAME]] [--assert-selector CSS] [--scope CSS] [--steps JSON] [--runs N] [--a11y] [READY] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
+bview open <url> [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewport desktop|iphone15|WxH] [--read-only] [READY] [--settle-ms N] [--json]
+bview nav <url> [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--read-only] [READY] [--settle-ms N] [--json]
+bview map [<url>] [--session ID] [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewport ...] [--full] [READY] [--settle-ms N] [--json]
+bview check (<url> | --session ID) [--session-owner ID] [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--viewports ...] [--control-url URL | --control-file JSON] [--assert-role R[:NAME]] [--assert-selector CSS] [--scope CSS] [--steps JSON] [--runs N] [--a11y] [READY] [--settle-ms N] [--warn-ms N] [--annotate out.png] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--clear-errors] [--save-baseline DIR | --baseline DIR [--diff-only] [--diff-threshold PCT]] [--json]
 bview compare (<control-url|control.json> <candidate-url> | <candidate-url> --control-url URL | --control-file JSON) [--viewports ...] [--a11y] [--assert-role R[:NAME]] [--assert-selector CSS] [--scope CSS] [--session-owner ID] [READY] [--settle-ms N] [--json]
 bview audit (<urls-csv> | --from-repo DIR --base-url URL | --resume DIR) [--base-url URL] [--viewports ...] [--session ID] [--read-only] [--require-auth] [--steps JSON] [--runs N] [--async] [READY] [--settle-ms N] [--warn-ms N] [--annotate PATH|auto] [--html-report PATH] [--portable-html] [--full-page] [--full-bugs] [--detect-placeholders] [--flag-ellipsis] [--baseline REPORT.json|DIR] [--save-baseline DIR] [--diff-only] [--diff-threshold PCT] [--ignore PATH] [--json]
 bview audit-status <job_id|run_dir> [--json]
@@ -108,8 +116,14 @@ bview report (<url> | --session ID) [--out card.md] [--full-page] [--route R] [-
 # Pure-Blood PNG pixel-diff & crimson callout annotation
 bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--settle-ms N] [--json]
 
-# Safe Keep-Alive HTTP/HTTPS + multi-URL + signed-in RAM-cookie virtual-user load testing
+# Safe Keep-Alive HTTP/HTTPS + multi-URL + signed-in RAM-cookie virtual-user load testing & approved endpoint timings
 bview load (<url> | --urls CSV) [--session ID] [--users N] [--duration-ms N] [--ramp-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote] [--timeout-ms N] [--json]
+bview timing <url> [--runs N] [--warmup K] [--mode http|browser] [--allow-host HOST]... [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--handle] [--json]
+bview bench-endpoint <url> [--runs N] [--warmup K] [--allow-host HOST]... [--cookie-jar PATH] [--handle] [--json]
+
+# Offline (<30ms, 0 Chrome spawns) export sanitization & MCP/API response comparison
+bview export-sanitize <input_json_or_har> [-o <output>] [--json]
+bview mcp-compare <baseline.json> <candidate.json> [--ignore-field <path>]... [--json]
 
 # Zero-knowledge 1Password blind login (pass --url directly or reuse --session) + login-status + <5 ms RAM-only auth cloning
 bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]

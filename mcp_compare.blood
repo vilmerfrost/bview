@@ -1,0 +1,564 @@
+namespace bview
+
+// F79: Offline MCP / API Response Comparison (`bview mcp-compare <baseline.json> <candidate.json>`)
+// - 100% offline Pure-Blood structural JSON diff (<30ms cold, 0 Chrome spawns).
+// - Automatically unwraps JSON-RPC 2.0 `result.content[0].text` when present.
+// - Ignores volatile fields by default (`timestamp`, `elapsed_ms`, `session_id`, `port`)
+//   plus repeatable `--ignore-field <path>`.
+// - Reports exact added/removed/changed fields + new vs fixed errors.
+// - Exits 0 when equivalent (or purely fixed), 1 when regressed, 2 on truncated/malformed JSON.
+
+@derive(std.Json, std.Eq)
+pub struct FieldDiff {
+    pub path: str,
+    pub kind: str,
+    @std.Json(omit_empty)
+    pub baseline: str = "",
+    @std.Json(omit_empty)
+    pub candidate: str = "",
+}
+
+@derive(std.Json)
+pub struct McpCompareReport {
+    pub ok: bool,
+    pub equivalent: bool,
+    pub regressed: bool,
+    pub verdict: str,
+    pub baseline_unwrapped_mcp: bool,
+    pub candidate_unwrapped_mcp: bool,
+    pub ignored_fields: Vec<str>,
+    pub added_count: u64,
+    pub removed_count: u64,
+    pub changed_count: u64,
+    @std.Json(omit_empty)
+    pub added: Vec<FieldDiff> = [],
+    @std.Json(omit_empty)
+    pub removed: Vec<FieldDiff> = [],
+    @std.Json(omit_empty)
+    pub changed: Vec<FieldDiff> = [],
+    @std.Json(omit_empty)
+    pub new_errors: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub fixed_errors: Vec<str> = [],
+    pub elapsed_ms: u64,
+}
+
+const DEFAULT_VOLATILE_FIELDS: [str; 4] = ["timestamp", "elapsed_ms", "session_id", "port"]
+
+fn normalize_ignore_pattern(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("$.") {
+        str_slice_copy(t, 2u64, t.len())
+    } else if t.starts_with(".") {
+        str_slice_copy(t, 1u64, t.len())
+    } else {
+        t
+    }
+}
+
+fn path_to_wildcard(path: str) -> str {
+    // Turns `items[0].meta[12].id` into `items[].meta[].id`
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let bytes: [u8] = path
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '[' {
+            out.push_byte('[')
+            i = i + 1u64
+            while i < n && bytes[i] != ']' {
+                i = i + 1u64
+            }
+            if i < n {
+                out.push_byte(']')
+                i = i + 1u64
+            }
+            continue
+        }
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_field_ignored(full_path: str, leaf_key: str, extra_ignores: Vec<str>) -> bool {
+    for vf in DEFAULT_VOLATILE_FIELDS {
+        if leaf_key == vf {
+            return true
+        }
+    }
+    let wild = path_to_wildcard(full_path)
+    for raw_ig in extra_ignores {
+        let ig = normalize_ignore_pattern(raw_ig)
+        if ig.is_empty() { continue }
+        if !ig.contains(".") && !ig.contains("[") {
+            if leaf_key == ig { return true }
+        }
+        if full_path == ig || wild == ig {
+            return true
+        }
+    }
+    false
+}
+
+fn safe_value_preview(v: std.json.Value) -> str {
+    let raw = match v {
+        .Str { value } => value.clone(),
+        _ => v.encode(),
+    }
+    let safe = bsafe.handle.strip_home_paths(bsafe.redact.redact(raw))
+    if safe.len() > 240u64 {
+        "${str_slice_copy(safe, 0u64, 237u64)}..."
+    } else {
+        safe
+    }
+}
+
+struct UnwrappedPayload {
+    pub value: std.json.Value,
+    pub unwrapped_mcp: bool,
+    pub envelope_errors: Vec<str>,
+}
+
+// Parse JSON and automatically unwrap JSON-RPC 2.0 MCP `result.content[0].text` when present.
+fn parse_and_unwrap_mcp(raw: str, label: str) -> UnwrappedPayload fails { BviewError } {
+    if raw.trim().is_empty() {
+        fail berr("malformed_json", "${label}: empty or truncated JSON input")
+    }
+    let root = try { std.json.Value.parse(raw)? } catch {
+        e => fail berr("malformed_json", "${label}: malformed or truncated JSON (${e.format()})")
+    }
+    let env_errors: Vec<str> = Vec.new()
+    if root is .Object { .. } {
+        let is_jsonrpc = root.get_view("jsonrpc").is_some()
+        // JSON-RPC error envelope: {"jsonrpc":"2.0","id":1,"error":{"code":...,"message":...}}
+        if is_jsonrpc && root.get_view("error") is .Some(err_v) {
+            if err_v is .Object { .. } {
+                let msg: str = if err_v.get_view("message") is .Some(mv) {
+                    match mv.as_str_view() {
+                        .Some(s) => s.to_owned(),
+                        .None => err_v.encode(),
+                    }
+                } else {
+                    err_v.encode()
+                }
+                env_errors.push("jsonrpc_error:${safe_value_preview(.Str { value: msg })}")
+            } else if err_v.as_str_view() is .Some(ms) && !ms.is_empty() {
+                env_errors.push("jsonrpc_error:${safe_value_preview(.Str { value: ms.to_owned() })}")
+            }
+        }
+        // JSON-RPC MCP tool result: {"jsonrpc":"2.0",...,"result":{"content":[{"type":"text","text":"..."}],"isError":...}}
+        if root.get_view("result") is .Some(res_v) && res_v is .Object { .. } {
+            let is_mcp_err = if res_v.get_view("isError") is .Some(ie) {
+                match ie { .Bool { value } => value, _ => false }
+            } else {
+                false
+            }
+            if res_v.get_view("content") is .Some(content_v) {
+                if content_v is .List { items } && items.len() > 0u64 {
+                    if items[0] is .Object { .. } {
+                        if items[0].get_view("text") is .Some(txt_v) {
+                            if txt_v.as_str_view() is .Some(txt) {
+                                let trimmed = txt.trim()
+                                if trimmed.starts_with("{") || trimmed.starts_with("[") {
+                                    let inner = try { std.json.Value.parse(trimmed)? } catch {
+                                        e => fail berr("malformed_json", "${label}: truncated/malformed JSON inside result.content[0].text (${e.format()})")
+                                    }
+                                    if is_mcp_err {
+                                        env_errors.push("mcp_is_error:true")
+                                    }
+                                    return UnwrappedPayload {
+                                        value: move inner,
+                                        unwrapped_mcp: true,
+                                        envelope_errors: move env_errors,
+                                    }
+                                }
+                                if is_mcp_err {
+                                    env_errors.push("mcp_error:${safe_value_preview(.Str { value: trimmed })}")
+                                }
+                                return UnwrappedPayload {
+                                    value: .Str { value: txt.to_owned() },
+                                    unwrapped_mcp: true,
+                                    envelope_errors: move env_errors,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UnwrappedPayload {
+        value: move root,
+        unwrapped_mcp: false,
+        envelope_errors: move env_errors,
+    }
+}
+
+fn collect_payload_errors(v: std.json.Value, prefix: str, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => {
+            let ok_false = false
+            let specific_found = false
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                let p = if prefix.is_empty() { k.clone() } else { "${prefix}.${k}" }
+                if k == "ok" {
+                    if val is .Bool { value } && !value {
+                        ok_false = true
+                    }
+                } else if k == "isError" {
+                    if val is .Bool { value } && value {
+                        out.push("${p}:true")
+                        specific_found = true
+                    }
+                } else if k == "error" || k == "error_message" || k == "error_code" {
+                    if val.as_str_view() is .Some(s) && !s.trim().is_empty() {
+                        out.push("${p}:${safe_value_preview(val)}")
+                        specific_found = true
+                    } else if val is .Object { .. } {
+                        out.push("${p}:${safe_value_preview(val)}")
+                        specific_found = true
+                    }
+                } else if k == "errors" && val is .List { items } {
+                    let ei: u64 = 0u64
+                    while ei < items.len() {
+                        out.push("${p}:${safe_value_preview(items[ei])}")
+                        specific_found = true
+                        ei = ei + 1u64
+                    }
+                } else if (k == "bugs" || k == "grouped_bugs") && val is .List { items } {
+                    let ei: u64 = 0u64
+                    while ei < items.len() {
+                        let item = items[ei]
+                        if item is .Object { .. } {
+                            let kind: str = if item.get_view("kind") is .Some(kv) {
+                                match kv.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+                            } else { "" }
+                            let sel: str = if item.get_view("selector") is .Some(sv) {
+                                match sv.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+                            } else if item.get_view("sample_selector") is .Some(sv2) {
+                                match sv2.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+                            } else { "" }
+                            if !kind.is_empty() {
+                                out.push("bug:${kind}:${sel}")
+                                specific_found = true
+                                ei = ei + 1u64
+                                continue
+                            }
+                        }
+                        out.push("${p}:${safe_value_preview(item)}")
+                        specific_found = true
+                        ei = ei + 1u64
+                    }
+                } else if val is .Object { .. } || val is .List { .. } {
+                    collect_payload_errors(val, p, mut out)
+                }
+                i = i + 1u64
+            }
+            if ok_false && !specific_found {
+                let tag = if prefix.is_empty() { "ok:false" } else { "${prefix}.ok:false" }
+                out.push(tag)
+            }
+        },
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                collect_payload_errors(items[i], "${prefix}[${i}]", mut out)
+                i = i + 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+fn diff_error_multisets(base_errs: Vec<str>, cand_errs: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let base_counts: Map<str, u64> = Map.new()
+    for e in base_errs {
+        base_counts.insert(e.clone(), (base_counts.lookup(e) ?? 0u64) + 1u64)
+    }
+    let cand_counts: Map<str, u64> = Map.new()
+    for e in cand_errs {
+        cand_counts.insert(e.clone(), (cand_counts.lookup(e) ?? 0u64) + 1u64)
+    }
+    let new_errs: Vec<str> = Vec.new()
+    let rem_base = base_counts.clone()
+    for e in cand_errs {
+        let avail = rem_base.lookup(e) ?? 0u64
+        if avail > 0u64 {
+            rem_base.insert(e.clone(), avail - 1u64)
+        } else {
+            new_errs.push(e.clone())
+        }
+    }
+    let fixed_errs: Vec<str> = Vec.new()
+    let rem_cand = cand_counts.clone()
+    for e in base_errs {
+        let avail = rem_cand.lookup(e) ?? 0u64
+        if avail > 0u64 {
+            rem_cand.insert(e.clone(), avail - 1u64)
+        } else {
+            fixed_errs.push(e.clone())
+        }
+    }
+    (new_errs, fixed_errs)
+}
+
+fn diff_json_values(
+    base: std.json.Value,
+    cand: std.json.Value,
+    path: str,
+    ignores: Vec<str>,
+    mut added: Vec<FieldDiff>,
+    mut removed: Vec<FieldDiff>,
+    mut changed: Vec<FieldDiff>,
+) {
+    match (base, cand) {
+        (.Object { keys: bkeys, values: bvals }, .Object { keys: ckeys, values: cvals }) => {
+            let bmap: Map<str, u64> = Map.new()
+            let bi: u64 = 0u64
+            while bi < bkeys.len() {
+                bmap.insert(bkeys[bi].clone(), bi)
+                bi = bi + 1u64
+            }
+            let cmap: Map<str, u64> = Map.new()
+            let ci: u64 = 0u64
+            while ci < ckeys.len() {
+                cmap.insert(ckeys[ci].clone(), ci)
+                ci = ci + 1u64
+            }
+            let all_keys: Vec<str> = Vec.new()
+            let bk_i: u64 = 0u64
+            while bk_i < bkeys.len() {
+                if !all_keys.contains(bkeys[bk_i]) { all_keys.push(bkeys[bk_i].clone()) }
+                bk_i = bk_i + 1u64
+            }
+            let ck_i: u64 = 0u64
+            while ck_i < ckeys.len() {
+                if !all_keys.contains(ckeys[ck_i]) { all_keys.push(ckeys[ck_i].clone()) }
+                ck_i = ck_i + 1u64
+            }
+            all_keys.sort()
+
+            for k in all_keys {
+                let child_path = if path.is_empty() { k.clone() } else { "${path}.${k}" }
+                if is_field_ignored(child_path, k, ignores) {
+                    continue
+                }
+                match (bmap.lookup(k), cmap.lookup(k)) {
+                    (.Some(bidx), .Some(cidx)) => {
+                        diff_json_values(bvals[bidx], cvals[cidx], child_path, ignores, mut added, mut removed, mut changed)
+                    },
+                    (.Some(bidx), .None) => {
+                        removed.push(FieldDiff {
+                            path: child_path,
+                            kind: "removed",
+                            baseline: safe_value_preview(bvals[bidx]),
+                        })
+                    },
+                    (.None, .Some(cidx)) => {
+                        added.push(FieldDiff {
+                            path: child_path,
+                            kind: "added",
+                            candidate: safe_value_preview(cvals[cidx]),
+                        })
+                    },
+                    (.None, .None) => (),
+                }
+            }
+        },
+        (.List { items: bitems }, .List { items: citems }) => {
+            let blen = bitems.len()
+            let clen = citems.len()
+            let min_len = if blen < clen { blen } else { clen }
+            let i: u64 = 0u64
+            while i < min_len {
+                diff_json_values(bitems[i], citems[i], "${path}[${i}]", ignores, mut added, mut removed, mut changed)
+                i = i + 1u64
+            }
+            let j = min_len
+            while j < blen {
+                removed.push(FieldDiff {
+                    path: "${path}[${j}]",
+                    kind: "removed",
+                    baseline: safe_value_preview(bitems[j]),
+                })
+                j = j + 1u64
+            }
+            let k = min_len
+            while k < clen {
+                added.push(FieldDiff {
+                    path: "${path}[${k}]",
+                    kind: "added",
+                    candidate: safe_value_preview(citems[k]),
+                })
+                k = k + 1u64
+            }
+        },
+        _ => {
+            if base.encode() != cand.encode() {
+                changed.push(FieldDiff {
+                    path: if path.is_empty() { "$" } else { path.clone() },
+                    kind: "changed",
+                    baseline: safe_value_preview(base),
+                    candidate: safe_value_preview(cand),
+                })
+            }
+        },
+    }
+}
+
+fn is_pure_error_fix_diff(d: FieldDiff) -> bool {
+    let lp = ascii_lower(d.path)
+    if d.kind == "removed" && (lp == "error" || lp == "error_code" || lp == "error_message" || lp.ends_with(".error") || lp.ends_with(".error_code") || lp.ends_with(".error_message")) {
+        return true
+    }
+    if d.kind == "changed" && (lp == "ok" || lp.ends_with(".ok")) && d.baseline == "false" && d.candidate == "true" {
+        return true
+    }
+    if d.kind == "changed" && (lp == "iserror" || lp.ends_with(".iserror")) && d.baseline == "true" && d.candidate == "false" {
+        return true
+    }
+    false
+}
+
+pub fn compare_mcp_json_texts(
+    baseline_raw: str,
+    candidate_raw: str,
+    extra_ignores: Vec<str>,
+) -> McpCompareReport fails { BviewError } {
+    let base = parse_and_unwrap_mcp(baseline_raw, "baseline")?
+    let cand = parse_and_unwrap_mcp(candidate_raw, "candidate")?
+
+    let base_errs = base.envelope_errors.clone()
+    let cand_errs = cand.envelope_errors.clone()
+    collect_payload_errors(base.value, "", mut base_errs)
+    collect_payload_errors(cand.value, "", mut cand_errs)
+    let (new_errors, fixed_errors) = diff_error_multisets(base_errs, cand_errs)
+
+    let added: Vec<FieldDiff> = Vec.new()
+    let removed: Vec<FieldDiff> = Vec.new()
+    let changed: Vec<FieldDiff> = Vec.new()
+    diff_json_values(base.value, cand.value, "", extra_ignores, mut added, mut removed, mut changed)
+
+    let ignored_list: Vec<str> = Vec.new()
+    for vf in DEFAULT_VOLATILE_FIELDS { ignored_list.push(vf.clone()) }
+    for ig in extra_ignores {
+        let norm = normalize_ignore_pattern(ig)
+        if !norm.is_empty() && !ignored_list.contains(norm) {
+            ignored_list.push(norm)
+        }
+    }
+
+    let equivalent = added.is_empty() && removed.is_empty() && changed.is_empty() && new_errors.is_empty() && fixed_errors.is_empty()
+    let only_fixes = !equivalent && new_errors.is_empty() && !fixed_errors.is_empty() && added.is_empty() && {
+        let rem_ok = for d in removed {
+            if !is_pure_error_fix_diff(d) { break false }
+        } else { true }
+        let chg_ok = for d in changed {
+            if !is_pure_error_fix_diff(d) { break false }
+        } else { true }
+        rem_ok && chg_ok
+    }
+    let regressed = !equivalent && !only_fixes
+    let verdict = if equivalent {
+        "equivalent"
+    } else if only_fixes {
+        "fixed"
+    } else {
+        "regressed"
+    }
+
+    McpCompareReport {
+        ok: !regressed,
+        equivalent,
+        regressed,
+        verdict,
+        baseline_unwrapped_mcp: base.unwrapped_mcp,
+        candidate_unwrapped_mcp: cand.unwrapped_mcp,
+        ignored_fields: ignored_list,
+        added_count: added.len(),
+        removed_count: removed.len(),
+        changed_count: changed.len(),
+        added,
+        removed,
+        changed,
+        new_errors,
+        fixed_errors,
+        elapsed_ms: 0u64,
+    }
+}
+
+pub fn run_mcp_compare_files(
+    baseline_path: str,
+    candidate_path: str,
+    extra_ignores: Vec<str>,
+) -> McpCompareReport needs { std.sys.Fs, std.sys.Clock } fails { BviewError } {
+    let timer = std.time.Timer.start()
+    if !bsafe.fence.check_path(.default(), baseline_path).is_allowed() {
+        fail berr("file_denied", "baseline file blocked by secret-file fence")
+    }
+    if !bsafe.fence.check_path(.default(), candidate_path).is_allowed() {
+        fail berr("file_denied", "candidate file blocked by secret-file fence")
+    }
+    let base_raw = try { std.sys.Fs.read_text(baseline_path)? } catch {
+        _ => fail berr("invalid_file", "cannot read baseline file '${bsafe.handle.strip_home_paths(baseline_path)}'")
+    }
+    let cand_raw = try { std.sys.Fs.read_text(candidate_path)? } catch {
+        _ => fail berr("invalid_file", "cannot read candidate file '${bsafe.handle.strip_home_paths(candidate_path)}'")
+    }
+    let rep = compare_mcp_json_texts(base_raw, cand_raw, extra_ignores)?
+    rep.elapsed_ms = timer.elapsed_ms()
+    rep
+}
+
+pub fn format_mcp_compare_human(rep: McpCompareReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("bview mcp-compare [${rep.verdict}]: added=${rep.added_count} removed=${rep.removed_count} changed=${rep.changed_count} new_errors=${rep.new_errors.len()} fixed_errors=${rep.fixed_errors.len()} (${rep.elapsed_ms}ms)\n")
+    for e in rep.new_errors {
+        b.push_str("  [NEW ERROR] ${e}\n")
+    }
+    for e in rep.fixed_errors {
+        b.push_str("  [FIXED ERROR] ${e}\n")
+    }
+    for d in rep.changed {
+        b.push_str("  [~] ${d.path}: ${d.baseline} -> ${d.candidate}\n")
+    }
+    for d in rep.added {
+        b.push_str("  [+] ${d.path}: ${d.candidate}\n")
+    }
+    for d in rep.removed {
+        b.push_str("  [-] ${d.path}: ${d.baseline}\n")
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "v180 mcp-compare unwraps JSON-RPC, ignores volatile fields, detects regressions and malformed JSON" {
+    let base_mcp = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true,\"status\":\"pass\",\"count\":3,\"timestamp\":\"2026-01-01T00:00:00Z\",\"elapsed_ms\":12,\"session_id\":\"s1\",\"port\":8080,\"meta\":{\"req_id\":\"r1\"}}"}]}}"#
+    let cand_same = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":true,\"status\":\"pass\",\"count\":3,\"timestamp\":\"2026-12-31T23:59:59Z\",\"elapsed_ms\":95,\"session_id\":\"s2\",\"port\":9090,\"meta\":{\"req_id\":\"r2\"}}"}]}}"#
+    let eq = compare_mcp_json_texts(base_mcp, cand_same, ["meta.req_id"])?
+    assert eq.ok && eq.equivalent && !eq.regressed && eq.verdict == "equivalent"
+    assert eq.baseline_unwrapped_mcp && eq.candidate_unwrapped_mcp
+    assert eq.added_count == 0u64 && eq.removed_count == 0u64 && eq.changed_count == 0u64
+
+    // Regression: count changed, new error added, field removed
+    let cand_reg = r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"ok\":false,\"status\":\"fail\",\"error\":\"500 Internal Server Error\",\"timestamp\":\"2026-12-31\",\"elapsed_ms\":50,\"session_id\":\"s3\",\"port\":9090,\"meta\":{\"req_id\":\"r3\"}}"}],"isError":true}}"#
+    let reg = compare_mcp_json_texts(base_mcp, cand_reg, ["meta.req_id"])?
+    assert !reg.ok && !reg.equivalent && reg.regressed && reg.verdict == "regressed"
+    assert reg.new_errors.len() >= 1u64
+    assert reg.changed_count >= 2u64 && reg.removed_count == 1u64 && reg.added_count == 1u64
+
+    // Pure fix: baseline error resolved in candidate
+    let base_err = r#"{"ok":false,"error":"timeout","items":[1,2]}"#
+    let cand_fix = r#"{"ok":true,"items":[1,2]}"#
+    let fix = compare_mcp_json_texts(base_err, cand_fix, [])?
+    assert fix.ok && !fix.regressed && fix.verdict == "fixed" && fix.fixed_errors.len() == 1u64
+
+    // Truncated / malformed JSON must fail with malformed_json
+    assert (try compare_mcp_json_texts("{\"ok\":true", "{}", [])) is .Err(e1) && e1.code == "malformed_json"
+    assert (try compare_mcp_json_texts("{}", "{\"ok\":", [])) is .Err(e2) && e2.code == "malformed_json"
+    let bad_inner = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true"}]}}"#
+    assert (try compare_mcp_json_texts(bad_inner, "{}", [])) is .Err(e3) && e3.code == "malformed_json"
+}

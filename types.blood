@@ -381,7 +381,7 @@ pub fn daemon_request_all_fields() -> Vec<str> {
         "duration_ms", "ramp_ms", "mode", "max_error_pct", "ignore_status", "confirm_remote", "load_urls",
         "auth_clone", "save_baseline_dir", "diff_only", "diff_threshold_pct", "ready", "net", "scenario_json",
         "control_url", "control_file", "assert_roles", "assert_selectors", "scope_selector", "session_owner",
-        "browser_startup_ms",
+        "browser_startup_ms", "cookie_jar", "share_session", "persist_jar",
     ]
 }
 
@@ -397,9 +397,9 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
     } else if cmd == "wait" {
         ["token", "cmd", "session_id", "session_owner", "selector", "wait_text", "gone_text", "gone_selector", "url_contains", "timeout_ms"]
     } else if cmd == "open" || cmd == "nav" {
-        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "read_only", "settle_ms", "timeout_ms", "ready", "browser_startup_ms"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "read_only", "settle_ms", "timeout_ms", "ready", "browser_startup_ms", "cookie_jar", "share_session", "persist_jar"]
     } else if cmd == "map" {
-        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready", "browser_startup_ms"]
+        ["token", "cmd", "session_id", "session_owner", "url", "viewport", "include_elements", "settle_ms", "timeout_ms", "ready", "browser_startup_ms", "cookie_jar", "share_session", "persist_jar"]
     } else if cmd == "check" {
         [
             "token", "cmd", "session_id", "session_owner", "url", "viewport", "viewports", "timeout_ms", "settle_ms", "warn_ms",
@@ -407,6 +407,7 @@ pub fn daemon_cmd_valid_fields(cmd: str) -> Vec<str> {
             "runs", "clear_errors", "steps_json", "baseline_path", "save_baseline_dir", "diff_only",
             "diff_threshold_pct", "html_report_path", "disable_html_report", "portable_html", "ready",
             "control_url", "control_file", "assert_roles", "assert_selectors", "scope_selector", "browser_startup_ms",
+            "cookie_jar", "share_session", "persist_jar",
         ]
     } else if cmd == "audit" {
         [
@@ -1170,6 +1171,8 @@ pub struct CheckReport {
     pub visual_items: Vec<VisualItem> = [],
     @std.Json(omit_empty)
     pub visual_diff: Option<VisualDiffReport> = .None,
+    @std.Json(omit_empty)
+    pub cookie_jar: Option<CookieJarReceipt> = .None,
 }
 
 @derive(std.Json)
@@ -1198,6 +1201,8 @@ pub struct SessionInfo {
     pub browser_startup_ms: u64 = 0u64,
     pub navigation_ms: u64 = 0u64,
     pub app_ready_ms: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub cookie_jar: Option<CookieJarReceipt> = .None,
 }
 
 @derive(std.Json)
@@ -1362,6 +1367,13 @@ pub struct DaemonRequest {
     pub session_owner: str = "",
     @std.Json(omit_empty)
     pub browser_startup_ms: Option<u64> = .None,
+    // New in 1.8.0. Sent only when used, so an older daemon keeps accepting other requests.
+    @std.Json(omit_empty)
+    pub cookie_jar: str = "",
+    @std.Json(omit_empty)
+    pub share_session: str = "",
+    @std.Json(omit_empty)
+    pub persist_jar: Option<bool> = .None,
 }
 
 pub fn empty_daemon_request(token: str, cmd: str) -> DaemonRequest {

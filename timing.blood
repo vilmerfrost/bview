@@ -1,0 +1,528 @@
+namespace bview
+
+// F79 + V04: Approved Repeated Endpoint Timings (`bview timing` / `bview bench-endpoint`)
+// - Strict host allowlist: defaults to loopback (`localhost`, `127.0.0.1`, `::1`); arbitrary external hosts
+//   are refused unless explicitly approved via `--allow-host HOST`.
+// - Runs `K` warmups + `N` timed HTTP/HTTPS or headless-Chrome fetches.
+// - Reports p50, p95, min, max, mean ms, HTTP status counts, split connect/browser vs app response time,
+//   optional `--cookie-jar` / `--share-session` scoping, and optional `bsafe.handle.HandleEnvelope` (`--handle`).
+
+pub struct TimingOptions {
+    pub url: str,
+    pub runs: u64 = 5u64,
+    pub warmup: u64 = 1u64,
+    pub mode: str = "http",
+    pub allow_hosts: Vec<str> = [],
+    pub cookie_jar: str = "",
+    pub share_session: str = "",
+    pub persist_jar: bool = false,
+    pub session_owner: str = "",
+    pub timeout_ms: u64 = 10000u64,
+    pub state_dir: str = "",
+    pub emit_handle: bool = false,
+}
+
+@derive(std.Json)
+pub struct TimingReport {
+    pub ok: bool,
+    pub url: str,
+    pub host: str,
+    pub mode: str,
+    pub warmup_runs: u64,
+    pub runs: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+    pub connect_mean_ms: f64,
+    pub connect_p50_ms: f64,
+    pub browser_ms: f64,
+    pub app_response_mean_ms: f64,
+    pub app_response_p50_ms: f64,
+    pub app_response_p95_ms: f64,
+    pub status_codes: Map<str, u64>,
+    pub samples_ms: Vec<f64>,
+    @std.Json(omit_empty)
+    pub cookie_jar: Option<CookieJarReceipt> = .None,
+    @std.Json(omit_empty)
+    pub handle_envelope: str = "",
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+priv struct TimingHandlePayload {
+    pub url: str,
+    pub host: str,
+    pub mode: str,
+    pub warmup_runs: u64,
+    pub runs: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+    pub connect_mean_ms: f64,
+    pub browser_ms: f64,
+    pub app_response_mean_ms: f64,
+}
+
+pub fn enforce_timing_host_allowlist(
+    url: str,
+    allow_hosts: Vec<str>,
+) -> ParsedHttpUrl fails { BviewError } {
+    let parsed = parse_http_url(url)?
+    let host_norm = normalize_host_for_cookie(parsed.host)
+    if is_loopback_host(parsed.host) {
+        return parsed
+    }
+    for raw in allow_hosts {
+        let allowed = normalize_host_for_cookie(raw)
+        if !allowed.is_empty() && allowed == host_norm {
+            return parsed
+        }
+    }
+    fail berr(
+        "host_not_allowed",
+        "refusing unapproved external host '${host_norm}' (pass --allow-host ${host_norm} to approve)",
+    )
+}
+
+fn round3(v: f64) -> f64 {
+    ((v * 1000.0 + 0.5).to_i64()).to_f64() / 1000.0
+}
+
+fn us_to_ms_3(us: u64) -> f64 {
+    round3(us.to_f64() / 1000.0)
+}
+
+fn timing_percentile_ms(sorted_us: Vec<u64>, pct: u64) -> f64 {
+    let n = sorted_us.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let idx = ((n * pct + 99u64) / 100u64)
+    let clamped = if idx == 0u64 { 0u64 } else if idx > n { n - 1u64 } else { idx - 1u64 }
+    us_to_ms_3(sorted_us[clamped])
+}
+
+fn timing_mean_ms(vals_us: Vec<u64>) -> f64 {
+    let n = vals_us.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sum: u64 = 0u64
+    for v in vals_us {
+        sum = sum + v
+    }
+    round3((sum.to_f64() / n.to_f64()) / 1000.0)
+}
+
+fn parse_set_cookie_lines_from_headers(hdr_bytes: [u8], default_domain: str, default_path: str) -> Vec<StoredCookie> {
+    let out: Vec<StoredCookie> = Vec.new()
+    let text = std.text.from_utf8_lossy(hdr_bytes)
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if ascii_lower(line).starts_with("set-cookie:") {
+            let val = str_slice_copy(line, 11u64, line.len()).trim()
+            if parse_set_cookie_header(val, default_domain, default_path) is .Some(sc) {
+                out.push(move sc)
+            }
+        }
+    }
+    out
+}
+
+// Single fresh HTTP/1.1 fetch returning (status, timed_out, io_err, connect_us, app_us, set_cookies)
+fn timed_single_http_fetch(
+    addr: std.sys.SocketAddr,
+    parsed: ParsedHttpUrl,
+    req_bytes: [u8],
+    timeout_ms: u64,
+) -> (u64, bool, bool, u64, u64, Vec<StoredCookie>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let overall_start = std.sys.Clock.now()
+    let deadline_ns = overall_start + timeout_ms * 1000000u64
+    let ts = std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64() + 1i64, nsec: 0i64 }
+    let c0 = std.sys.Clock.now()
+    let fd_res = try { std.sys.Net.connect(addr, .Some(ts))? }
+    let fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            let dt = (std.sys.Clock.now() - c0) / 1000u64
+            let timed = std.sys.Clock.now() >= deadline_ns
+            return (0u64, timed, !timed, dt, 0u64, Vec.new())
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let connect_us = (std.sys.Clock.now() - c0) / 1000u64
+
+    let app_t0 = std.sys.Clock.now()
+    if (try { std.sys.Net.send(fd, req_bytes)? }).is_err() {
+        let dt = (std.sys.Clock.now() - app_t0) / 1000u64
+        return (0u64, false, true, connect_us, dt, Vec.new())
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+    let hdr_end: u64 = 0u64
+    let parsed_hdr: Option<ParsedRespHeaders> = .None
+    let cookies: Vec<StoredCookie> = Vec.new()
+    let timed_out = false
+
+    while true {
+        if parsed_hdr.is_none() {
+            if find_bytes(rx.view_of(), 0u64, crlfcrlf) is .Some(pos) {
+                hdr_end = pos + 4u64
+                let hb = rx.view_of()[0u64..hdr_end]
+                parsed_hdr = .Some(parse_resp_headers(hb))
+                cookies = parse_set_cookie_lines_from_headers(hb, parsed.host, url_path_only(parsed.path))
+            }
+        }
+        if parsed_hdr is .Some(h) {
+            if h.content_length >= 0i64 && rx.len() >= hdr_end + h.content_length.to_u64() {
+                break
+            }
+            if h.chunked && check_chunked_complete(rx.view_of(), hdr_end).is_some() {
+                break
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem_ms = (deadline_ns - now_ns) / 1000000u64 + 1u64
+        let readable = match try { poll_readable(fd, rem_ms)? } { .Ok(r) => r, .Err(_) => false }
+        if !readable {
+            timed_out = true
+            break
+        }
+        let n: u64 = match try { std.sys.Net.recv(fd, mut rx)? } { .Ok(got) => got, .Err(_) => 0u64 }
+        if n == 0u64 { break }
+    }
+    let app_us = (std.sys.Clock.now() - app_t0) / 1000u64
+    match parsed_hdr {
+        .Some(h) if h.status > 0u64 => {
+            if timed_out && h.content_length >= 0i64 {
+                (0u64, true, false, connect_us, app_us, move cookies)
+            } else {
+                (h.status, false, false, connect_us, app_us, move cookies)
+            }
+        },
+        _ => (0u64, timed_out, !timed_out, connect_us, app_us, move cookies),
+    }
+}
+
+fn build_timing_handle_envelope(rep: TimingReport, now_wall_ms: u64) -> str {
+    let origin_hash = bsafe.handle.scope_hash([rep.host.clone(), url_path_only(rep.url)])
+    let cfg_hash = bsafe.handle.tree_fingerprint([rep.mode.clone(), "${rep.runs}", "${rep.warmup_runs}", rep.host.clone()])
+    let payload = TimingHandlePayload {
+        url: clean_network_url(rep.url),
+        host: rep.host.clone(),
+        mode: rep.mode.clone(),
+        warmup_runs: rep.warmup_runs,
+        runs: rep.runs,
+        succeeded: rep.succeeded,
+        failed: rep.failed,
+        min_ms: rep.min_ms,
+        p50_ms: rep.p50_ms,
+        p95_ms: rep.p95_ms,
+        max_ms: rep.max_ms,
+        mean_ms: rep.mean_ms,
+        connect_mean_ms: rep.connect_mean_ms,
+        browser_ms: rep.browser_ms,
+        app_response_mean_ms: rep.app_response_mean_ms,
+    }
+    let env = bsafe.handle.HandleEnvelope {
+        kind: .Custom { name: "timing" },
+        handle_id: "bview-timing-${now_wall_ms}",
+        repo_hash: origin_hash,
+        tree_hash: cfg_hash,
+        created_epoch_ms: now_wall_ms,
+        ok: rep.ok,
+        summary: "timing ${rep.host} runs=${rep.runs} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms",
+        payload_json: std.json.encode(payload),
+    }
+    match try { bsafe.handle.encode_envelope(env)? } {
+        .Ok(encoded) => encoded,
+        .Err(_) => "",
+    }
+}
+
+pub fn run_endpoint_timing(
+    opts: TimingOptions,
+) -> TimingReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { BviewError } {
+    if opts.runs == 0u64 || opts.runs > 1000u64 {
+        fail berr("invalid_runs", "--runs must be between 1 and 1000")
+    }
+    if opts.warmup > 100u64 {
+        fail berr("invalid_warmup", "--warmup must be between 0 and 100")
+    }
+    let mode = if opts.mode.trim().is_empty() { "http" } else { ascii_lower(opts.mode.trim()) }
+    if mode != "http" && mode != "browser" {
+        fail berr("invalid_mode", "unknown timing --mode '${mode}' (expected http or browser)")
+    }
+
+    let parsed = enforce_timing_host_allowlist(opts.url, opts.allow_hosts)?
+    let timer = std.time.Timer.start()
+    let timeout_ms = if opts.timeout_ms == 0u64 { 10000u64 } else { opts.timeout_ms }
+
+    // Optional explicit cookie jar (scoped, never implicit!)
+    let jar_target = resolve_cookie_jar_target(opts.cookie_jar, opts.share_session, opts.state_dir)?
+    let jar = CookieJarFile { owner: opts.session_owner.trim() }
+    let has_jar = false
+    let jar_path = ""
+    let jar_share = ""
+    let imported_count: u64 = 0u64
+    let exported_count: u64 = 0u64
+    if jar_target is .Some((jp, js)) {
+        has_jar = true
+        jar_path = jp
+        jar_share = js
+        jar = load_cookie_jar(jar_path, opts.session_owner)?
+        for c in jar.cookies {
+            if cookie_matches_url(c, parsed) {
+                imported_count = imported_count + 1u64
+            }
+        }
+    }
+
+    let total_us_list: Vec<u64> = Vec.new()
+    let connect_us_list: Vec<u64> = Vec.new()
+    let app_us_list: Vec<u64> = Vec.new()
+    let samples_ms: Vec<f64> = Vec.new()
+    let status_codes: Map<str, u64> = Map.new()
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let browser_ms_total: f64 = 0.0
+
+    if mode == "http" {
+        let addr = resolve_target_addr(parsed)?
+        let cookie_buf = if has_jar { cookie_jar_header_for_url(jar, parsed) } else { std.bytes.Bytes.new() }
+        defer zeroize_bytes(mut cookie_buf)
+        let req_b = build_http_request_bytes_with_cookie(parsed, cookie_buf.view_of())
+        let req_vec = std.bytes.Bytes.into_vec(move req_b)
+
+        if parsed.scheme == "https" {
+            let tls_client = build_tls_client_for_host(parsed.host)?
+            defer tls.Client.close(move tls_client)
+            let sconn = HttpsKeepAliveConn.new()
+            defer HttpsKeepAliveConn.dispose(move sconn)
+            let origin_key = "${parsed.scheme}://${parsed.host}:${parsed.port}"
+            let total_iters = opts.warmup + opts.runs
+            let idx: u64 = 0u64
+            while idx < total_iters {
+                sconn.close()
+                let (st_code, to, ioe, app_us, conn_us, _) = keepalive_https_get(
+                    mut sconn, origin_key, addr, tls_client, req_vec.view_of(), timeout_ms,
+                )
+                if idx >= opts.warmup {
+                    let tot = conn_us + app_us
+                    total_us_list.push(tot)
+                    connect_us_list.push(conn_us)
+                    app_us_list.push(app_us)
+                    samples_ms.push(us_to_ms_3(tot))
+                    if to || ioe || st_code == 0u64 {
+                        failed = failed + 1u64
+                        let k = if to { "timeout" } else { "error" }
+                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                    } else {
+                        let k = "${st_code}"
+                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                        if st_code >= 200u64 && st_code < 400u64 { succeeded = succeeded + 1u64 } else { failed = failed + 1u64 }
+                    }
+                }
+                idx = idx + 1u64
+            }
+        } else {
+            let total_iters = opts.warmup + opts.runs
+            let idx: u64 = 0u64
+            while idx < total_iters {
+                let (st_code, to, ioe, conn_us, app_us, set_cookies) = timed_single_http_fetch(
+                    addr, parsed, req_vec.view_of(), timeout_ms,
+                )
+                if has_jar && !set_cookies.is_empty() {
+                    for sc in move set_cookies {
+                        if cookie_matches_url(sc, parsed) {
+                            merge_cookie_into_jar(mut jar, move sc)
+                            exported_count = exported_count + 1u64
+                        }
+                    }
+                    let next_cb = cookie_jar_header_for_url(jar, parsed)
+                    let next_rb = build_http_request_bytes_with_cookie(parsed, next_cb.view_of())
+                    zeroize_bytes(mut next_cb)
+                    req_vec = std.bytes.Bytes.into_vec(move next_rb)
+                }
+                if idx >= opts.warmup {
+                    let tot = conn_us + app_us
+                    total_us_list.push(tot)
+                    connect_us_list.push(conn_us)
+                    app_us_list.push(app_us)
+                    samples_ms.push(us_to_ms_3(tot))
+                    if to || ioe || st_code == 0u64 {
+                        failed = failed + 1u64
+                        let k = if to { "timeout" } else { "error" }
+                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                    } else {
+                        let k = "${st_code}"
+                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                        if st_code >= 200u64 && st_code < 400u64 { succeeded = succeeded + 1u64 } else { failed = failed + 1u64 }
+                    }
+                }
+                idx = idx + 1u64
+            }
+        }
+    } else {
+        // Browser timing mode via shared daemon
+        let (st, startup_ms) = ensure_daemon_running_timed(opts.state_dir)?
+        browser_ms_total = startup_ms.to_f64()
+        let client = CdpClient.connect(st.ws_url, 5000u64)?
+        defer CdpClient.close(move client)
+        let sess = session_create(mut client, "timing-${now_ms()}", viewport_desktop())?
+        defer session_close(mut client, sess)
+        if has_jar {
+            imported_count = cookie_jar_import_cdp(mut client, sess.cdp_session_id, opts.url, jar)?
+        }
+        let total_iters = opts.warmup + opts.runs
+        let idx: u64 = 0u64
+        while idx < total_iters {
+            let nav_t = std.time.Timer.start()
+            let nav_res = try { session_navigate_settled(mut client, mut sess, opts.url, timeout_ms, 1000u64)? }
+            let wall_us = nav_t.elapsed_ms() * 1000u64
+            if idx >= opts.warmup {
+                match nav_res {
+                    .Ok(_) => {
+                        let nav_us = sess.last_page_load_ms * 1000u64
+                        let app_us = sess.last_content_ready_ms * 1000u64
+                        total_us_list.push(wall_us)
+                        connect_us_list.push(nav_us)
+                        app_us_list.push(app_us)
+                        samples_ms.push(us_to_ms_3(wall_us))
+                        let st_code = sess.last_http_status
+                        let k = if st_code > 0i64 { "${st_code}" } else { "200" }
+                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                        if st_code == 0i64 || (st_code >= 200i64 && st_code < 400i64) {
+                            succeeded = succeeded + 1u64
+                        } else {
+                            failed = failed + 1u64
+                        }
+                    },
+                    .Err(_) => {
+                        total_us_list.push(wall_us)
+                        connect_us_list.push(wall_us)
+                        app_us_list.push(0u64)
+                        samples_ms.push(us_to_ms_3(wall_us))
+                        failed = failed + 1u64
+                        status_codes.insert("error", (status_codes.lookup("error") ?? 0u64) + 1u64)
+                    },
+                }
+            }
+            idx = idx + 1u64
+        }
+        if has_jar {
+            exported_count = cookie_jar_export_cdp(mut client, sess.cdp_session_id, opts.url, mut jar)?
+        }
+    }
+
+    let jar_receipt: Option<CookieJarReceipt> = if has_jar {
+        if exported_count > 0u64 || opts.persist_jar {
+            save_cookie_jar(jar_path, mut jar, opts.persist_jar, jar_share, opts.state_dir)?
+        }
+        .Some(cookie_jar_receipt(jar, imported_count, exported_count))
+    } else {
+        .None
+    }
+
+    let sorted_tot = total_us_list.clone()
+    sorted_tot.sort()
+    let sorted_conn = connect_us_list.clone()
+    sorted_conn.sort()
+    let sorted_app = app_us_list.clone()
+    sorted_app.sort()
+
+    let min_ms = if sorted_tot.is_empty() { 0.0 } else { us_to_ms_3(sorted_tot[0]) }
+    let max_ms = if sorted_tot.is_empty() { 0.0 } else { us_to_ms_3(sorted_tot[sorted_tot.len() - 1u64]) }
+    let p50_ms = timing_percentile_ms(sorted_tot, 50u64)
+    let p95_ms = timing_percentile_ms(sorted_tot, 95u64)
+    let mean_ms = timing_mean_ms(total_us_list)
+    let conn_mean = timing_mean_ms(connect_us_list)
+    let conn_p50 = timing_percentile_ms(sorted_conn, 50u64)
+    let app_mean = timing_mean_ms(app_us_list)
+    let app_p50 = timing_percentile_ms(sorted_app, 50u64)
+    let app_p95 = timing_percentile_ms(sorted_app, 95u64)
+
+    let rep = TimingReport {
+        ok: failed == 0u64 && succeeded == opts.runs,
+        url: clean_network_url(opts.url),
+        host: normalize_host_for_cookie(parsed.host),
+        mode,
+        warmup_runs: opts.warmup,
+        runs: opts.runs,
+        succeeded,
+        failed,
+        min_ms,
+        p50_ms,
+        p95_ms,
+        max_ms,
+        mean_ms,
+        connect_mean_ms: conn_mean,
+        connect_p50_ms: conn_p50,
+        browser_ms: if opts.mode == "browser" { browser_ms_total } else { conn_mean },
+        app_response_mean_ms: app_mean,
+        app_response_p50_ms: app_p50,
+        app_response_p95_ms: app_p95,
+        status_codes,
+        samples_ms,
+        cookie_jar: jar_receipt,
+        handle_envelope: "",
+        elapsed_ms: timer.elapsed_ms(),
+    }
+    if opts.emit_handle {
+        rep.handle_envelope = build_timing_handle_envelope(rep, wall_now_ms())
+    }
+    rep
+}
+
+pub fn format_timing_human(rep: TimingReport) -> str {
+    let tag = if rep.ok { "PASS" } else { "FAIL" }
+    let h_part = if rep.handle_envelope.is_empty() { "" } else { " handle=ok" }
+    "bview timing [${tag}] ${rep.url} mode=${rep.mode} warmup=${rep.warmup_runs} runs=${rep.runs} ok=${rep.succeeded} fail=${rep.failed} min=${rep.min_ms}ms p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms max=${rep.max_ms}ms mean=${rep.mean_ms}ms connect=${rep.connect_mean_ms}ms app=${rep.app_response_mean_ms}ms${h_part}"
+}
+
+test "v180 timing host allowlist and handle envelope" {
+    // Loopback allowed by default
+    let p1 = enforce_timing_host_allowlist("http://127.0.0.1:8080/health", [])?
+    assert p1.host == "127.0.0.1"
+    let p2 = enforce_timing_host_allowlist("http://localhost:3000/api", [])?
+    assert p2.host == "localhost"
+    let p3 = enforce_timing_host_allowlist("http://[::1]:3000/api", [])?
+    assert p3.host == "[::1]"
+
+    // Arbitrary external host refused by default
+    assert (try enforce_timing_host_allowlist("https://example.com/api", [])) is .Err(e) && e.code == "host_not_allowed"
+    // Approved external host accepted
+    let p4 = enforce_timing_host_allowlist("https://api.example.com/v1", ["api.example.com"])?
+    assert p4.host == "api.example.com"
+    // Unrelated allowlisted host still refuses other external hosts
+    assert (try enforce_timing_host_allowlist("https://evil.example.com/v1", ["api.example.com"])) is .Err(e2) && e2.code == "host_not_allowed"
+
+    // Verify HandleEnvelope roundtrip via bsafe.handle.decode_envelope
+    let rep = TimingReport {
+        ok: true, url: "http://127.0.0.1:8080/ping", host: "127.0.0.1", mode: "http",
+        warmup_runs: 1u64, runs: 5u64, succeeded: 5u64, failed: 0u64,
+        min_ms: 0.4, p50_ms: 0.6, p95_ms: 1.1, max_ms: 1.2, mean_ms: 0.7,
+        connect_mean_ms: 0.2, connect_p50_ms: 0.2, browser_ms: 0.2,
+        app_response_mean_ms: 0.5, app_response_p50_ms: 0.4, app_response_p95_ms: 0.9,
+        status_codes: Map.new(), samples_ms: [0.4, 0.5, 0.6, 0.8, 1.2],
+        elapsed_ms: 5u64,
+    }
+    let env_str = build_timing_handle_envelope(rep, 1700000000000u64)
+    assert !env_str.is_empty()
+    let decoded = bsafe.handle.decode_envelope(env_str)?
+    assert decoded.ok && decoded.kind == bsafe.handle.HandleKind.Custom { name: "timing" }
+    assert decoded.payload_json.contains("\"p50_ms\":0.6")
+}

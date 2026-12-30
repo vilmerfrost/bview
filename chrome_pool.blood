@@ -1055,6 +1055,7 @@ pub fn run_doctor_owner_opts(state_dir: str, cleanup: bool, session_owner: str) 
                                 let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
                                 let _ = stop_daemon(state_dir)
                                 kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
+                                cleanup_ephemeral_cookie_jars(state_dir)
                                 cleaned_d = cleaned_d + 1u64
                                 cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
                             } else if remaining_s > 0u64 {
@@ -1085,6 +1086,7 @@ pub fn run_doctor_owner_opts(state_dir: str, cleanup: bool, session_owner: str) 
                                         let before_chrome = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).len()
                                         let _ = stop_daemon(state_dir)
                                         kill_remaining_chrome_pids(st.chrome_pid, st.user_data_dir)
+                                        cleanup_ephemeral_cookie_jars(state_dir)
                                         cleaned_d = cleaned_d + 1u64
                                         cleaned_c = cleaned_c + (if before_chrome > 0u64 { before_chrome } else { 1u64 })
                                     } else {
@@ -1102,6 +1104,8 @@ pub fn run_doctor_owner_opts(state_dir: str, cleanup: bool, session_owner: str) 
                     }
                 }
             }
+        } else {
+            cleanup_ephemeral_cookie_jars(state_dir)
         }
     }
     let bin_opt = find_chrome_binary()
