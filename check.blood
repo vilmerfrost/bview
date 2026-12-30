@@ -865,8 +865,8 @@ pub fn execute_pre_check_steps(
     if ran_any {
         let re_settle = if settle_ms == 0u64 { 150u64 } else if settle_ms > 2000u64 { 2000u64 } else { settle_ms }
         // The steps may have left the page that the caller's rule describes. Quiet polling stays ignored.
-        let after = ReadyRules { ignore_polling: sess.ready.ignore_polling || sess.ready.has_condition() }
-        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, re_settle, after)?
+        sess.ready = ReadyRules { ignore_polling: sess.ready.ignore_polling || sess.ready.has_condition() }
+        let sr = wait_for_page_settle(mut client, sess.cdp_session_id, re_settle, sess.ready)?
         sess.record_settle(sr)
     }
 }
@@ -1277,6 +1277,7 @@ pub fn session_check_opts(
     let report = CheckReport {
         ok: is_ok,
         ready: is_ready,
+        settle_reason: client.settle_reason(sess),
         status: status_str,
         network_error: net_err,
         url: page_url,
@@ -1426,6 +1427,7 @@ pub fn session_check_multi_viewport_existing(
     let page_slow_reqs: Vec<SlowRequestInfo> = Vec.new()
     let all_ready = true
     let first_net_err = sess.last_network_error.clone()
+    let first_reason = ""
     let final_url = clean_network_url(sess.url)
 
     let first_vp = true
@@ -1477,6 +1479,9 @@ pub fn session_check_multi_viewport_existing(
             }
         }
         vp_names.push(vp.name.clone())
+        if first_reason.is_empty() && !rep.settle_reason.is_empty() {
+            first_reason = rep.settle_reason.clone()
+        }
         if !rep.ready {
             all_ready = false
         }
@@ -1537,6 +1542,7 @@ pub fn session_check_multi_viewport_existing(
     let merged = CheckReport {
         ok: is_ok,
         ready: eff_ready,
+        settle_reason: first_reason,
         status: status_str,
         network_error: first_net_err,
         url: final_url,
@@ -1672,10 +1678,14 @@ pub fn run_check_multi_viewport_opts(
     let seen_slow_urls: Map<str, bool> = Map.new()
     let all_ready = true
     let first_net_err = ""
+    let first_reason = ""
     let final_url = clean_network_url(url)
 
     for res in move results {
         let rep = res?
+        if first_reason.is_empty() && !rep.settle_reason.is_empty() {
+            first_reason = rep.settle_reason.clone()
+        }
         if !rep.ready {
             all_ready = false
         }
@@ -1744,6 +1754,7 @@ pub fn run_check_multi_viewport_opts(
     let merged = CheckReport {
         ok: is_ok,
         ready: eff_ready,
+        settle_reason: first_reason,
         status: status_str,
         network_error: first_net_err,
         url: final_url,

@@ -643,6 +643,9 @@ fn format_check_human(rep: CheckReport) -> str {
     if !rep.network_error.is_empty() {
         b.push_str("  network_error: ${rep.network_error}\n")
     }
+    if !rep.ready && !rep.settle_reason.is_empty() {
+        b.push_str("  settle_reason: ${rep.settle_reason}\n")
+    }
     if !rep.raw_bugs_path.is_empty() {
         b.push_str("  raw_bugs_path: ${rep.raw_bugs_path}\n")
     }

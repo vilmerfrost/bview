@@ -63,6 +63,17 @@ test "v160 HTTPS load verifies the certificate against a real TLS server" {
                 std.sys.Stdio.eprintln("https ${leaf}/${ca}: 2xx=${rep.status_2xx} errors=${rep.errors} connect=${rep.avg_connect_ms}ms p50=${rep.p50_ms}ms rps=${rep.req_per_sec}")
                 if works {
                     assert rep.status_2xx > 0u64 && rep.errors == 0u64
+                    if leaf == "good" {
+                        // Same endpoint and trust store, but the certificate covers only localhost.
+                        let mixed = run_load_http(LoadOptions {
+                            url: "", urls_csv: "https://localhost:${port}/,https://127.0.0.1:${port}/",
+                            users: 2u64, duration_ms: 400u64, ramp_ms: 0i64, mode: "http",
+                            max_error_pct: 100u64, confirm_remote: false, timeout_ms: 4000u64,
+                        })?
+                        assert mixed.per_url.len() == 2u64
+                        assert mixed.per_url[0].status_2xx > 0u64 && mixed.per_url[0].errors == 0u64
+                        assert mixed.per_url[1].status_2xx == 0u64 && mixed.per_url[1].errors > 0u64
+                    }
                 } else {
                     // An unknown CA or a wrong host name must never yield a response
                     assert rep.status_2xx == 0u64 && rep.errors > 0u64

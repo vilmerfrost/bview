@@ -1368,8 +1368,6 @@ pub fn run_site_audit(
     let orig_vp = sess.viewport.clone()
     let orig_ro = sess.read_only
     let orig_ready = sess.ready.clone()
-    sess.ready = eff_opts.ready.clone()
-    sess.ready.ignore_polling = sess.ready.ignore_polling || orig_ready.ignore_polling
     if eff_opts.read_only {
         sess.read_only = true
     }
@@ -1415,6 +1413,9 @@ pub fn run_site_audit(
         if fs_exists_ok(cancel_flag_path) {
             break
         }
+        // A step can consume the wait rule on one page. Each navigation starts fresh.
+        sess.ready = eff_opts.ready.clone()
+        sess.ready.ignore_polling = sess.ready.ignore_polling || orig_ready.ignore_polling
         let slug = route_slug(u)
         let prev_sc: u64 = seen_slugs.lookup(slug) ?? 0u64
 
@@ -1550,25 +1551,12 @@ pub fn run_site_audit(
             ri = ri + 1u64
         }
 
-        if !eff_opts.steps_json.is_empty() {
-            let st_res = try { execute_pre_check_steps(mut client, mut sess, eff_opts.steps_json, u, eff_opts.settle_ms)? }
-            if st_res is .Err(e) {
-                if use_existing {
-                    match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
-                        .Ok(_) => (),
-                        .Err(_) => (),
-                    }
-                    sessions.insert(sess.session_id.clone(), move sess)
-                } else {
-                    session_close(mut client, sess)
-                }
-                fail e
-            }
-        }
-
         let page_visual = visual.clone()
         page_visual.page_url = u.clone()
         let chk_res = try {
+            if !eff_opts.steps_json.is_empty() {
+                execute_pre_check_steps(mut client, mut sess, eff_opts.steps_json, u, eff_opts.settle_ms)?
+            }
             session_check_multi_viewport_existing(
                 mut client,
                 mut sess,
@@ -1593,6 +1581,8 @@ pub fn run_site_audit(
             .Ok(r) => move r,
             .Err(e) => {
                 if use_existing {
+                    sess.ready = orig_ready
+                    sess.read_only = orig_ro
                     match try { session_set_viewport(mut client, mut sess, orig_vp)? } {
                         .Ok(_) => (),
                         .Err(_) => (),

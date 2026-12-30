@@ -12,7 +12,7 @@
 - **`bview scenario` finds race conditions** by releasing held API responses in every order. See [Race conditions](#race-conditions).
 - **`bview report` writes one redacted Markdown evidence card.** See [Evidence cards](#evidence-cards).
 - **The daemon listens on a private Unix socket** instead of a TCP port. The kernel checks the user on both ends. `BVIEW_IPC=tcp` brings back loopback TCP.
-- **HTTPS load tests use AWS-LC**, linked statically. No system OpenSSL is needed at run time.
+- **HTTPS load tests use AWS-LC**, linked statically. No system OpenSSL is needed at run time. With `--urls`, each HTTPS host gets its own client for SNI and certificate verification.
 
 **After an upgrade from 1.5.x**, run `bview down` once when no session is in use, and restart MCP clients. A 1.5.x daemon keeps working for the old commands, but it refuses the new options and names that fix.
 
@@ -55,6 +55,7 @@ Every version keeps to these invariants:
 - Chrome stays strictly headless (`--headless=new`). No window opens, no Dock icon bounces, and nothing steals focus.
 - It uses an isolated temporary profile (`0700`), never your personal browser profile, and Chrome binds strictly to `127.0.0.1:<ephemeral>`.
 - The daemon listens on a `0600` Unix socket in a `0700` directory: `<state dir>/ipc/daemon.sock`, or `/tmp/bview-<uid>/` when that path is too long. Both ends check the other's user through the kernel, the client also checks the daemon's PID, and every request carries a token. `BVIEW_IPC=tcp` selects loopback TCP. bview also falls back to it when no socket can be bound. `bview status --json` shows which one is in use as `ipc`.
+- bview creates the state directory with mode `0700` and sets `state.json` to `0600` on every save. If startup fails after the daemon records its Chrome process, bview stops that browser.
 - **Parallel sessions & per-session busy protection:** Each `--session ID` gets its own isolated CDP `BrowserContext` AND its own dedicated WebSocket connection inside the concurrent daemon worker pool, so parallel agents or desktop + mobile sessions run concurrently without blocking, clobbering, or colliding (including serialized cold-start locking so parallel launches attach to ONE daemon). Concurrent requests targeting the **same** busy `--session ID` receive structured `status: "busy"` (with `elapsed_ms`, `active_op`, `progress`, `run_dir`, `still_running: true`) — bview NEVER kills an active daemon or spawns a duplicate! `bview doctor --cleanup` cleanly stops orphaned/stale daemons AND idle `0`-session daemons (leaving `daemon=false, chrome_procs=0`), while keeping busy daemons with active sessions or running audits alive (`skipped_busy: true`).
 - Every logical `--session` gets its own isolated CDP `Target.createBrowserContext`. Calling any session-operating command other than `open` (or `login` with `url`) with a missing or closed `--session` returns `ok: false, status: "session_lost", error_code: "session_lost"`.
 - `Authorization`, `Bearer`, `Cookie`, `Set-Cookie`, `X-API-Key`, and `input[type=password]` values are redacted across all CLI, MCP, console, and network outputs — and every visible password input box is masked with a solid dark redaction rectangle on all screenshots.
@@ -140,9 +141,9 @@ bview map --session s --wait-selector "#results" --wait-api "/api/jobs"
 | `--ignore-polling` | the network is quiet, apart from GET requests that the page repeats. Stays on for the session |
 
 - `--wait-*` flags combine, and all of them must hold. They replace the network rule, not the page rules: fonts, images and loading indicators must still finish. So a spinner still fails the check.
-- An unmet rule gives `ready:false` with `"settle_reason":"waiting_for(text=...)"`, and `check` exits 1.
+- An unmet rule gives `ready:false` with `"settle_reason":"waiting_for(text=...)"`, and `check` exits 1. The text and JSON reports show the first nonempty `settle_reason` across viewports.
 - A repeat counts as polling only for an XHR/fetch GET that already finished on this page. A navigation or a write (such as a POST) resets this, because the page then reads real new data. A long poll that never answers is not a repeat, so use a `--wait-*` flag for it.
-- With `check <url> --steps`, the rule applies to the page before the steps. Add a `wait` step for the page after them.
+- With `check` or `audit`, `--wait-*` applies before `--steps` on each page. After a step runs, viewport checks allow the original text or element to disappear. Use a `wait` step for the new page state.
 - MCP takes the same rules as one object: `"ready":{"text":"...","selector":"...","api":"...","ignore_polling":true}`.
 
 ## Race conditions

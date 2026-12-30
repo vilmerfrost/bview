@@ -254,8 +254,12 @@ test "v160 socket fallbacks: long paths, loose directories and TCP trust" {
         defer std.sys.Fs.close_quiet(move shared)
         std.sys.set_file_mode(shared, 0o644u32)?
         assert ipc_name(tcp) == "tcp" && !daemon_state_trusted(loose, tcp) && daemon_state_trusted(real, tcp)
-        set_file_0600_quiet(state_file_path(loose))
+        save_daemon_state(loose, tcp)?
+        assert mode_bits(state_file_path(loose), .File) == .Some(0o600u32)
         assert daemon_state_trusted(loose, tcp)
+        let nested = tmp.join("parent/state")?
+        save_daemon_state(nested, tcp)?
+        assert mode_bits(nested, .Dir) == .Some(0o700u32)
         // State written by 1.5.x has no socket_path and still decodes
         let old = std.json.decode<DaemonState>(r#"{"daemon_pid":5,"daemon_port":4000,"token":"t","chrome_pid":6,"chrome_port":7,"chrome_bin":"","ws_url":"","user_data_dir":""}"#)?
         assert old.socket_path.is_empty() && old.version.is_empty() && old.daemon_port == 4000u16

@@ -1475,6 +1475,7 @@ struct PreparedLoadTarget {
     origin_key: str,
     scheme: str,
     host: str,
+    tls_index: u64 = 0u64,
     addr: std.sys.SocketAddr,
     req_bytes: Vec<u8>,
 }
@@ -1526,21 +1527,31 @@ fn ramp_sleep_interruptible(
     }
 }
 
+fn close_load_clients(move clients: Vec<tls.Client>) {
+    Vec.drain_with(move clients) { move client => tls.Client.close(move client) }
+}
+
 pub fn run_load_http_with_cookie(
     opts: LoadOptions,
     cookie_header: [u8],
 ) -> LoadReport needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { BviewError } {
     let targets = prepare_load_targets(opts, cookie_header)?
     let target_urls: Vec<str> = Vec.new()
-    let any_tls = false
-    let tls_host = ""
-    for tg in targets {
-        target_urls.push(tg.url.clone())
-        if tg.scheme == "https" {
-            any_tls = true
-            if tls_host.is_empty() {
-                tls_host = tg.host.clone()
+    // The client binds both SNI and certificate verification to its server name.
+    let clients: Vec<tls.Client> = Vec.new_linear()
+    defer close_load_clients(move clients)
+    let by_host: Map<str, u64> = Map.new()
+    for i in 0u64..targets.len() {
+        target_urls.push(targets[i].url.clone())
+        if targets[i].scheme == "https" {
+            let host = targets[i].host.clone()
+            let index = if by_host.lookup(host) is .Some(idx) { idx } else {
+                let next = clients.len()
+                clients.push_linear(build_tls_client_for_host(host)?)
+                by_host.insert(move host, next)
+                next
             }
+            targets[i].tls_index = index
         }
     }
     let users = if opts.users == 0u64 { 1u64 } else { opts.users }
@@ -1559,10 +1570,7 @@ pub fn run_load_http_with_cookie(
     let outcomes: Vec<WorkerOutcome> = Vec.new()
     let elapsed: u64 = 0u64
 
-    if any_tls {
-        let tls_client = build_tls_client_for_host(tls_host)?
-        defer tls.Client.close(move tls_client)
-
+    if !clients.is_empty() {
         let timer = std.time.Timer.start()
         let deadline_ns = std.sys.Clock.now() + opts.duration_ms * 1000000u64
 
@@ -1602,7 +1610,7 @@ pub fn run_load_http_with_cookie(
                     first_ns = req_start_ns
                 }
                 let (status, timed, io_err, dt_us, c_us, opened) = if tg.scheme == "https" {
-                    keepalive_https_get(mut sconn, tg.origin_key, tg.addr, tls_client, tg.req_bytes.view_of(), timeout_ms)
+                    keepalive_https_get(mut sconn, tg.origin_key, tg.addr, clients[tg.tls_index], tg.req_bytes.view_of(), timeout_ms)
                 } else {
                     keepalive_http_get(mut hconn, tg.origin_key, tg.addr, tg.req_bytes.view_of(), timeout_ms)
                 }

@@ -9,6 +9,15 @@ const POLL_HTML: str = r##"<!doctype html><html><head><meta charset="utf-8"><lin
 <script>const poll = async () => { await (await fetch('/api/jobs?_=' + Date.now())).json(); }; setInterval(poll, 120); poll();
 setTimeout(() => { state.textContent = '3 jobs running'; }, 600);</script></body></html>"##
 
+// A premature click leaves a spinner. This also checks that audit reapplies the wait on page two.
+const WAIT_STEP_HTML: str = r##"<!doctype html><html lang="en"><head><link rel="icon" href="data:,"><title>Jobs</title></head>
+<body style="background:white;color:black"><h1>Jobs</h1><p id="state">Starting</p><button id="wipe" style="min-height:40px">Clear state</button>
+<script>const item = document.getElementById('state');
+setTimeout(() => { item.textContent = '3 jobs running' }, 650);
+document.getElementById('wipe').onclick = () => {
+  if (item.textContent === '3 jobs running') item.remove(); else item.className = 'spinner';
+};</script></body></html>"##
+
 const POLL_STUCK_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="data:,"><title>Stuck</title></head><body><h1>Stuck</h1><div class="spinner" style="width:40px;height:40px;background:#ccc"></div>
 <script>setInterval(() => fetch('/api/jobs?_=' + Date.now()), 120);</script></body></html>"##
 
@@ -35,6 +44,7 @@ const CALLS_HTML: str = r##"<!doctype html><html><head><link rel="icon" href="da
 fn v160_response(target: str) -> FixtureResp {
     let path = url_path_only(target)
     let html = if path == "/poll" { POLL_HTML } else if path == "/stuck" { POLL_STUCK_HTML } else if path == "/spa" { SPA_NAV_HTML }
+        else if path.starts_with("/wait-step/") { WAIT_STEP_HTML }
         else if path.starts_with("/race/") { RACE_HTML } else if path == "/calls" { CALLS_HTML }
         else if path == "/new" { "<!doctype html><link rel=icon href=data:,><h1>New page</h1>" } else { "" }
     if !html.is_empty() {
@@ -131,11 +141,32 @@ fn v160_ipc_part(lab: V160Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Proces
     ], "${status} ${refused}")
 }
 
-fn v160_tcp_part(lab: V160Lab) -> (bool, str) needs { std.sys.Process } {
+fn v160_tcp_part(lab: V160Lab) -> (bool, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Start with a loose state file in a shared directory. TCP must trust the rewritten file.
+    let dir = lab.w.state_dir.clone()
+    if (try { std.sys.Fs.create_dir_mode(dir, 0o755u32)? }).is_err() { return (false, "TCP state directory") }
+    let path = state_file_path(dir)
+    if try { std.sys.Fs.open(path, .CreateNew)? } is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try { std.sys.set_file_mode(fd, 0o644u32)? }).is_err() { return (false, "TCP state permissions") }
+    } else { return (false, "TCP state file") }
     let (up, _) = w2c_cli(lab.w, ["up"])
+    let .Some(st) = load_daemon_state(dir) else { return (false, "TCP state not trusted") }
+    let private = mode_bits(path, .File) == .Some(0o600u32)
     let (_, status) = w2c_cli(lab.w, ["status"])
     let (opened, _) = w2c_cli(lab.w, ["open", "${lab.w.base_url}/new"])
-    v160_verdict([("tcp up", up == 0u8 && opened == 0u8), ("tcp named", status.contains("\"ipc\":\"tcp\"") && !status.contains("\"daemon_port\":0,"))], status)
+    // Abort after state publication without sleeping through a startup timeout.
+    kill_quiet(st.daemon_pid, std.sys.SIGKILL)
+    cleanup_startup_chrome(dir, st.daemon_pid)
+    let t = std.time.Timer.start()
+    while t.elapsed_ms() < 2000u64 && !collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).is_empty() {
+        std.time.sleep(std.time.millis(50i64))
+    }
+    let clean = collect_live_chrome_pids(st.chrome_pid, st.user_data_dir).is_empty()
+    if !clean && pid_is_alive(st.chrome_pid) { kill_quiet(st.chrome_pid, std.sys.SIGKILL) }
+    fs_remove_tree_quiet(st.user_data_dir)
+    v160_verdict([("tcp up", up == 0u8 && opened == 0u8), ("private state", private), ("no orphan Chrome", clean),
+        ("tcp named", status.contains("\"ipc\":\"tcp\"") && !status.contains("\"daemon_port\":0,"))], status)
 }
 
 fn check_41_v160_socket_ipc() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
@@ -159,23 +190,31 @@ fn v160_ready_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.Fs,
     let (_, text) = w2c_cli(w, ["open", poll.clone(), "--session", "c", "--wait-text", "3 jobs running"])
     let (_, seen) = w2c_cli(w, ["eval", "document.querySelector('#state').textContent", "--session", "c"])
     let (api_code, api) = w2c_cli(w, ["check", poll.clone(), "--wait-api", "/api/jobs", "--wait-selector", "#state"])
-    let (never_code, never) = w2c_cli(w, ["check", poll.clone(), "--wait-text", "4 jobs running", "--settle-ms", "900"])
+    let (_, polling) = w2c_cli(w, ["check", poll.clone(), "--session", "a", "--viewports", "desktop", "--settle-ms", "1200"])
+    let (never_code, never) = w2c_cli(w, ["check", poll.clone(), "--viewports", "desktop,iphone15", "--wait-text", "4 jobs running", "--settle-ms", "900"])
     // Rules must not hide a page that is still loading
     let (stuck_code, stuck) = w2c_cli(w, ["check", "${w.base_url}/stuck", "--ignore-polling", "--wait-text", "Stuck", "--settle-ms", "900"])
     let (bad_code, bad) = w2c_cli(w, ["open", poll.clone(), "--wait-selector", "#["])
     // Steps that change the page must not leave the first page's rule waiting
     let (steps_code, steps) = w2c_cli(w, ["check", poll.clone(), "--wait-text", "3 jobs running", "--steps", "[{\"action\":\"fill\",\"selector\":\"#q\",\"value\":\"x\"},{\"action\":\"click\",\"selector\":\"#wipe\"}]"])
+    let wipe = "[{\"action\":\"click\",\"selector\":\"#wipe\"}]"
+    let (session_code, session) = w2c_cli(w, ["check", poll.clone(), "--session", "c", "--viewports", "desktop", "--wait-text", "3 jobs running", "--steps", wipe.clone()])
+    let pages = "${w.base_url}/wait-step/one,${w.base_url}/wait-step/two"
+    let (audit_code, audit) = w2c_cli(w, ["audit", pages, "--viewports", "desktop", "--wait-text", "3 jobs running", "--steps", wipe])
     let (lost_code, _) = w2c_cli(w, ["console", "--wait-text", "x"])
     let (m_out, m_err) = w2c_mcp_call(w.state_dir, "bview_open", "{\"url\":${json_quote(poll)},\"session_id\":\"m\",\"ready\":{\"ignore_polling\":true,\"text\":\"3 jobs\"}}")
     v160_verdict([
-        ("default says why", plain.contains("\"ready\":false") && plain.contains("--ignore-polling")),
+        ("default says why", plain.contains("\"ready\":false") && plain.contains("\"settle_reason\":") && plain.contains("--ignore-polling")),
+        ("polling check hint", polling.contains("\"settle_reason\":") && (try { std.json.decode<CheckReport>(polling)? }) is .Ok(p) && p.settle_reason.contains("--ignore-polling")),
         ("ignore polling", quiet.contains("\"ready\":true") && quiet_ms < 3000u64), ("sticky", kept.contains("\"ready\":true") && kept.contains("\"settle_capped\":false")),
         ("wait text", text.contains("\"ready\":true") && seen.contains("3 jobs running")), ("wait api", api_code == 0u8 && api.contains("\"status\":\"pass\"")),
-        ("unmet text fails", never_code == 1u8 && never.contains("SETTLE_CAPPED") && never.contains("waiting_for(text=4 jobs running)")),
+        ("unmet text fails", never_code == 1u8 && never.contains("SETTLE_CAPPED") && never.contains("\"settle_reason\":\"waiting_for(text=4 jobs running)\"")),
+        ("session steps consume wait", session_code == 0u8 && session.contains("\"ready\":true")),
+        ("audit steps consume wait", audit_code == 0u8 && (try { std.json.decode<AuditReport>(audit)? }) is .Ok(a) && a.ready && a.pages_checked == 2u64),
         ("spinner still blocks", stuck_code == 1u8 && stuck.contains("STUCK_LOADING")), ("bad selector", bad_code == 1u8 && bad.contains("invalid_args")),
         ("steps after a rule", steps_code == 0u8 && steps.contains("\"status\":\"pass\"")), ("misplaced rule", lost_code == 2u8),
         ("mcp ready", !m_err && m_out.contains("\"ready\":true")),
-    ], "quiet=${quiet_ms}ms ${steps} ${plain} ${never}")
+    ], "quiet=${quiet_ms}ms audit=${audit_code} ${audit} ${steps} ${plain} ${never}")
 }
 
 fn check_42_v160_readiness() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
