@@ -1007,7 +1007,7 @@ pub fn write_raw_bugs_sidecar(
     let pid = std.sys.Process.pid()
     let ts = now_ms()
     let path = std.path.join(dir, "bugs-${pid}-${ts}-${hex}.json")
-    let payload = std.json.encode(bugs)
+    let payload = redact_text(std.json.encode(bugs))
     try {
         std.sys.write_text(path, payload)?
     } catch {
@@ -1235,7 +1235,7 @@ pub fn session_check_opts(
                 kind: "SLOW_REQUEST",
                 severity: "medium",
                 viewport: sess.viewport.name.clone(),
-                selector: sr_item.url.clone(),
+                selector: clean_network_url(sr_item.url),
                 label: "${sr_item.method} ${sr_item.duration_ms}ms",
                 detail: "request took ${sr_item.duration_ms}ms (warn_ms=${warn_ms}ms${uf_note})",
                 x: 0.0,

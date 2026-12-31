@@ -133,8 +133,9 @@ const EVAL_ROLE_ASSERTIONS_JS_PREFIX: str = r#"((specs, scopeSel) => {
     if (!el || el.nodeType !== 1) return false;
     let cur = el;
     while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
       const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) === 0) return false;
       cur = cur.parentElement;
     }
     const r = el.getBoundingClientRect();
@@ -332,7 +333,7 @@ pub fn run_role_scoped_assertions(
                 severity: "high",
                 viewport: viewport_name.clone(),
                 page: page_path.clone(),
-                selector: sel,
+                selector: redact_text(sel),
                 label: redact_text(r.assertion),
                 detail: redact_text(r.detail),
                 x: 0.0,

@@ -6385,7 +6385,7 @@ fn check_40_browser_actions(base_url: str) -> TortureCaseResult needs { std.sys.
 }
 
 // `--only 1,5,41` runs those checks. An empty selection means the full suite.
-pub const TORTURE_TOTAL: u64 = 55u64
+pub const TORTURE_TOTAL: u64 = 56u64
 
 pub fn parse_torture_selection(csv: str) -> Vec<u64> fails { BviewError } {
     let out: Vec<u64> = Vec.new()
@@ -6499,6 +6499,7 @@ pub fn run_torture_suite(only: Vec<u64>) -> TortureReport needs { std.sys.Env, s
         if torture_wants(only, 53u64) { cases.push(check_53_v180_shared_cookie_session_and_teardown()) }
         if torture_wants(only, 54u64) { cases.push(check_54_v180_approved_endpoint_timing_and_host_allowlist()) }
         if torture_wants(only, 55u64) { cases.push(check_55_v180_export_sanitize_and_mcp_compare_offline()) }
+        if torture_wants(only, 56u64) { cases.push(check_56_v0701_polish_redaction_wait_text_and_json_cli_errors()) }
 
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move srv_task)

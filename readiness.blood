@@ -86,16 +86,85 @@ fn poll_key(method: str, url: str) -> str {
 // In-page test shared by `wait` and the readiness rules. Returns '1' or the first unmet condition.
 fn wait_condition_js(opts: WaitOptions) -> str {
     "(() => {
+      const visCache = new Map();
       function isVis(el) {
-        if (!el) return false;
+        if (!el || el.nodeType !== 1) return false;
+        if (visCache.has(el)) return visCache.get(el);
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          if (cur.hasAttribute && cur.hasAttribute('hidden')) { visCache.set(el, false); return false; }
+          const cs = getComputedStyle(cur);
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+            visCache.set(el, false);
+            return false;
+          }
+          const op = parseFloat(cs.opacity);
+          if (op === 0 || op < 0) { visCache.set(el, false); return false; }
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+        const ownCs = getComputedStyle(el);
+        if (ownCs && ownCs.display === 'contents') {
+          visCache.set(el, true);
+          return true;
+        }
+        if (typeof el.checkVisibility === 'function') {
+          if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+            visCache.set(el, false);
+            return false;
+          }
+        }
+        const r = el.getBoundingClientRect();
+        const ok = r.width > 0 && r.height > 0;
+        visCache.set(el, ok);
+        return ok;
+      }
+      const blockCache = new Map();
+      function nearestBlock(el) {
+        if (!el) return null;
+        if (blockCache.has(el)) return blockCache.get(el);
         let cur = el;
         while (cur && cur.nodeType === 1) {
           const cs = getComputedStyle(cur);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+          if (cs && cs.display !== 'inline' && cs.display !== 'contents') {
+            blockCache.set(el, cur);
+            return cur;
+          }
           cur = cur.parentElement;
         }
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        blockCache.set(el, document.body);
+        return document.body;
+      }
+      function visibleBodyText() {
+        if (!document.body) return '';
+        const skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, TITLE: 1 };
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        let prevBlock = null;
+        let node = walker.nextNode();
+        while (node) {
+          const val = node.nodeValue || '';
+          if (val.length > 0) {
+            const p = node.parentElement;
+            if (p && !skip[p.tagName] && isVis(p)) {
+              let ok = true;
+              const pcs = getComputedStyle(p);
+              if (pcs && pcs.display === 'contents') {
+                const rg = document.createRange();
+                rg.selectNodeContents(node);
+                const rr = rg.getBoundingClientRect();
+                ok = rr.width > 0 || rr.height > 0;
+              }
+              if (ok) {
+                const blk = nearestBlock(p);
+                if (prevBlock && blk !== prevBlock) parts.push('\\n');
+                parts.push(val);
+                prevBlock = blk;
+              }
+            }
+          }
+          node = walker.nextNode();
+        }
+        return parts.join('');
       }
       const sel = ${json_quote(opts.selector_or_ms)};
       if (sel) {
@@ -105,9 +174,18 @@ fn wait_condition_js(opts: WaitOptions) -> str {
       const wantText = ${json_quote(opts.text)};
       const goneText = ${json_quote(opts.gone_text)};
       if (wantText || goneText) {
-        const bodyTxt = document.body ? (document.body.innerText || '') : '';
-        if (wantText && !bodyTxt.includes(wantText)) return 'text=' + wantText;
-        if (goneText && bodyTxt.includes(goneText)) return 'gone_text=' + goneText;
+        const rawVis = visibleBodyText();
+        const normVis = rawVis.replace(/\\s+/g, ' ').trim();
+        if (wantText) {
+          const wantNorm = wantText.replace(/\\s+/g, ' ').trim();
+          const found = rawVis.includes(wantText) || (wantNorm.length > 0 && normVis.includes(wantNorm));
+          if (!found) return 'text=' + wantText;
+        }
+        if (goneText) {
+          const goneNorm = goneText.replace(/\\s+/g, ' ').trim();
+          const still = rawVis.includes(goneText) || (goneNorm.length > 0 && normVis.includes(goneNorm));
+          if (still) return 'gone_text=' + goneText;
+        }
       }
       const goneSel = ${json_quote(opts.gone_selector)};
       if (goneSel) {
@@ -268,4 +346,24 @@ test "v160 network filters by route, status, method and time" {
     for bad in ["6xx", "abc", "99", "200,", "4x"] {
         assert (try select_network_entries(all, false, NetFilter { status: bad.clone() }, now)).is_err()
     }
+}
+
+test "v0701 wait_condition_js checks self and ancestor opacity and visibility" {
+    let js = wait_condition_js(WaitOptions {
+        selector_or_ms: "",
+        text: "Dashboard Ready",
+        gone_text: "",
+        gone_selector: "",
+        url_contains: "",
+        timeout_ms: 1000u64,
+    })
+    assert js.contains("parseFloat(cs.opacity)")
+    assert js.contains("cur.parentElement")
+    assert js.contains("cs.display === 'none'")
+    assert js.contains("cs.visibility === 'hidden'")
+    assert js.contains("cs.visibility === 'collapse'")
+    assert js.contains("hasAttribute('hidden')")
+    assert js.contains("checkVisibility")
+    assert js.contains("createTreeWalker")
+    assert !js.contains("document.body.innerText")
 }

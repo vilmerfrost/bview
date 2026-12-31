@@ -35,15 +35,34 @@ test "cli_contract_bview" {
             let bad: Vec<(Vec<str>, str)> = [
                 (["check", "--unknown"], "--unknown"),
                 (["check", "--session"], "--session"),
-                (["check", "--session", "--json"], "--session"),
-                (["check", "--json", "--json"], "--json"),
                 (["check"], "target"),
-                (["timing", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
-                (["bench-endpoint", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
+                (["timing", "http://127.0.0.1/", "--runs", "0"], "runs"),
             ]
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?
                 assert error.contains(name) && error.contains("Try bview ")
+            }
+            let bad_json: Vec<(Vec<str>, str)> = [
+                (["check", "--unknown", "--json"], "--unknown"),
+                (["--json", "check", "--unknown"], "--unknown"),
+                (["check", "--session", "--json"], "--session"),
+                (["check", "--json", "--session"], "--session"),
+                (["check", "--json", "--json"], "--json"),
+                (["check", "--session", "a", "--session", "b", "--json"], "--session"),
+                (["check", "--json"], "target"),
+                (["timing", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
+                (["bench-endpoint", "--json", "http://127.0.0.1/", "--runs", "0"], "runs"),
+            ]
+            for (args, name) in bad_json {
+                let output = cli_run(args, std.sys.Env.var("HOME") ?? "", ["BLOODTOOLS_TELEMETRY=0"])?
+                assert cli_code(output) == 2u8
+                let out_txt = std.text.from_utf8_lossy(output.stdout).trim()
+                let err_txt = std.text.from_utf8_lossy(output.stderr).trim()
+                assert err_txt.is_empty()
+                let v = std.json.Value.parse(out_txt)?
+                assert v.get_view("ok") is .Some(okv) && okv == .Bool { value: false }
+                assert v.get_view("error") is .Some(ev) && (ev.as_str_view() ?? "").contains(name)
+                assert v.get_view("code") is .Some(cv) && !(cv.as_str_view() ?? "").is_empty()
             }
         }
     }

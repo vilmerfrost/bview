@@ -4,6 +4,7 @@ namespace bview
 // #53: Explicit shared-cookie session reuse across two local requests + zero raw cookie leakage + clean teardown (0 Chrome left)
 // #54: Approved repeated endpoint timing (--runs 5 --warmup 1 --handle) + refusal of unapproved external host + scoped --cookie-jar
 // #55: export-sanitize (0 leaked bytes across headers/cookies/query params/home paths) + mcp-compare regression & malformed JSON exit 2 + fast offline timing
+// #56: v0.7.0.1 polish — P0 secret query/userinfo redaction across all outputs, P1 --wait-text self+ancestor opacity:0/visibility, P1 --json invalid CLI flag structured exit 2
 
 const V180_COOKIE_SECRET: str = "bv_secret_cookie_5399_xyz"
 
@@ -89,6 +90,37 @@ fn serve_v180_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sy
         }
         return
     }
+    if path == "/polish-redaction" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Token Test ?token=TITLE_TOK_999&page=2</title></head><body><main><h1>Redaction Check</h1></main><script>
+fetch('/polish-api-fail?token=API_TOK_444&client_secret=API_CS_555&page=2&sort=asc');
+console.error('auth failed at https://alice:PASS_666@127.0.0.1/cb?code=OAUTH_777&id_token=ID_888&q=hello');
+</script></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
+    if path == "/polish-api-fail" {
+        send_http_response(conn, FixtureResp { status: "500 Internal Server Error", content_type: "application/json", extra_headers: "", body: "{\"ok\":false,\"error\":\"boom\"}" })
+        return
+    }
+    if path == "/wait-opacity-stuck" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Opacity Stuck</title></head><body><main>
+<h1>Opacity Fixtures</h1>
+<div id="self-zero" style="opacity:0">Ghost Ready</div>
+<section id="anc-zero" style="opacity:0"><div class="inner"><span style="opacity:1">Ancestor Ghost</span></div></section>
+<div id="vis-collapse" style="visibility:collapse">Collapse Ghost</div>
+<div id="attr-hidden" hidden>Attr Hidden Ghost</div>
+</main></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
+    if path == "/wait-opacity-reveal" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Opacity Reveal</title></head><body><main>
+<section id="wrap" style="opacity:0"><div><p id="msg">Now Visible</p></div></section>
+<script>setTimeout(() => { document.getElementById('wrap').style.opacity = '1'; }, 300);</script>
+</main></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
     send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
 }
 
@@ -135,8 +167,10 @@ fn with_v180_lab(
                     v180_shared_cookie_part(lab)
                 } else if part == 54u64 {
                     v180_timing_part(lab)
-                } else {
+                } else if part == 55u64 {
                     v180_offline_sanitize_and_compare_part(lab)
+                } else {
+                    v0701_polish_part(lab)
                 }
                 res.passed = ok
                 res.detail = detail
@@ -572,4 +606,117 @@ fn v180_offline_sanitize_and_compare_part(lab: V180Lab) -> (bool, str) needs { s
 
 fn check_55_v180_export_sanitize_and_mcp_compare_offline() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     with_v180_lab("v180_export_sanitize_and_mcp_compare_offline", 55u64)
+}
+
+fn run_cli_split(w: W2cEnv, args: Vec<str>) -> (u8, str, str) needs { std.sys.Process } {
+    let out = match try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: w.bin.clone(),
+            args: args.clone(),
+            cwd: "",
+            env: .Some(w.env_list.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 15000000000u64,
+        })?
+    } {
+        .Ok(o) => move o,
+        .Err(_) => return (255u8, "", ""),
+    }
+    let code: u8 = match out.status { .Code { code: c } => c, _ => 255u8 }
+    (code, std.text.from_utf8_lossy(out.stdout).trim(), std.text.from_utf8_lossy(out.stderr).trim())
+}
+
+fn v0701_polish_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = lab.w.clone()
+
+    // Part A (P0): Redact ?token= and all secret query params + userinfo across open, check (JSON+text),
+    // network, console, audit, raw bugs sidecar while preserving non-secret query params (?page=2&sort=asc&q=hello).
+    let dirty_url = "${w.base_url}/polish-redaction?token=POLISH_TOK_111&api_key=POLISH_AK_222&sv=2024-01-01&se=2027-01-01&sp=rwd&sig=POLISH_SIG_333&page=2&sort=asc&q=hello"
+    let (op_rc, op_out) = w2c_cli(w, ["open", dirty_url.clone(), "--session", "red", "--settle-ms", "500"])
+    let (_, net_out) = w2c_cli(w, ["network", "--session", "red", "--all-network"])
+    let (_, con_out) = w2c_cli(w, ["console", "--session", "red"])
+    let (chk_rc, chk_json) = w2c_cli(w, ["check", dirty_url.clone(), "--viewports", "desktop", "--settle-ms", "500"])
+    let (_, chk_txt_out, chk_txt_err) = run_cli_split(w, ["check", dirty_url.clone(), "--viewports", "desktop", "--settle-ms", "500", "--state-dir", w.state_dir.clone()])
+    let (_, aud_json) = w2c_cli(w, ["audit", dirty_url.clone(), "--viewports", "desktop", "--settle-ms", "500"])
+
+    let sidecar_blob = ""
+    if try { std.json.decode<CheckReport>(chk_json)? } is .Ok(crep) {
+        if !crep.raw_bugs_path.is_empty() {
+            let raw_opt: Option<str> = try { std.sys.Fs.read_text(crep.raw_bugs_path)? }
+            sidecar_blob = raw_opt ?? ""
+        }
+    }
+    let all_blobs = "${op_out}\n${net_out}\n${con_out}\n${chk_json}\n${chk_txt_out}\n${chk_txt_err}\n${aud_json}\n${sidecar_blob}"
+    let zero_leaks = true
+    for leak in [
+        "POLISH_TOK_111", "POLISH_AK_222", "POLISH_SIG_333", "2024-01-01", "2027-01-01", "sp=rwd",
+        "API_TOK_444", "API_CS_555", "PASS_666", "OAUTH_777", "ID_888", "TITLE_TOK_999", "alice:",
+    ] {
+        if all_blobs.contains(leak) { zero_leaks = false }
+    }
+    let preserves_safe = chk_json.contains("page=2") && chk_json.contains("sort=asc") && chk_json.contains("q=hello")
+        && chk_json.contains("[REDACTED]") && op_rc == 0u8 && chk_rc == 1u8
+    let group_fields_ok = chk_json.contains("\"pattern\":") && chk_json.contains("\"sample_selector\":") && chk_json.contains("\"summary\":")
+
+    // Part B (P1): --wait-text ignores self opacity:0, ancestor opacity:0, visibility:collapse, [hidden],
+    // and waits until opacity transitions to 1!
+    let stuck_url = "${w.base_url}/wait-opacity-stuck"
+    let (s1_rc, s1_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Ghost Ready", "--settle-ms", "650"])
+    let (s2_rc, s2_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Ancestor Ghost", "--settle-ms", "650"])
+    let (s3_rc, s3_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Collapse Ghost", "--settle-ms", "650"])
+    let (s4_rc, s4_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Attr Hidden Ghost", "--settle-ms", "650"])
+    let self_op_blocked = s1_rc == 1u8 && s1_out.contains("\"ready\":false") && s1_out.contains("waiting_for(text=Ghost Ready)")
+    let anc_op_blocked = s2_rc == 1u8 && s2_out.contains("\"ready\":false") && s2_out.contains("waiting_for(text=Ancestor Ghost)")
+    let extra_hid_blocked = s3_rc == 1u8 && s3_out.contains("\"ready\":false") && s4_rc == 1u8 && s4_out.contains("\"ready\":false")
+
+    let rev_t = std.time.Timer.start()
+    let (rev_rc, rev_out) = w2c_cli(w, ["open", "${w.base_url}/wait-opacity-reveal", "--session", "wop", "--wait-text", "Now Visible", "--settle-ms", "3000"])
+    let rev_ms = rev_t.elapsed_ms()
+    let (_, rev_op) = w2c_cli(w, ["eval", "getComputedStyle(document.getElementById('wrap')).opacity", "--session", "wop"])
+    let reveal_ok = rev_rc == 0u8 && rev_out.contains("\"ready\":true") && rev_ms >= 220u64 && rev_op.contains("\"1\"")
+
+    // Part C (P1): --json emits valid structured JSON error with exit 2 for invalid/unknown/duplicate/missing-value flags
+    let json_cases: Vec<(Vec<str>, str)> = [
+        (["check", "--bogus", "--json"], "--bogus"),
+        (["--json", "check", "--bogus"], "--bogus"),
+        (["check", "--json", "--json"], "--json"),
+        (["check", "--session", "a", "--session", "b", "--json"], "--session"),
+        (["check", "--session", "--json"], "--session"),
+        (["check", "--json", "--session"], "--session"),
+        (["check", "--runs", "0", "--json"], "runs"),
+        (["check", "--json"], "target"),
+    ]
+    let json_cli_ok = true
+    let bad_case_info = ""
+    for (cargs, want) in json_cases {
+        let (rc, sout, serr) = run_cli_split(w, cargs)
+        let parsed_ok = match try { std.json.Value.parse(sout)? } {
+            .Ok(v) => (v.get_view("ok") is .Some(ov) && ov == .Bool { value: false })
+                && (v.get_view("error") is .Some(ev) && (ev.as_str_view() ?? "").contains(want))
+                && (v.get_view("code") is .Some(cv) && !(cv.as_str_view() ?? "").is_empty()),
+            .Err(_) => false,
+        }
+        if rc != 2u8 || !serr.is_empty() || !parsed_ok {
+            json_cli_ok = false
+            bad_case_info = "rc=${rc} out=${sout} err=${serr}"
+        }
+    }
+    let (plain_rc, plain_out, plain_err) = run_cli_split(w, ["check", "--bogus"])
+    let plain_cli_ok = plain_rc == 2u8 && plain_out.is_empty() && plain_err.contains("--bogus") && plain_err.contains("Try bview ")
+
+    v170_verdict([
+        ("P0 zero secret leaks across open/check/network/console/audit/text/sidecar", zero_leaks),
+        ("P0 preserves non-secret query params and populates grouped fields", preserves_safe && group_fields_ok),
+        ("P1 --wait-text rejects self opacity:0", self_op_blocked),
+        ("P1 --wait-text rejects ancestor opacity:0", anc_op_blocked),
+        ("P1 --wait-text rejects visibility:collapse and [hidden]", extra_hid_blocked),
+        ("P1 --wait-text waits for opacity 0->1 reveal (${rev_ms}ms)", reveal_ok),
+        ("P1 --json emits structured JSON exit 2 for all bad flag shapes", json_cli_ok),
+        ("P1 non---json keeps stderr diagnostics with exit 2", plain_cli_ok),
+    ], "bad_json=${bad_case_info} s1=${s1_out} s2=${s2_out} rev=${rev_out} op=${rev_op}")
+}
+
+fn check_56_v0701_polish_redaction_wait_text_and_json_cli_errors() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    with_v180_lab("v0701_polish_redaction_wait_text_and_json_cli_errors", 56u64)
 }

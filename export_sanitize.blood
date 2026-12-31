@@ -106,33 +106,7 @@ pub fn is_export_secret_field(key: str) -> bool {
 }
 
 pub fn is_export_secret_query_key(key: str) -> bool {
-    let l = ascii_lower(key.trim())
-    if l.is_empty() { return false }
-    l == "token"
-        || l == "access_token"
-        || l == "refresh_token"
-        || l == "id_token"
-        || l == "auth_token"
-        || l == "auth"
-        || l == "api_key"
-        || l == "apikey"
-        || l == "api-key"
-        || l == "x-api-key"
-        || l == "key"
-        || l == "password"
-        || l == "passwd"
-        || l == "pwd"
-        || l == "secret"
-        || l == "client_secret"
-        || l == "session"
-        || l == "session_id"
-        || l == "sessionid"
-        || l == "sid"
-        || l == "jwt"
-        || l == "sig"
-        || l == "signature"
-        || l.starts_with("x-auth-")
-        || bsafe.redact.is_secret_key(l)
+    is_secret_query_key(key)
 }
 
 fn is_jwt_char(b: u8) -> bool {
@@ -180,11 +154,12 @@ fn redact_jwt_segments(s: str, mut hit: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-// Redact sensitive query parameters (?token=..., &api_key=..., &password=..., &session_id=...)
+// Redact sensitive query/fragment parameters (?token=..., &api_key=..., #id_token=..., &sv=...&se=...&sp=...)
 fn redact_query_string_secrets(s: str, mut count: u64) -> str {
-    if !s.contains("=") || (!s.contains("?") && !s.contains("&")) {
+    if !s.contains("=") || (!s.contains("?") && !s.contains("&") && !s.contains("#")) {
         return s.clone()
     }
+    let lower = ascii_lower(s)
     let bytes: [u8] = s
     let n = bytes.len()
     let out = std.bytes.Bytes.with_capacity(n + 16u64)
@@ -192,22 +167,27 @@ fn redact_query_string_secrets(s: str, mut count: u64) -> str {
     let i: u64 = 0u64
     let changed = false
     while i < n {
-        if bytes[i] == '?' || bytes[i] == '&' {
-            let k_start = i + 1u64
+        if bytes[i] == '?' || bytes[i] == '&' || bytes[i] == '#' {
+            let k_start = if bytes[i] == '&' && match_ci_at(lower, i, "&amp;") { i + 5u64 } else { i + 1u64 }
             let k_end = k_start
-            while k_end < n && bytes[k_end] != '=' && bytes[k_end] != '&' && bytes[k_end] != '#' && bytes[k_end] > ' ' && bytes[k_end] != '"' && bytes[k_end] != '\'' {
+            while k_end < n && is_query_key_byte(bytes[k_end]) {
                 k_end = k_end + 1u64
             }
-            if k_end > k_start && k_end < n && bytes[k_end] == '=' {
+            if k_end > k_start && k_end < n && bytes[k_end] == '='
+                && (k_end + 1u64 >= n || bytes[k_end + 1u64] != '=')
+            {
                 let key = str_slice_copy(s, k_start, k_end)
                 let v_start = k_end + 1u64
-                let v_end = v_start
-                while v_end < n && bytes[v_end] != '&' && bytes[v_end] != '#' && bytes[v_end] > ' ' && bytes[v_end] != '"' && bytes[v_end] != '\'' && bytes[v_end] != ')' && bytes[v_end] != ']' && bytes[v_end] != '}' {
-                    v_end = v_end + 1u64
-                }
-                if v_end > v_start && is_export_secret_query_key(key) {
-                    let cur_val = str_slice_copy(s, v_start, v_end)
-                    if cur_val != bsafe.redact.MARK {
+                if is_export_secret_query_key(key) {
+                    if match_ci_at(lower, v_start, "[redacted]") {
+                        i = v_start + 10u64
+                        continue
+                    }
+                    let v_end = v_start
+                    while v_end < n && !is_query_val_end(bytes[v_end]) {
+                        v_end = v_end + 1u64
+                    }
+                    if v_end > v_start {
                         out.push_bytes(bytes[from..v_start])
                         out.push_str(bsafe.redact.MARK)
                         from = v_end

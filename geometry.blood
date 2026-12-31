@@ -1574,7 +1574,7 @@ pub fn build_map_report_opts(
             aria_description: clean_aria,
             href: clean_href,
             r#region: reg,
-            selector: it.selector.clone(),
+            selector: redact_text(it.selector),
             input_type: it.input_type.clone(),
             x: it.x,
             y: it.y,
@@ -1906,22 +1906,25 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
     let key_to_idx: Map<str, u64> = Map.new()
 
     for b in bugs {
-        let page_key = b.page.clone()
+        let page_key = redact_text(b.page)
+        let clean_sel = redact_text(b.selector)
+        let clean_det = redact_text(b.detail)
+        let clean_lbl = redact_text(b.label)
         let (pat, key) = if b.kind == "HTTP_ERROR" || b.kind == "NETWORK_FAILED" {
-            let p = b.selector.clone()
-            (p.clone(), "${page_key}|${b.kind}|${b.label}|${p}")
+            let p = clean_sel.clone()
+            (p.clone(), "${page_key}|${b.kind}|${clean_lbl}|${p}")
         } else if b.kind == "CONSOLE_ERROR" || b.kind == "JS_EXCEPTION" || b.kind == "ASSERTION_FAILED" {
-            let p = if b.selector.is_empty() { b.detail.clone() } else { "${b.selector}: ${b.detail}" }
+            let p = if clean_sel.is_empty() { clean_det.clone() } else { "${clean_sel}: ${clean_det}" }
             (p.clone(), "${page_key}|${b.kind}|${p}")
         } else if b.kind == "SLOW_PAGE" || b.kind == "SLOW_REQUEST" {
-            let p = b.selector.clone()
+            let p = clean_sel.clone()
             (p.clone(), "${page_key}|${b.kind}|${p}")
         } else {
-            let p = normalize_bug_selector(b.selector)
+            let p = normalize_bug_selector(clean_sel)
             (p.clone(), "${page_key}|${b.kind}|${p}")
         }
         let page_prefix = if page_key.is_empty() { "" } else { "[${page_key}] " }
-        let human_lbl = truncate_label_48(if !b.label.is_empty() { b.label.clone() } else { b.selector.clone() })
+        let human_lbl = truncate_label_48(if !clean_lbl.is_empty() { clean_lbl.clone() } else { clean_sel.clone() })
         match key_to_idx.get_view(key) {
             .Some(idx_v) => {
                 let gi = idx_v
@@ -1957,9 +1960,9 @@ pub fn group_bugs(bugs: Vec<Bug>) -> Vec<GroupedBug> {
                     label: human_lbl,
                     count: 1u64,
                     viewports: move vps,
-                    sample_selector: b.selector.clone(),
-                    sample_detail: b.detail.clone(),
-                    summary: "${page_prefix}${b.kind}: 1x across 1 viewport(s) (${b.selector})",
+                    sample_selector: clean_sel.clone(),
+                    sample_detail: clean_det,
+                    summary: "${page_prefix}${b.kind}: 1x across 1 viewport(s) (${clean_sel})",
                     diff_status: b.diff_status.clone(),
                     clipping: b.clipping.clone(),
                 })
@@ -2095,7 +2098,7 @@ fn classify_row_misalignments(
                                 kind: "ROW_MISALIGNMENT",
                                 severity: "medium",
                                 viewport: viewport_name.clone(),
-                                selector: it.selector.clone(),
+                                selector: redact_text(it.selector),
                                 label: redact_text(it.label),
                                 detail: "sibling card row misaligned (top drift=${dyi}px, height drift=${dhi}px)",
                                 x: it.x,
@@ -2872,7 +2875,7 @@ fn append_runtime_bugs(
                 kind: "JS_EXCEPTION",
                 severity: "critical",
                 viewport: viewport_name.clone(),
-                selector: c.url.clone(),
+                selector: clean_network_url(c.url),
                 label: "exception",
                 detail: redact_text(c.text),
                 x: 0.0,
@@ -2887,7 +2890,7 @@ fn append_runtime_bugs(
                     kind: "CONSOLE_ERROR",
                     severity: "high",
                     viewport: viewport_name.clone(),
-                    selector: c.url.clone(),
+                    selector: clean_network_url(c.url),
                     label: "console.error",
                     detail: redact_text(c.text),
                     x: 0.0,
@@ -3082,4 +3085,40 @@ test "duplicate item label exempts shared category tags on cards with distinct h
     assert out[0].kind == "DUPLICATE_ITEM_LABEL"
     assert out[0].detail.contains("Untagged")
     assert !out[0].detail.contains("Remote & Fleet")
+}
+
+test "v0701 group_bugs redacts secrets across pattern, selector, summary, and detail" {
+    let dirty: Vec<Bug> = [
+        Bug {
+            kind: "HTTP_ERROR",
+            severity: "critical",
+            viewport: "desktop",
+            page: "/api?token=page_secret_1",
+            selector: "https://bob:pass123@127.0.0.1:8080/api/items?page=2&token=tok_secret_2&sort=asc",
+            label: "GET 500 token=lbl_secret_3",
+            detail: "HTTP 500 api_key=det_secret_4",
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+        },
+        Bug {
+            kind: "CONSOLE_ERROR",
+            severity: "high",
+            viewport: "desktop",
+            page: "/app",
+            selector: "http://127.0.0.1:8080/app.js?sig=sig_secret_5&q=hello",
+            label: "console.error",
+            detail: "failed with client_secret=cs_secret_6 at https://u:pw_secret_7@h/x?code=cd_secret_8",
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+        },
+    ]
+    let grouped = group_bugs(dirty)
+    assert grouped.len() == 2u64
+    let encoded = std.json.encode(grouped)
+    for leak in [
+        "page_secret_1", "bob", "pass123", "tok_secret_2", "lbl_secret_3",
+        "det_secret_4", "sig_secret_5", "cs_secret_6", "pw_secret_7", "cd_secret_8",
+    ] {
+        assert !encoded.contains(leak)
+    }
+    assert encoded.contains("page=2") && encoded.contains("sort=asc") && encoded.contains("q=hello")
+    assert encoded.contains("[REDACTED]")
 }

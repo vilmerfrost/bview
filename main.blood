@@ -739,6 +739,25 @@ pub fn format_error_json(code: str, msg: str) -> str {
     "{\"ok\":false,\"status\":${json_quote(status)},\"error_code\":${json_quote(code)},\"code\":${json_quote(code)},\"error\":${json_quote(redact_text(msg))}}"
 }
 
+pub fn args_want_json(raw_args: Vec<str>) -> bool {
+    for a in raw_args {
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+fn emit_usage_error(json_out: bool, code: str, msg: str) -> u8 needs { std.sys.Stdio } {
+    let safe = redact_text(msg)
+    if json_out {
+        out_println(format_error_json(code, safe))
+    } else {
+        std.sys.Stdio.eprintln("error [${code}]: ${safe}")
+    }
+    2u8
+}
+
 pub fn format_error_json_ctx(state_dir: str, code: str, msg: str, elapsed_ms: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if code != "busy" && code != "daemon_timeout" {
         return format_error_json(code, msg)
@@ -865,8 +884,7 @@ fn format_torture_human(rep: TortureReport) -> str {
 // `bview load`: pure-Blood HTTP/HTTPS or headless-Chrome virtual-user load test
 fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } {
     if pa.pos.is_empty() && pa.urls_csv.is_empty() {
-        std.sys.Stdio.eprintln("usage: bview load <url> [--urls CSV] [--session ID] [--users N] [--duration-ms N] [--ramp-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview load <url> [--urls CSV] [--session ID] [--users N] [--duration-ms N] [--ramp-ms N] [--mode http|browser] [--max-error-pct N] [--ignore-status CSV] [--confirm-remote]")
     }
     let primary_url = if !pa.pos.is_empty() {
         pa.pos[0].clone()
@@ -885,7 +903,7 @@ fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
                 if pa.json_out {
                     out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, 0u64))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 return 1u8
             },
@@ -910,7 +928,7 @@ fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
                     if pa.json_out {
                         out_println(format_error_json_ctx(pa.state_dir, resp.error_code, resp.error_message, rpc_t.elapsed_ms()))
                     } else {
-                        std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
+                        std.sys.Stdio.eprintln("error [${resp.error_code}]: ${redact_text(resp.error_message)}")
                     }
                     return 1u8
                 }
@@ -935,7 +953,7 @@ fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
                 if pa.json_out {
                     out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, rpc_t.elapsed_ms()))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -982,9 +1000,9 @@ fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         },
         .Err(e) => {
             if pa.json_out {
-                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             1u8
         },
@@ -994,15 +1012,13 @@ fn cli_load(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
 // `bview diff`: pixel-diff two PNG files or live URLs
 fn cli_diff(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random } {
     if pa.pos.len() < 2u64 {
-        std.sys.Stdio.eprintln("usage: bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--json]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview diff <a.png|url-a> <b.png|url-b> [--out diff.png] [--viewport desktop|iphone15] [--threshold N] [--json]")
     }
     let vp_res = try { parse_viewport(pa.viewport)? }
     let vp = match move vp_res {
         .Ok(v) => v,
         .Err(e) => {
-            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
-            return 2u8
+            return emit_usage_error(pa.json_out, e.code, e.message)
         },
     }
     let need_chrome = looks_like_url(pa.pos[0]) || looks_like_url(pa.pos[1])
@@ -1011,9 +1027,9 @@ fn cli_diff(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
             .Ok(st) => .Some(st.ws_url),
             .Err(e) => {
                 if pa.json_out {
-                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                    out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 return 1u8
             },
@@ -1036,9 +1052,9 @@ fn cli_diff(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         },
         .Err(e) => {
             if pa.json_out {
-                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             1u8
         },
@@ -1048,8 +1064,7 @@ fn cli_diff(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
 // `bview watch`: re-run visual QA on source edits
 fn cli_watch(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random } {
     if pa.pos.is_empty() || pa.watch_dir.is_empty() {
-        std.sys.Stdio.eprintln("usage: bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview watch <url> --dir <path> [--viewports desktop,iphone15] [--status-file PATH] [--debounce-ms N] [--once] [--json]")
     }
     let vp_csv = if !pa.viewports.is_empty() {
         pa.viewports.clone()
@@ -1062,8 +1077,7 @@ fn cli_watch(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
     let vps = match move vps_res {
         .Ok(v) => move v,
         .Err(e) => {
-            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
-            return 2u8
+            return emit_usage_error(pa.json_out, e.code, e.message)
         },
     }
     let st_res = try { ensure_daemon_running(pa.state_dir)? }
@@ -1071,9 +1085,9 @@ fn cli_watch(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
         .Ok(s) => move s,
         .Err(e) => {
             if pa.json_out {
-                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             return 1u8
         },
@@ -1096,9 +1110,9 @@ fn cli_watch(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
         .Ok(code) => code,
         .Err(e) => {
             if pa.json_out {
-                out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             1u8
         },
@@ -1174,9 +1188,9 @@ fn cli_pool(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
             },
             .Err(e) => {
                 if pa.json_out {
-                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                    out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -1190,8 +1204,7 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
     let cmd = pa.cmd
     if cmd == "open" || cmd == "nav" {
         if pa.pos.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview ${cmd} <url>")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview ${cmd} <url>")
         }
         req.url = pa.pos[0].clone()
     } else if cmd == "compare" {
@@ -1200,8 +1213,7 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
             if !pa.pos.is_empty() {
                 req.url = pa.pos[0].clone()
             } else if req.session_id.is_empty() {
-                std.sys.Stdio.eprintln("usage: bview compare <candidate-url> --control-url <url> | --control-file <json>")
-                return 2u8
+                return emit_usage_error(pa.json_out, "missing_target", "usage: bview compare <candidate-url> --control-url <url> | --control-file <json>")
             }
         } else if pa.pos.len() >= 2u64 {
             let ctrl_arg = pa.pos[0].clone()
@@ -1212,8 +1224,7 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
             }
             req.url = pa.pos[1].clone()
         } else {
-            std.sys.Stdio.eprintln("usage: bview compare <control-url|control.json> <candidate-url> [--viewports desktop,iphone15] [--a11y] [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview compare <control-url|control.json> <candidate-url> [--viewports desktop,iphone15] [--a11y] [--json]")
         }
         if !req.url.is_empty() && req.viewports.is_empty() && !req.viewport.is_empty() {
             req.viewports = req.viewport.clone()
@@ -1238,14 +1249,12 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
             req.urls_csv = pa.pos[0].clone()
         }
         if req.urls_csv.is_empty() || req.role_sessions.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview role-diff --urls CSV --sessions role1:s1,role2:s2 [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview role-diff --urls CSV --sessions role1:s1,role2:s2 [--json]")
         }
     } else if cmd == "audit" {
         if req.urls_csv.is_empty() && req.resume_dir.is_empty() && req.from_repo.is_empty() {
             if pa.pos.is_empty() {
-                std.sys.Stdio.eprintln("usage: bview audit <urls-csv> | --resume <run_dir> | --from-repo <dir> --base-url <url> [--viewports desktop,iphone15] [--session ID] [--async] [--baseline PATH] [--ignore PATH] [--json]")
-                return 2u8
+                return emit_usage_error(pa.json_out, "missing_target", "usage: bview audit <urls-csv> | --resume <run_dir> | --from-repo <dir> --base-url <url> [--viewports desktop,iphone15] [--session ID] [--async] [--baseline PATH] [--ignore PATH] [--json]")
             }
             let joined = std.bytes.Bytes.new()
             let pi: u64 = 0u64
@@ -1261,38 +1270,33 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
     } else if cmd == "click" {
         if !req.by_ref {
             if pa.pos.is_empty() {
-                std.sys.Stdio.eprintln("usage: bview click <selector> | --ref <N>")
-                return 2u8
+                return emit_usage_error(pa.json_out, "missing_target", "usage: bview click <selector> | --ref <N>")
             }
             req.selector = pa.pos[0].clone()
         }
     } else if cmd == "upload" {
         let start = if req.by_ref { 0u64 } else { 1u64 }
         if pa.pos.len() <= start {
-            std.sys.Stdio.eprintln(subcommand_usage("upload"))
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", subcommand_usage("upload"))
         }
         if !req.by_ref { req.selector = pa.pos[0].clone() }
         for i in start..pa.pos.len() { req.files.push(pa.pos[i].clone()) }
     } else if cmd == "fill" {
         if req.by_ref {
             if pa.pos.is_empty() || pa.pos[0].is_empty() {
-                std.sys.Stdio.eprintln("usage: bview fill --ref <N> <value> (value must be non-empty)")
-                return 2u8
+                return emit_usage_error(pa.json_out, "missing_value", "usage: bview fill --ref <N> <value> (value must be non-empty)")
             }
             req.value = pa.pos[0].clone()
         } else {
             if pa.pos.len() < 2u64 || pa.pos[1].is_empty() {
-                std.sys.Stdio.eprintln("usage: bview fill <selector> <value> (value must be non-empty)")
-                return 2u8
+                return emit_usage_error(pa.json_out, "missing_value", "usage: bview fill <selector> <value> (value must be non-empty)")
             }
             req.selector = pa.pos[0].clone()
             req.value = pa.pos[1].clone()
         }
     } else if cmd == "type" || cmd == "press" || cmd == "eval" {
         if pa.pos.is_empty() || pa.pos[0].is_empty() || (cmd == "eval" && pa.pos[0].trim().is_empty()) {
-            std.sys.Stdio.eprintln("usage: bview ${cmd} <arg> (non-empty value required)")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_value", "usage: bview ${cmd} <arg> (non-empty value required)")
         }
         req.value = pa.pos[0].clone()
     } else if cmd == "wait" {
@@ -1303,13 +1307,11 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
         if !pa.pos.is_empty() {
             req.selector = pa.pos[0].clone()
         } else if !has_smart {
-            std.sys.Stdio.eprintln("usage: bview wait <selector-or-ms> | --text STR | --gone-text STR | --gone-selector CSS | --url-contains STR")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview wait <selector-or-ms> | --text STR | --gone-text STR | --gone-selector CSS | --url-contains STR")
         }
     } else if cmd == "screenshot" {
         if pa.pos.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview screenshot <out.png>")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview screenshot <out.png>")
         }
         req.out_path = pa.pos[0].clone()
     } else if cmd == "login" {
@@ -1319,21 +1321,18 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
             req.url = pa.pos[0].clone()
         }
         if req.grant.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview login --grant <alias> [--session <id>] [--url <url>] [--config PATH] [--expect-selector CSS] [--json]")
         }
     } else if cmd == "login-status" {
         if req.session_id.is_empty() && !pa.pos.is_empty() {
             req.session_id = pa.pos[0].clone()
         }
         if req.session_id.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview login-status --session <id> [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview login-status --session <id> [--json]")
         }
     } else if cmd == "auth-clone" {
         if req.from_session.is_empty() || req.to_sessions.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview auth-clone --from <src_session> --to <dst1,dst2,...> [--json]")
         }
     } else if cmd == "close" {
         if !pa.pos.is_empty() {
@@ -1341,21 +1340,18 @@ fn fill_cli_positionals(pa: ParsedArgs, mut req: DaemonRequest) -> u8 needs { st
         }
     } else if cmd == "scenario" {
         if pa.pos.len() != 1u64 {
-            std.sys.Stdio.eprintln("usage: bview scenario <file.json> [--order b,a] [--session ID] [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview scenario <file.json> [--order b,a] [--session ID] [--json]")
         }
     } else if cmd == "report" {
         if !pa.pos.is_empty() { req.url = pa.pos[0].clone() }
         if req.url.is_empty() && req.session_id.is_empty() {
-            std.sys.Stdio.eprintln("usage: bview report <url> | --session ID [--out card.md] [--json]")
-            return 2u8
+            return emit_usage_error(pa.json_out, "missing_target", "usage: bview report <url> | --session ID [--out card.md] [--json]")
         }
         req.out_path = pa.out_path.clone()
     } else if cmd == "console" || cmd == "network" || cmd == "sessions" {
         ()
     } else {
-        std.sys.Stdio.eprintln("unknown command: ${cmd} (run bview --help)")
-        return 2u8
+        return emit_usage_error(pa.json_out, "unknown_command", "unknown command: ${cmd} (run bview --help)")
     }
     0u8
 }
@@ -1371,14 +1367,14 @@ fn print_cli_response(pa: ParsedArgs, req: DaemonRequest, resp: DaemonResponse, 
             } else if try { std.json.decode<RecoveryReport>(resp.payload_json)? } is .Ok(rec) {
                 std.sys.Stdio.eprintln(format_recovery_human(rec))
             } else {
-                std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
+                std.sys.Stdio.eprintln("error [${resp.error_code}]: ${redact_text(resp.error_message)}")
             }
             return 1u8
         }
         if pa.json_out {
             out_println(format_error_json_ctx(pa.state_dir, resp.error_code, resp.error_message, elapsed_ms))
         } else {
-            std.sys.Stdio.eprintln("error [${resp.error_code}]: ${resp.error_message}")
+            std.sys.Stdio.eprintln("error [${resp.error_code}]: ${redact_text(resp.error_message)}")
         }
         return 1u8
     }
@@ -1564,8 +1560,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
         let wants_images = !pa.annotate_path.is_empty() || !pa.html_report_path.is_empty() || pa.portable_html
         let conflict = visual_args_error(pa.baseline_path, pa.save_baseline_dir, pa.diff_only, pa.diff_threshold_pct, wants_images, !pa.resume_dir.is_empty())
         if !conflict.is_empty() {
-            std.sys.Stdio.eprintln("usage: ${conflict}")
-            return 2u8
+            return emit_usage_error(pa.json_out, "invalid_args", conflict)
         }
     }
     let usage_code = fill_cli_positionals(pa, mut req)
@@ -1581,9 +1576,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
         prepare_uploads(mut req)?
     }
     if ready is .Err(e) {
-        if pa.json_out { out_println(format_error_json(e.code, e.message)) }
-        else { std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}") }
-        return 2u8
+        return emit_usage_error(pa.json_out, e.code, e.message)
     }
 
     let st_res = try { ensure_daemon_running_timed(pa.state_dir)? }
@@ -1593,7 +1586,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
             if pa.json_out {
                 out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, 0u64))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             return 1u8
         },
@@ -1628,7 +1621,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
             if pa.json_out {
                 out_println(format_error_json_ctx(pa.state_dir, e.code, e.message, rpc_timer.elapsed_ms()))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             1u8
         },
@@ -1637,8 +1630,7 @@ fn cli_daemon_command(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, 
 
 fn cli_timing(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if pa.pos.is_empty() {
-        std.sys.Stdio.eprintln("usage: bview timing <url> [--runs N] [--warmup K] [--mode http|browser] [--allow-host HOST]... [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--session-owner ID] [--handle] [--timeout-ms N] [--json]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview timing <url> [--runs N] [--warmup K] [--mode http|browser] [--allow-host HOST]... [--cookie-jar PATH | --share-session NAME] [--persist-jar] [--session-owner ID] [--handle] [--timeout-ms N] [--json]")
     }
     let opts = TimingOptions {
         url: pa.pos[0].clone(),
@@ -1667,7 +1659,7 @@ fn cli_timing(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
             if pa.json_out {
                 out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             if e.code == "invalid_runs" || e.code == "invalid_warmup" || e.code == "invalid_mode" || e.code == "invalid_url" { 2u8 } else { 1u8 }
         },
@@ -1676,8 +1668,7 @@ fn cli_timing(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.
 
 fn cli_export_sanitize(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if pa.pos.is_empty() {
-        std.sys.Stdio.eprintln("usage: bview export-sanitize <input_json_or_har> [-o <output>] [--json]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview export-sanitize <input_json_or_har> [-o <output>] [--json]")
     }
     match try { run_export_sanitize_file(pa.pos[0], pa.out_path, pa.json_out)? } {
         .Ok((sanitized, receipt)) => {
@@ -1694,7 +1685,7 @@ fn cli_export_sanitize(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
             if pa.json_out {
                 out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             if e.code == "malformed_json" || e.code == "invalid_file" { 2u8 } else { 1u8 }
         },
@@ -1703,8 +1694,7 @@ fn cli_export_sanitize(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
 
 fn cli_mcp_compare(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if pa.pos.len() < 2u64 {
-        std.sys.Stdio.eprintln("usage: bview mcp-compare <baseline.json> <candidate.json> [--ignore-field <path>]... [--json]")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "usage: bview mcp-compare <baseline.json> <candidate.json> [--ignore-field <path>]... [--json]")
     }
     match try { run_mcp_compare_files(pa.pos[0], pa.pos[1], pa.ignore_fields)? } {
         .Ok(rep) => {
@@ -1719,7 +1709,7 @@ fn cli_mcp_compare(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             if pa.json_out {
                 out_println(format_error_json(e.code, e.message))
             } else {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
             }
             if e.code == "malformed_json" || e.code == "invalid_file" { 2u8 } else { 1u8 }
         },
@@ -1748,8 +1738,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         || (cmd == "close" && pa.session_id.is_empty() && pa.session_owner.is_empty())
         || ((cmd == "audit-status" || cmd == "audit-cancel") && pa.resume_dir.is_empty())
         || (cmd == "load" && pa.urls_csv.is_empty())) {
-        std.sys.Stdio.eprintln("bview $cmd needs a target. ${subcommand_usage(cmd)}")
-        return 2u8
+        return emit_usage_error(pa.json_out, "missing_target", "bview ${cmd} needs a target. ${subcommand_usage(cmd)}")
     }
 
     // Internal background daemon mode
@@ -1781,7 +1770,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 if pa.json_out {
                     out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -1804,7 +1793,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 if pa.json_out {
                     out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -1862,7 +1851,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 if pa.json_out {
                     out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -1899,7 +1888,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
                 if pa.json_out {
                     out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -1920,8 +1909,7 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
         let only = match try { parse_torture_selection(pa.torture_only)? } {
             .Ok(v) => v,
             .Err(e) => {
-                std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
-                return 2u8
+                return emit_usage_error(pa.json_out, e.code, e.message)
             },
         }
         let rep_res = try { run_torture_suite(only)? }
@@ -1936,9 +1924,9 @@ fn dispatch_cli(pa: ParsedArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sy
             },
             .Err(e) => {
                 if pa.json_out {
-                    out_println("{\"ok\":false,\"code\":${json_quote(e.code)},\"error\":${json_quote(e.message)}}")
+                    out_println(format_error_json(e.code, e.message))
                 } else {
-                    std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+                    std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}")
                 }
                 1u8
             },
@@ -2007,6 +1995,7 @@ fn run_cli(raw_args: Vec<str>, mut span: btelemetry.Span) -> u8 needs { std.sys.
         out_println(USAGE)
         return 0u8
     }
+    let want_json = args_want_json(raw_args)
     let state_dir = default_state_dir()
     let parsed = try { parse_cli_args(raw_args, state_dir)? }
     match move parsed {
@@ -2015,11 +2004,15 @@ fn run_cli(raw_args: Vec<str>, mut span: btelemetry.Span) -> u8 needs { std.sys.
             let cmd = telemetry_cmd(pa.cmd)
             if !cmd.is_empty() { span.cmd = move cmd }
             let code = dispatch_cli(pa)
-            if code == 2u8 { std.sys.Stdio.eprintln("Try bview check http://127.0.0.1:8080/ --json") }
+            if code == 2u8 && !want_json { std.sys.Stdio.eprintln("Try bview check http://127.0.0.1:8080/ --json") }
             code
         },
         .Err(e) => {
-            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}\nTry bview check http://127.0.0.1:8080/ --json")
+            if want_json {
+                out_println(format_error_json(e.code, e.message))
+            } else {
+                std.sys.Stdio.eprintln("error [${e.code}]: ${redact_text(e.message)}\nTry bview check http://127.0.0.1:8080/ --json")
+            }
             2u8
         },
     }
@@ -2159,4 +2152,15 @@ test "check_first_and_strict_flags" {
     assert (try parse_cli_args(["timing", "http://127.0.0.1/", "--runs", "abc"], ".")) is .Err(er3) && er3.code == "invalid_runs"
     assert subcommand_usage("compare").contains("--cookie-jar") && subcommand_usage("compare").contains("--persist-jar")
     assert subcommand_usage("check").contains("--runs")
+
+    // v0.7.0.1: --json detection before & after invalid/unknown/duplicate/missing-value flags
+    assert args_want_json(["check", "--bogus", "--json"])
+    assert args_want_json(["--json", "check", "--bogus"])
+    assert args_want_json(["check", "--json", "--json"])
+    assert args_want_json(["check", "--session", "--json"])
+    assert !args_want_json(["check", "--bogus"])
+    let err_j = format_error_json("invalid_flag", "unknown option http://h/?token=secret_flag_val")
+    assert err_j.contains("\"ok\":false") && err_j.contains("\"code\":\"invalid_flag\"")
+    assert err_j.contains("[REDACTED]") && !err_j.contains("secret_flag_val")
+    assert (try { std.json.Value.parse(err_j)? }).is_ok()
 }

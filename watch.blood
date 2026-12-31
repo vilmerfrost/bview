@@ -152,7 +152,7 @@ fn run_warm_watch_check(
     let elapsed = timer.elapsed_ms()
     WatchStatus {
         ok: all_bugs.is_empty(),
-        url: final_url,
+        url: clean_network_url(final_url),
         viewports: move vp_names,
         bugs_count: all_bugs.len(),
         bugs: move all_bugs,
@@ -284,7 +284,7 @@ pub fn run_watch_loop(
                         }
                     },
                     .Err(e) => {
-                        std.sys.Stdio.eprintln("bview watch error: ${e.message}")
+                        std.sys.Stdio.eprintln("bview watch error: ${redact_text(e.message)}")
                     },
                 }
             }

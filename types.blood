@@ -160,10 +160,122 @@ fn is_token_delim(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
         || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8
         || b == 125u8 || b == 93u8 || b == 41u8 || b == 62u8
+        || b == 60u8 || b == 92u8 || b == 96u8
 }
 
 fn is_header_end(b: u8) -> bool {
-    b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 125u8 || b == 93u8
+    b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 125u8 || b == 93u8 || b == 92u8
+}
+
+fn is_url_authority_end(b: u8) -> bool {
+    b <= 32u8 || b == 47u8 || b == 63u8 || b == 35u8
+        || b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 125u8
+        || b == 62u8 || b == 60u8 || b == 44u8 || b == 59u8 || b == 92u8 || b == 96u8
+}
+
+fn is_query_key_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+fn is_query_val_end(b: u8) -> bool {
+    b <= 32u8 || b == 38u8 || b == 35u8
+        || b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 125u8
+        || b == 62u8 || b == 60u8 || b == 44u8 || b == 59u8 || b == 92u8 || b == 96u8
+}
+
+pub fn is_secret_text_kv_key(key: str) -> bool {
+    let l = ascii_lower(key.trim())
+    if l.is_empty() { return false }
+    if l.starts_with("x-auth-") || l.starts_with("x-auth_") { return true }
+    l == "token"
+        || l == "access_token"
+        || l == "id_token"
+        || l == "refresh_token"
+        || l == "auth_token"
+        || l == "session_token"
+        || l == "csrf_token"
+        || l == "xsrf_token"
+        || l == "reset_token"
+        || l == "verify_token"
+        || l == "invite_token"
+        || l == "magic_token"
+        || l == "oauth_token"
+        || l == "bearer_token"
+        || l == "api_token"
+        || l == "x-token"
+        || l == "x-auth-token"
+        || l == "x-access-token"
+        || l == "x-refresh-token"
+        || l == "x-csrf-token"
+        || l == "x-xsrf-token"
+        || l == "x-session-token"
+        || l == "api_key"
+        || l == "apikey"
+        || l == "api-key"
+        || l == "x-api-key"
+        || l == "private_key"
+        || l == "secret_key"
+        || l == "client_key"
+        || l == "access_key"
+        || l == "access_key_id"
+        || l == "aws_access_key_id"
+        || l == "aws_secret_access_key"
+        || l == "awsaccesskeyid"
+        || l == "secret"
+        || l == "client_secret"
+        || l == "app_secret"
+        || l == "shared_secret"
+        || l == "webhook_secret"
+        || l == "signing_secret"
+        || l == "x-secret"
+        || l == "password"
+        || l == "passwd"
+        || l == "pwd"
+        || l == "passphrase"
+        || l == "authorization"
+        || l == "proxy-authorization"
+        || l == "x-auth"
+        || l == "signature"
+        || l == "hmac"
+        || l == "session"
+        || l == "session_id"
+        || l == "sessionid"
+        || l == "sid"
+        || l == "jsessionid"
+        || l == "phpsessid"
+        || l == "x-session-id"
+        || l == "cookie"
+        || l == "set-cookie"
+        || l == "set_cookie"
+        || l == "jwt"
+        || l == "bearer"
+        || l == "x-amz-signature"
+        || l == "x-amz-credential"
+        || l == "x-amz-security-token"
+}
+
+pub fn is_secret_query_key(key: str) -> bool {
+    let l = ascii_lower(key.trim())
+    if l.is_empty() { return false }
+    if is_secret_text_kv_key(l) { return true }
+    l == "key"
+        || l == "pass"
+        || l == "auth"
+        || l == "sig"
+        || l == "code"
+        || l == "sas"
+        || l == "sv"
+        || l == "se"
+        || l == "sp"
+        || l == "sr"
+        || l == "st"
+        || l == "ss"
+        || l == "srt"
+        || l == "spr"
+        || bsafe.redact.is_secret_key(l)
 }
 
 fn match_ci_at(lower: str, at: u64, needle: str) -> bool {
@@ -194,6 +306,14 @@ fn is_word_boundary_before(s: str, at: u64) -> bool {
     !is_alnum
 }
 
+fn push_slice_bytes(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let k = start
+    while k < end {
+        out.push_byte(s.byte(k))
+        k = k + 1u64
+    }
+}
+
 pub fn redact_text(s: str) -> str {
     if s.is_empty() {
         return ""
@@ -203,6 +323,67 @@ pub fn redact_text(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(n + 32u64)
     let i: u64 = 0u64
     while i < n {
+        // URL userinfo credentials: scheme://user:pass@host -> scheme://[REDACTED]@host
+        if match_ci_at(lower, i, "://") {
+            out.push_str("://")
+            i = i + 3u64
+            let j = i
+            let last_at: i64 = -1i64
+            while j < n && !is_url_authority_end(s.byte(j)) {
+                if match_ci_at(lower, j, "[redacted]") {
+                    j = j + 10u64
+                    continue
+                }
+                if s.byte(j) == 64u8 {
+                    last_at = j.to_i64()
+                }
+                j = j + 1u64
+            }
+            if last_at > i.to_i64() {
+                out.push_str("[REDACTED]@")
+                i = last_at.to_u64() + 1u64
+            }
+            continue
+        }
+
+        // URL query / fragment secret parameters: ?key=val, &key=val, &amp;key=val, #key=val
+        let cur_b = s.byte(i)
+        if cur_b == 63u8 || cur_b == 38u8 || cur_b == 35u8 {
+            let delim_end = if cur_b == 38u8 && match_ci_at(lower, i, "&amp;") {
+                i + 5u64
+            } else {
+                i + 1u64
+            }
+            let k_end = delim_end
+            while k_end < n && is_query_key_byte(s.byte(k_end)) {
+                k_end = k_end + 1u64
+            }
+            if k_end > delim_end && k_end < n && s.byte(k_end) == 61u8
+                && (k_end + 1u64 >= n || s.byte(k_end + 1u64) != 61u8)
+            {
+                let key = str_slice_copy(lower, delim_end, k_end)
+                if is_secret_query_key(key) {
+                    let v_start = k_end + 1u64
+                    if match_ci_at(lower, v_start, "[redacted]") {
+                        push_slice_bytes(mut out, s, i, v_start)
+                        out.push_str("[REDACTED]")
+                        i = v_start + 10u64
+                        continue
+                    }
+                    let v_end = v_start
+                    while v_end < n && !is_query_val_end(s.byte(v_end)) {
+                        v_end = v_end + 1u64
+                    }
+                    if v_end > v_start {
+                        push_slice_bytes(mut out, s, i, v_start)
+                        out.push_str("[REDACTED]")
+                        i = v_end
+                        continue
+                    }
+                }
+            }
+        }
+
         if is_word_boundary_before(lower, i) {
             // Bearer <token> / Basic <token>
             if match_ci_at(lower, i, "bearer ") {
@@ -211,8 +392,12 @@ pub fn redact_text(s: str) -> str {
                 while i < n && s.byte(i) == 32u8 {
                     i = i + 1u64
                 }
-                while i < n && !is_token_delim(s.byte(i)) {
-                    i = i + 1u64
+                if match_ci_at(lower, i, "[redacted]") {
+                    i = i + 10u64
+                } else {
+                    while i < n && !is_token_delim(s.byte(i)) {
+                        i = i + 1u64
+                    }
                 }
                 continue
             }
@@ -222,80 +407,91 @@ pub fn redact_text(s: str) -> str {
                 while i < n && s.byte(i) == 32u8 {
                     i = i + 1u64
                 }
-                while i < n && !is_token_delim(s.byte(i)) {
-                    i = i + 1u64
+                if match_ci_at(lower, i, "[redacted]") {
+                    i = i + 10u64
+                } else {
+                    while i < n && !is_token_delim(s.byte(i)) {
+                        i = i + 1u64
+                    }
                 }
                 continue
             }
-            // Header-like patterns: Authorization:, Set-Cookie:, Cookie:, X-API-Key:
+            // Header-like patterns: Authorization:, Set-Cookie:, Cookie:, X-API-Key:, X-Auth-*:
             let header_len: u64 = if match_ci_at(lower, i, "authorization:") {
                 14u64
+            } else if match_ci_at(lower, i, "proxy-authorization:") {
+                20u64
             } else if match_ci_at(lower, i, "set-cookie:") {
                 11u64
             } else if match_ci_at(lower, i, "cookie:") {
                 7u64
             } else if match_ci_at(lower, i, "x-api-key:") {
                 10u64
-            } else if match_ci_at(lower, i, "x-auth-token:") {
-                13u64
+            } else if match_ci_at(lower, i, "x-auth-") || match_ci_at(lower, i, "x-auth_") {
+                let h_end = i + 7u64
+                while h_end < n && is_query_key_byte(s.byte(h_end)) {
+                    h_end = h_end + 1u64
+                }
+                if h_end < n && s.byte(h_end) == 58u8 { h_end + 1u64 - i } else { 0u64 }
             } else {
                 0u64
             }
             if header_len > 0u64 {
-                let k: u64 = 0u64
-                while k < header_len {
-                    out.push_byte(s.byte(i + k))
-                    k = k + 1u64
-                }
+                push_slice_bytes(mut out, s, i, i + header_len)
                 out.push_str(" [REDACTED]")
                 i = i + header_len
                 while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
                     i = i + 1u64
                 }
-                // Consume until end of header value or next header keyword
-                while i < n && !is_header_end(s.byte(i)) {
-                    if s.byte(i) == 32u8 && i + 1u64 < n {
-                        let next_i = i + 1u64
-                        if match_ci_at(lower, next_i, "cookie:")
-                            || match_ci_at(lower, next_i, "set-cookie:")
-                            || match_ci_at(lower, next_i, "authorization:")
-                            || match_ci_at(lower, next_i, "x-api-key:")
-                        {
-                            break
+                if match_ci_at(lower, i, "[redacted]") {
+                    i = i + 10u64
+                } else {
+                    // Consume until end of header value or next header keyword
+                    while i < n && !is_header_end(s.byte(i)) {
+                        if s.byte(i) == 32u8 && i + 1u64 < n {
+                            let next_i = i + 1u64
+                            if match_ci_at(lower, next_i, "cookie:")
+                                || match_ci_at(lower, next_i, "set-cookie:")
+                                || match_ci_at(lower, next_i, "authorization:")
+                                || match_ci_at(lower, next_i, "x-api-key:")
+                                || match_ci_at(lower, next_i, "x-auth-")
+                            {
+                                break
+                            }
                         }
+                        i = i + 1u64
                     }
-                    i = i + 1u64
                 }
                 continue
             }
-            // Key=value patterns: password=, api_key=, token=, session=, sid=
-            let kv_len: u64 = if match_ci_at(lower, i, "password=") {
-                9u64
-            } else if match_ci_at(lower, i, "api_key=") {
-                8u64
-            } else if match_ci_at(lower, i, "x-api-key=") {
-                10u64
-            } else if match_ci_at(lower, i, "session=") {
-                8u64
-            } else if match_ci_at(lower, i, "auth_token=") {
-                11u64
-            } else if match_ci_at(lower, i, "access_token=") {
-                13u64
-            } else {
-                0u64
+            // General text key=value patterns (password=, api_key=, token=, session=, sid=, ...)
+            let k_end = i
+            while k_end < n && is_query_key_byte(s.byte(k_end)) {
+                k_end = k_end + 1u64
             }
-            if kv_len > 0u64 {
-                let k: u64 = 0u64
-                while k < kv_len {
-                    out.push_byte(s.byte(i + k))
-                    k = k + 1u64
+            if k_end > i && k_end < n && s.byte(k_end) == 61u8
+                && (k_end + 1u64 >= n || s.byte(k_end + 1u64) != 61u8)
+            {
+                let key = str_slice_copy(lower, i, k_end)
+                if is_secret_text_kv_key(key) {
+                    let v_start = k_end + 1u64
+                    if match_ci_at(lower, v_start, "[redacted]") {
+                        push_slice_bytes(mut out, s, i, v_start)
+                        out.push_str("[REDACTED]")
+                        i = v_start + 10u64
+                        continue
+                    }
+                    let v_end = v_start
+                    while v_end < n && !is_token_delim(s.byte(v_end)) && s.byte(v_end) != 38u8 && s.byte(v_end) != 35u8 {
+                        v_end = v_end + 1u64
+                    }
+                    if v_end > v_start {
+                        push_slice_bytes(mut out, s, i, v_start)
+                        out.push_str("[REDACTED]")
+                        i = v_end
+                        continue
+                    }
                 }
-                out.push_str("[REDACTED]")
-                i = i + kv_len
-                while i < n && !is_token_delim(s.byte(i)) && s.byte(i) != 38u8 {
-                    i = i + 1u64
-                }
-                continue
             }
         }
         out.push_byte(s.byte(i))
@@ -1529,4 +1725,38 @@ test "strict daemon JSON field validation rejects unknown keys" {
     // Wrong known DaemonRequest field "selector" set non-empty on press MUST fail
     let bad_sel = try { validate_daemon_request_json("{\"token\":\"t\",\"cmd\":\"press\",\"session_id\":\"s1\",\"selector\":\"Enter\"}")? }
     assert bad_sel is .Err(e2) && e2.code == "unknown_field" && e2.message.contains("selector") && e2.message.contains("value")
+}
+
+test "v0701 query secret and userinfo redaction preserves non-secret params and is idempotent" {
+    let u1 = "https://alice:SuperPass99@app.example.com:8443/cb?page=2&sort=asc&q=hello&token=tok_1&TOKEN=tok_2&access_token=at_3&id_token=idt_4&refresh_token=rt_5&api_key=ak_6&apikey=ak_7&key=k_8&secret=sec_9&password=pw_10&passwd=pw_11&pwd=pw_12&auth=au_13&authorization=az_14&sig=sg_15&signature=sg_16&session=se_17&session_id=sid_18&cookie=ck_19&jwt=jw_20&bearer=br_21&code=cd_22&client_secret=cs_23&x-api-key=xak_24&X-Amz-Signature=amz_25&X-Amz-Credential=amz_26&X-Amz-Security-Token=amz_27&sas=sas_28&sv=2024-01-01&se=2027-01-01&sp=rwd#access_token=frag_29"
+    let r1 = redact_text(u1)
+    assert r1.starts_with("https://[REDACTED]@app.example.com:8443/cb?")
+    assert r1.contains("page=2&sort=asc&q=hello")
+    assert r1.contains("&token=[REDACTED]&TOKEN=[REDACTED]")
+    assert r1.contains("#access_token=[REDACTED]")
+    for leaked in [
+        "alice", "SuperPass99", "tok_1", "tok_2", "at_3", "idt_4", "rt_5", "ak_6", "ak_7", "k_8",
+        "sec_9", "pw_10", "pw_11", "pw_12", "au_13", "az_14", "sg_15", "sg_16", "se_17", "sid_18",
+        "ck_19", "jw_20", "br_21", "cd_22", "cs_23", "xak_24", "amz_25", "amz_26", "amz_27",
+        "sas_28", "2024-01-01", "2027-01-01", "rwd", "frag_29",
+    ] {
+        assert !r1.contains(leaked)
+    }
+
+    // Idempotence across URLs, Bearer/Basic, and headers (no double closing brackets)
+    assert redact_text(r1) == r1
+    assert redact_text("https://alice:[REDACTED]@example.com/api") == "https://[REDACTED]@example.com/api"
+    let hdr = redact_text("Authorization: Bearer sk-secret-999 Cookie: sid=abc123 X-Auth-Custom: xsecret77")
+    assert !hdr.contains("sk-secret-999") && !hdr.contains("abc123") && !hdr.contains("xsecret77")
+    assert redact_text(hdr) == hdr && !hdr.contains("]]")
+
+    // HTML-escaped query delimiter &amp;token=...
+    let html_u = "http://127.0.0.1/app?page=2&amp;token=html_secret_88&amp;q=hello"
+    let r_html = redact_text(html_u)
+    assert !r_html.contains("html_secret_88") && r_html.contains("page=2") && r_html.contains("q=hello")
+
+    // Email in path/query is NOT misidentified as URL userinfo; non-query code=2 / key=Enter preserved
+    let path_email = "https://example.com/users/bob@example.com?page=2&q=hello"
+    assert redact_text(path_email) == path_email
+    assert redact_text("exit code=2 key=Enter pass=5") == "exit code=2 key=Enter pass=5"
 }
