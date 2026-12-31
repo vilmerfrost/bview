@@ -179,7 +179,7 @@ fn timed_single_http_fetch(
                 hdr_end = pos + 4u64
                 let hb = rx.view_of()[0u64..hdr_end]
                 parsed_hdr = .Some(parse_resp_headers(hb))
-                cookies = parse_set_cookie_lines_from_headers(hb, parsed.host, url_path_only(parsed.path))
+                cookies = parse_set_cookie_lines_from_headers(hb, parsed.host, rfc6265_default_path(parsed.path))
             }
         }
         if parsed_hdr is .Some(h) {
@@ -217,12 +217,25 @@ fn timed_single_http_fetch(
     }
 }
 
+// Scrub secret query params, personal home paths (including inside URL paths), and tokens.
+pub fn sanitize_timing_url(raw_url: str) -> str {
+    let q_count: u64 = 0u64
+    let cur = redact_query_string_secrets(raw_url, mut q_count)
+    cur = strip_home_paths_in_text_or_url(cur)
+    cur = bsafe.redact.redact(cur)
+    cur = redact_text(cur)
+    cur = strip_home_paths_in_text_or_url(cur)
+    truncate_long_url_query(cur)
+}
+
 fn build_timing_handle_envelope(rep: TimingReport, now_wall_ms: u64) -> str {
-    let origin_hash = bsafe.handle.scope_hash([rep.host.clone(), url_path_only(rep.url)])
-    let cfg_hash = bsafe.handle.tree_fingerprint([rep.mode.clone(), "${rep.runs}", "${rep.warmup_runs}", rep.host.clone()])
+    let clean_url = sanitize_timing_url(rep.url)
+    let clean_host = bsafe.handle.strip_home_paths(bsafe.redact.redact(rep.host))
+    let origin_hash = bsafe.handle.scope_hash([clean_host.clone(), url_path_only(clean_url)])
+    let cfg_hash = bsafe.handle.tree_fingerprint([rep.mode.clone(), "${rep.runs}", "${rep.warmup_runs}", clean_host.clone()])
     let payload = TimingHandlePayload {
-        url: clean_network_url(rep.url),
-        host: rep.host.clone(),
+        url: clean_url,
+        host: clean_host.clone(),
         mode: rep.mode.clone(),
         warmup_runs: rep.warmup_runs,
         runs: rep.runs,
@@ -237,6 +250,10 @@ fn build_timing_handle_envelope(rep: TimingReport, now_wall_ms: u64) -> str {
         browser_ms: rep.browser_ms,
         app_response_mean_ms: rep.app_response_mean_ms,
     }
+    let payload_json = bsafe.handle.strip_home_paths(bsafe.redact.redact(std.json.encode(payload)))
+    let summary = bsafe.handle.strip_home_paths(bsafe.redact.redact(
+        "timing ${clean_host} runs=${rep.runs} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms",
+    ))
     let env = bsafe.handle.HandleEnvelope {
         kind: .Custom { name: "timing" },
         handle_id: "bview-timing-${now_wall_ms}",
@@ -244,8 +261,8 @@ fn build_timing_handle_envelope(rep: TimingReport, now_wall_ms: u64) -> str {
         tree_hash: cfg_hash,
         created_epoch_ms: now_wall_ms,
         ok: rep.ok,
-        summary: "timing ${rep.host} runs=${rep.runs} p50=${rep.p50_ms}ms p95=${rep.p95_ms}ms",
-        payload_json: std.json.encode(payload),
+        summary,
+        payload_json,
     }
     match try { bsafe.handle.encode_envelope(env)? } {
         .Ok(encoded) => encoded,
@@ -277,18 +294,12 @@ pub fn run_endpoint_timing(
     let has_jar = false
     let jar_path = ""
     let jar_share = ""
-    let imported_count: u64 = 0u64
     let exported_count: u64 = 0u64
     if jar_target is .Some((jp, js)) {
         has_jar = true
         jar_path = jp
         jar_share = js
         jar = load_cookie_jar(jar_path, opts.session_owner)?
-        for c in jar.cookies {
-            if cookie_matches_url(c, parsed) {
-                imported_count = imported_count + 1u64
-            }
-        }
     }
 
     let total_us_list: Vec<u64> = Vec.new()
@@ -347,7 +358,7 @@ pub fn run_endpoint_timing(
                 )
                 if has_jar && !set_cookies.is_empty() {
                     for sc in move set_cookies {
-                        if cookie_matches_url(sc, parsed) {
+                        if cookie_domain_allowed_for_url(sc, parsed) {
                             merge_cookie_into_jar(mut jar, move sc)
                             exported_count = exported_count + 1u64
                         }
@@ -385,7 +396,7 @@ pub fn run_endpoint_timing(
         let sess = session_create(mut client, "timing-${now_ms()}", viewport_desktop())?
         defer session_close(mut client, sess)
         if has_jar {
-            imported_count = cookie_jar_import_cdp(mut client, sess.cdp_session_id, opts.url, jar)?
+            let _ = cookie_jar_import_cdp(mut client, sess.cdp_session_id, opts.url, jar)?
         }
         let total_iters = opts.warmup + opts.runs
         let idx: u64 = 0u64
@@ -403,12 +414,20 @@ pub fn run_endpoint_timing(
                         app_us_list.push(app_us)
                         samples_ms.push(us_to_ms_3(wall_us))
                         let st_code = sess.last_http_status
-                        let k = if st_code > 0i64 { "${st_code}" } else { "200" }
-                        status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
-                        if st_code == 0i64 || (st_code >= 200i64 && st_code < 400i64) {
-                            succeeded = succeeded + 1u64
-                        } else {
+                        let is_chrome_err = sess.last_seen_url.starts_with("chrome-error://")
+                            || sess.last_final_url.starts_with("chrome-error://")
+                        let has_nav_err = !sess.last_network_error.is_empty() || is_chrome_err || st_code <= 0i64
+                        if has_nav_err {
                             failed = failed + 1u64
+                            status_codes.insert("0", (status_codes.lookup("0") ?? 0u64) + 1u64)
+                        } else {
+                            let k = "${st_code}"
+                            status_codes.insert(k.clone(), (status_codes.lookup(k) ?? 0u64) + 1u64)
+                            if st_code >= 200i64 && st_code < 400i64 {
+                                succeeded = succeeded + 1u64
+                            } else {
+                                failed = failed + 1u64
+                            }
                         }
                     },
                     .Err(_) => {
@@ -417,7 +436,7 @@ pub fn run_endpoint_timing(
                         app_us_list.push(0u64)
                         samples_ms.push(us_to_ms_3(wall_us))
                         failed = failed + 1u64
-                        status_codes.insert("error", (status_codes.lookup("error") ?? 0u64) + 1u64)
+                        status_codes.insert("0", (status_codes.lookup("0") ?? 0u64) + 1u64)
                     },
                 }
             }
@@ -432,7 +451,7 @@ pub fn run_endpoint_timing(
         if exported_count > 0u64 || opts.persist_jar {
             save_cookie_jar(jar_path, mut jar, opts.persist_jar, jar_share, opts.state_dir)?
         }
-        .Some(cookie_jar_receipt(jar, imported_count, exported_count))
+        .Some(cookie_jar_receipt(jar))
     } else {
         .None
     }
@@ -457,9 +476,9 @@ pub fn run_endpoint_timing(
 
     let rep = TimingReport {
         ok: failed == 0u64 && succeeded == opts.runs,
-        url: clean_network_url(opts.url),
+        url: sanitize_timing_url(opts.url),
         host: normalize_host_for_cookie(parsed.host),
-        mode,
+        mode: mode.clone(),
         warmup_runs: opts.warmup,
         runs: opts.runs,
         succeeded,
@@ -471,7 +490,7 @@ pub fn run_endpoint_timing(
         mean_ms,
         connect_mean_ms: conn_mean,
         connect_p50_ms: conn_p50,
-        browser_ms: if opts.mode == "browser" { browser_ms_total } else { conn_mean },
+        browser_ms: if mode == "browser" { browser_ms_total } else { conn_mean },
         app_response_mean_ms: app_mean,
         app_response_p50_ms: app_p50,
         app_response_p95_ms: app_p95,
@@ -525,4 +544,23 @@ test "v180 timing host allowlist and handle envelope" {
     let decoded = bsafe.handle.decode_envelope(env_str)?
     assert decoded.ok && decoded.kind == bsafe.handle.HandleKind.Custom { name: "timing" }
     assert decoded.payload_json.contains("\"p50_ms\":0.6")
+
+    // Blocker 3 regression: timing URL + handle envelope scrub personal home paths and query secret tokens
+    let dirty_url = "http://127.0.0.1:8080/Users/alice/proj?token=QA_TOKEN123&api_key=QA_KEY999&page=1"
+    let clean_url = sanitize_timing_url(dirty_url)
+    assert !clean_url.contains("alice") && !clean_url.contains("/Users/alice")
+    assert !clean_url.contains("QA_TOKEN123") && !clean_url.contains("QA_KEY999")
+    let dirty_rep = TimingReport {
+        ok: true, url: dirty_url, host: "127.0.0.1", mode: "http",
+        warmup_runs: 0u64, runs: 1u64, succeeded: 1u64, failed: 0u64,
+        min_ms: 1.0, p50_ms: 1.0, p95_ms: 1.0, max_ms: 1.0, mean_ms: 1.0,
+        connect_mean_ms: 0.2, connect_p50_ms: 0.2, browser_ms: 0.2,
+        app_response_mean_ms: 0.8, app_response_p50_ms: 0.8, app_response_p95_ms: 0.8,
+        status_codes: Map.new(), samples_ms: [1.0], elapsed_ms: 1u64,
+    }
+    let dirty_env = build_timing_handle_envelope(dirty_rep, 1700000000000u64)
+    assert !dirty_env.contains("alice") && !dirty_env.contains("QA_TOKEN123") && !dirty_env.contains("QA_KEY999")
+    let dec_dirty = bsafe.handle.decode_envelope(dirty_env)?
+    assert !dec_dirty.payload_json.contains("alice") && !dec_dirty.payload_json.contains("/Users/alice")
+    assert !dec_dirty.payload_json.contains("QA_TOKEN123") && !dec_dirty.payload_json.contains("QA_KEY999")
 }

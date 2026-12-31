@@ -581,6 +581,10 @@ pub fn session_navigate_settled(
         }
         let load_ms = load_timer.elapsed_ms()
         sess.url = url.clone()
+        sess.last_seen_url = ""
+        sess.last_final_url = ""
+        sess.last_title = ""
+        sess.last_http_status = 0i64
         retire_refs(mut sess)
         sess.last_page_load_ms = load_ms
         sess.last_content_ready_ms = load_ms
@@ -627,6 +631,21 @@ pub fn session_navigate_settled(
         }
     } else {
         sess.last_final_url = clean_network_url(url)
+    }
+    if sess.last_seen_url.starts_with("chrome-error://") || sess.last_final_url.starts_with("chrome-error://") {
+        if sess.last_network_error.is_empty() {
+            sess.last_network_error = detect_chrome_network_error(ChromeErrorProbe {
+                url: sess.last_seen_url.clone(),
+                title: sess.last_title.clone(),
+                body_snippet: "",
+                nav_err: "",
+            })
+            if sess.last_network_error.is_empty() {
+                sess.last_network_error = "chrome-error:// navigation failed"
+            }
+        }
+        sess.last_settle_ready = false
+        sess.last_settle_reason = "network_error"
     }
     let doc_status: i64 = 0i64
     let net_list = client.get_network(sess.cdp_session_id)

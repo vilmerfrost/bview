@@ -30,7 +30,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Use a dedicated `TMPDIR`, `BVIEW_STATE_DIR` and `BVIEW_RUNS_DIR` for lifecycle tests. Preserve startup locks, active jobs and busy sessions. #21 checks automatic recovery after Chrome dies.
 - `--only 1,5,41` runs single checks and marks the report `partial`. It is for iteration, never for the shipping gate.
 - #41 checks the private Unix socket, its stale recovery and `BVIEW_IPC=tcp` with a loose state file and an aborted daemon. #42 checks `settle_reason`, polling, spinners and steps that remove the waited-for text in a session or a multi-page audit. #43 checks visible map text and navigation-aware clicks. #44 checks network filters. #45 checks race scenarios on a broken, a guarded and an aborting page. #46 checks the evidence card.
-- **v1.7.0 checks (`torture_v170.blood`, #47–#51):**
+- **v1.7.0 checks (`torture_v170.blood`, #47–#52):**
   - #47 checks candidate-vs-control comparison (`--control-url`, `--control-file`, `bview compare`), `new`/`pre_existing`/`fixed` tagging (pre-existing issues never fail a PR!), `--assert-role` + `--scope`, and `per_viewport` counts.
   - #48 checks structured DOMRect `clipping` explanations (`clipped_axis`, `scroll_width > client_width`, `element_rect` vs `parent`/`viewport` `bound_rect`) and clean twin.
   - #49 checks noise classification buckets (`status_0_aborted`, `polling_noise`, `favicon_missing`, `console_warning` pass without false reds; `page_exception` uncaught JS exception + 5xx API error always stay red).

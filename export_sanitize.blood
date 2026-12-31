@@ -273,6 +273,40 @@ fn redact_inline_x_auth_headers(s: str, mut hit: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+// Strip personal home paths both in plain text and inside URL path components
+// (e.g. `http://127.0.0.1:8080/Users/alice/proj` -> `http://127.0.0.1:8080/[HOME]`).
+pub fn strip_home_paths_in_text_or_url(s: str) -> str {
+    let cur = bsafe.handle.strip_home_paths(s)
+    if !cur.contains("://") {
+        return cur
+    }
+    let scheme_pos: u64 = match try { cur.find("://")? } {
+        .Ok(p) => p,
+        .Err(_) => return cur,
+    }
+    let after = scheme_pos + 3u64
+    let bytes: [u8] = cur
+    let n = bytes.len()
+    let slash = after
+    while slash < n && bytes[slash] != 47u8 {
+        slash = slash + 1u64
+    }
+    if slash >= n {
+        return cur
+    }
+    let origin = str_slice_copy(cur, 0u64, slash)
+    let rest = str_slice_copy(cur, slash, n)
+    let cleaned_rest = bsafe.handle.strip_home_paths(rest)
+    if cleaned_rest == rest {
+        return cur
+    }
+    if cleaned_rest.starts_with("/") {
+        "${origin}${cleaned_rest}"
+    } else {
+        "${origin}/${cleaned_rest}"
+    }
+}
+
 fn sanitize_string_value(s: str, mut stats: SanitizeStats) -> str {
     if s.is_empty() {
         return ""
@@ -285,7 +319,7 @@ fn sanitize_string_value(s: str, mut stats: SanitizeStats) -> str {
         stats.redacted_fields_count = stats.redacted_fields_count + q_hits
     }
 
-    let p1 = bsafe.handle.strip_home_paths(cur)
+    let p1 = strip_home_paths_in_text_or_url(cur)
     if p1 != cur {
         stats.redacted_paths = stats.redacted_paths + 1u64
         stats.redacted_fields_count = stats.redacted_fields_count + 1u64
@@ -316,7 +350,7 @@ fn sanitize_string_value(s: str, mut stats: SanitizeStats) -> str {
         cur = r2
     }
 
-    let p2 = bsafe.handle.strip_home_paths(cur)
+    let p2 = strip_home_paths_in_text_or_url(cur)
     if p2 != cur {
         stats.redacted_paths = stats.redacted_paths + 1u64
         stats.redacted_fields_count = stats.redacted_fields_count + 1u64
@@ -345,6 +379,20 @@ priv fn object_named_pair_kind(v: std.json.Value, in_cookies: bool, in_query: bo
     0u64
 }
 
+fn is_cookie_container_key(lk: str) -> bool {
+    lk == "cookies"
+        || lk == "cookie_jar"
+        || lk == "cookiejar"
+        || lk == "cookiemap"
+        || lk == "cookie_map"
+}
+
+fn is_har_cookie_object(v: std.json.Value) -> bool {
+    let has_name = v.get_view("name").is_some() || v.get_view("key").is_some()
+    let has_val = v.get_view("value").is_some() || v.get_view("val").is_some() || v.get_view("values").is_some()
+    has_name && has_val
+}
+
 fn is_har_value_key(k: str) -> bool {
     let l = ascii_lower(k)
     l == "value" || l == "val" || l == "values"
@@ -361,16 +409,22 @@ priv fn write_sanitized_json(
     match v {
         .Null | .Bool { .. } => out.push_str(v.encode()),
         .Number { .. } => {
-            if hide {
+            if hide || in_cookies {
                 stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+                if in_cookies {
+                    stats.redacted_cookies = stats.redacted_cookies + 1u64
+                }
                 std.json.push_str(mut out, bsafe.redact.MARK)
             } else {
                 out.push_str(v.encode())
             }
         },
         .Str { value } => {
-            if hide && !value.is_empty() && value != bsafe.redact.MARK {
+            if (hide || in_cookies) && !value.is_empty() && value != bsafe.redact.MARK {
                 stats.redacted_fields_count = stats.redacted_fields_count + 1u64
+                if in_cookies {
+                    stats.redacted_cookies = stats.redacted_cookies + 1u64
+                }
                 std.json.push_str(mut out, bsafe.redact.MARK)
             } else {
                 let clean = sanitize_string_value(value, mut stats)
@@ -388,7 +442,8 @@ priv fn write_sanitized_json(
             out.push_byte(']')
         },
         .Object { keys, values } => {
-            let pair_kind = object_named_pair_kind(v, in_cookies, in_query)
+            let hide_obj_cookies = in_cookies && !hide && !is_har_cookie_object(v)
+            let pair_kind = if hide || hide_obj_cookies { 0u64 } else { object_named_pair_kind(v, in_cookies, in_query) }
             out.push_byte('{')
             let i: u64 = 0u64
             while i < keys.len() {
@@ -400,20 +455,31 @@ priv fn write_sanitized_json(
 
                 let lk = ascii_lower(raw_key.trim())
                 let val = values[i]
-                let child_cookies = lk == "cookies"
+                let is_cookie_key = is_cookie_container_key(lk)
                 let child_query = lk == "querystring" || lk == "query_string" || lk == "queryparams"
 
-                let hide_here = hide
-                if !hide_here && pair_kind > 0u64 && is_har_value_key(raw_key) {
+                let hide_here = hide || hide_obj_cookies
+                let child_cookies = is_cookie_key || (hide_here && in_cookies)
+                if is_cookie_key {
+                    // For object maps (e.g. {"cookies":{"app_login":"..."}} or cookie_jar/cookieMap)
+                    // and scalar cookie fields, redact every leaf value inside; keep HAR list entries structured.
+                    let is_list = match val {
+                        .List { .. } => true,
+                        _ => false,
+                    }
+                    if !is_list {
+                        hide_here = true
+                    }
+                } else if !hide_here && pair_kind > 0u64 && is_har_value_key(raw_key) {
                     hide_here = true
                     if pair_kind == 1u64 {
                         stats.redacted_headers = stats.redacted_headers + 1u64
                     } else if pair_kind == 2u64 {
-                        stats.redacted_cookies = stats.redacted_cookies + 1u64
+                        child_cookies = true
                     } else if pair_kind == 3u64 {
                         stats.redacted_query_params = stats.redacted_query_params + 1u64
                     }
-                } else if !hide_here && !child_cookies && lk != "headers" && is_export_secret_field(raw_key) {
+                } else if !hide_here && lk != "headers" && is_export_secret_field(raw_key) {
                     // Preserve nested structure if the field is an object/list of headers, else redact directly.
                     let is_scalar = match val {
                         .Str { .. } | .Number { .. } => true,
@@ -605,4 +671,15 @@ test "v180 export-sanitize strips headers, cookies, jwt, query params, sessions 
     assert sanitized.contains("user=alice")
     assert sanitized.contains("[REDACTED]")
     assert sanitized.contains("[HOME]")
+
+    // Blocker 4 regression: object-map cookies, cookie_jar, and cookieMap redact every leaf value
+    let obj_cookies = r#"{"cookies":{"app_login":"QA_COOKIE123","nested":{"csrf":"QA_CSRF456"}},"cookie_jar":{"sid":"QA_JAR789"},"cookieMap":{"auth":"QA_MAP000"},"safe":"ok"}"#
+    let (san_obj, rec_obj) = sanitize_export_json_text(obj_cookies, "cookies.json", "", true, 1700000000000u64)?
+    assert rec_obj.ok && rec_obj.redacted_fields_count >= 4u64 && rec_obj.redacted_cookies >= 4u64
+    let obj_blob = "${san_obj}\n${std.json.encode(rec_obj)}"
+    for leak in ["QA_COOKIE123", "QA_CSRF456", "QA_JAR789", "QA_MAP000"] {
+        assert !obj_blob.contains(leak)
+    }
+    assert san_obj.contains("\"safe\":\"ok\"")
+    assert (try { std.json.Value.parse(san_obj)? }).is_ok()
 }

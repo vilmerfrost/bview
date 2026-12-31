@@ -38,6 +38,8 @@ test "cli_contract_bview" {
                 (["check", "--session", "--json"], "--session"),
                 (["check", "--json", "--json"], "--json"),
                 (["check"], "target"),
+                (["timing", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
+                (["bench-endpoint", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
             ]
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?

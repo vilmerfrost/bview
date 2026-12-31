@@ -410,9 +410,96 @@ fn diff_json_values(
     }
 }
 
+priv fn write_pruned_json(
+    v: std.json.Value,
+    path: str,
+    extra_ignores: Vec<str>,
+    mut out: std.bytes.Bytes,
+) {
+    match v {
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let first = true
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let child_path = if path.is_empty() { k.clone() } else { "${path}.${k}" }
+                if !is_field_ignored(child_path, k, extra_ignores) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    std.json.push_str(mut out, k)
+                    out.push_byte(':')
+                    write_pruned_json(values[i], child_path, extra_ignores, mut out)
+                }
+                i = i + 1u64
+            }
+            out.push_byte('}')
+        },
+        .List { items } => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_pruned_json(items[i], "${path}[${i}]", extra_ignores, mut out)
+                i = i + 1u64
+            }
+            out.push_byte(']')
+        },
+        _ => out.push_str(v.encode()),
+    }
+}
+
+fn prune_ignored_json(v: std.json.Value, extra_ignores: Vec<str>) -> std.json.Value fails { BviewError } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_pruned_json(v, "", extra_ignores, mut out)
+    let text = std.text.from_utf8_lossy(out.view_of())
+    try { std.json.Value.parse(text)? } catch {
+        e => fail berr("malformed_json", "pruned JSON invalid (${e.format()})")
+    }
+}
+
+fn is_error_field_path(lp: str) -> bool {
+    lp == "error"
+        || lp == "error_code"
+        || lp == "error_message"
+        || lp.ends_with(".error")
+        || lp.ends_with(".error_code")
+        || lp.ends_with(".error_message")
+}
+
+fn is_error_list_path(lp: str) -> bool {
+    lp == "errors"
+        || lp == "bugs"
+        || lp == "grouped_bugs"
+        || lp.ends_with(".errors")
+        || lp.ends_with(".bugs")
+        || lp.ends_with(".grouped_bugs")
+}
+
+fn is_error_list_elem_path(lp: str) -> bool {
+    let w = path_to_wildcard(lp)
+    w == "errors[]"
+        || w == "bugs[]"
+        || w == "grouped_bugs[]"
+        || w.ends_with(".errors[]")
+        || w.ends_with(".bugs[]")
+        || w.ends_with(".grouped_bugs[]")
+}
+
+fn is_cleared_error_value(s: str) -> bool {
+    let t = s.trim()
+    t.is_empty() || t == "null" || t == "[]" || t == "{}"
+}
+
 fn is_pure_error_fix_diff(d: FieldDiff) -> bool {
     let lp = ascii_lower(d.path)
-    if d.kind == "removed" && (lp == "error" || lp == "error_code" || lp == "error_message" || lp.ends_with(".error") || lp.ends_with(".error_code") || lp.ends_with(".error_message")) {
+    if d.kind == "removed" && (is_error_field_path(lp) || is_error_list_elem_path(lp) || is_error_list_path(lp)) {
+        return true
+    }
+    if d.kind == "changed" && (is_error_field_path(lp) || is_error_list_path(lp)) && is_cleared_error_value(d.candidate) {
+        return true
+    }
+    if d.kind == "changed" && is_error_list_elem_path(lp) {
         return true
     }
     if d.kind == "changed" && (lp == "ok" || lp.ends_with(".ok")) && d.baseline == "false" && d.candidate == "true" {
@@ -432,16 +519,20 @@ pub fn compare_mcp_json_texts(
     let base = parse_and_unwrap_mcp(baseline_raw, "baseline")?
     let cand = parse_and_unwrap_mcp(candidate_raw, "candidate")?
 
+    // Prune volatile and --ignore-field subtrees BEFORE error extraction and structural comparison!
+    let base_pruned = prune_ignored_json(base.value, extra_ignores)?
+    let cand_pruned = prune_ignored_json(cand.value, extra_ignores)?
+
     let base_errs = base.envelope_errors.clone()
     let cand_errs = cand.envelope_errors.clone()
-    collect_payload_errors(base.value, "", mut base_errs)
-    collect_payload_errors(cand.value, "", mut cand_errs)
+    collect_payload_errors(base_pruned, "", mut base_errs)
+    collect_payload_errors(cand_pruned, "", mut cand_errs)
     let (new_errors, fixed_errors) = diff_error_multisets(base_errs, cand_errs)
 
     let added: Vec<FieldDiff> = Vec.new()
     let removed: Vec<FieldDiff> = Vec.new()
     let changed: Vec<FieldDiff> = Vec.new()
-    diff_json_values(base.value, cand.value, "", extra_ignores, mut added, mut removed, mut changed)
+    diff_json_values(base_pruned, cand_pruned, "", extra_ignores, mut added, mut removed, mut changed)
 
     let ignored_list: Vec<str> = Vec.new()
     for vf in DEFAULT_VOLATILE_FIELDS { ignored_list.push(vf.clone()) }
@@ -555,6 +646,20 @@ test "v180 mcp-compare unwraps JSON-RPC, ignores volatile fields, detects regres
     let cand_fix = r#"{"ok":true,"items":[1,2]}"#
     let fix = compare_mcp_json_texts(base_err, cand_fix, [])?
     assert fix.ok && !fix.regressed && fix.verdict == "fixed" && fix.fixed_errors.len() == 1u64
+
+    // Blocker 8 regressions: all 4 exact QA pairs must return ok=true, regressed=false (exit 0)
+    // 1) errors array cleared
+    let p1 = compare_mcp_json_texts(r#"{"errors":["oops"]}"#, r#"{"errors":[]}"#, [])?
+    assert p1.ok && !p1.regressed && p1.verdict == "fixed" && p1.fixed_errors.len() == 1u64 && p1.new_errors.is_empty()
+    // 2) ok:false -> ok:true with error:"oops" -> error:null
+    let p2 = compare_mcp_json_texts(r#"{"ok":false,"error":"oops"}"#, r#"{"ok":true,"error":null}"#, [])?
+    assert p2.ok && !p2.regressed && p2.verdict == "fixed" && p2.fixed_errors.len() == 1u64 && p2.new_errors.is_empty()
+    // 3) volatile field inside error object ignored before error extraction
+    let p3 = compare_mcp_json_texts(r#"{"error":{"timestamp":1}}"#, r#"{"error":{"timestamp":2}}"#, [])?
+    assert p3.ok && p3.equivalent && !p3.regressed && p3.verdict == "equivalent" && p3.new_errors.is_empty()
+    // 4) error inside --ignore-field subtree ignored before error extraction
+    let p4 = compare_mcp_json_texts(r#"{"debug":{}}"#, r#"{"debug":{"error":"oops"}}"#, ["debug"])?
+    assert p4.ok && p4.equivalent && !p4.regressed && p4.verdict == "equivalent" && p4.new_errors.is_empty()
 
     // Truncated / malformed JSON must fail with malformed_json
     assert (try compare_mcp_json_texts("{\"ok\":true", "{}", [])) is .Err(e1) && e1.code == "malformed_json"

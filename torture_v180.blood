@@ -56,7 +56,52 @@ fn serve_v180_request(conn: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sy
         }
         return
     }
+    if path == "/Users/alice/proj" {
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"ok\":true}" })
+        return
+    }
+    if path == "/auth/login" {
+        let hdr = "Set-Cookie: n1=TEST1\r\nSet-Cookie: n2=TEST2; Path=/admin\r\n"
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: hdr, body: "{\"ok\":true}" })
+        return
+    }
+    if path == "/auth/page" {
+        if cookie_hdr.contains("n1=TEST1") && !cookie_hdr.contains("n2=TEST2") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"ok\":true,\"scope\":\"auth\"}" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "401 Unauthorized", content_type: "application/json", extra_headers: "", body: "{\"ok\":false}" })
+        }
+        return
+    }
+    if path == "/admin" {
+        if cookie_hdr.contains("n2=TEST2") && !cookie_hdr.contains("n1=TEST1") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"ok\":true,\"scope\":\"admin\"}" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "401 Unauthorized", content_type: "application/json", extra_headers: "", body: "{\"ok\":false}" })
+        }
+        return
+    }
+    if path == "/authz" || path == "/other" {
+        if !cookie_hdr.contains("n1=") && !cookie_hdr.contains("n2=") {
+            send_http_response(conn, FixtureResp { status: "200 OK", content_type: "application/json", extra_headers: "", body: "{\"ok\":true,\"scope\":\"none\"}" })
+        } else {
+            send_http_response(conn, FixtureResp { status: "403 Forbidden", content_type: "application/json", extra_headers: "", body: "{\"ok\":false,\"leaked\":true}" })
+        }
+        return
+    }
     send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
+}
+
+fn cookie_jar_receipt_is_strict(raw_json: str) -> bool {
+    if try { std.json.Value.parse(raw_json)? } is .Ok(v) {
+        if v.get_view("cookie_jar") is .Some(cj) {
+            let has_both = cj.get_view("cookie_count").is_some() && cj.get_view("domains").is_some()
+            if cj is .Object { keys, .. } {
+                return keys.len() == 2u64 && has_both
+            }
+        }
+    }
+    false
 }
 
 struct V180Lab {
@@ -121,7 +166,7 @@ fn v180_shared_cookie_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.
             && si.cookie_jar is .Some(jar)
                 && jar.cookie_count >= 1u64
                 && jar.domains.contains("127.0.0.1")
-                && !jar.persisted
+            && cookie_jar_receipt_is_strict(r1_out)
     }
     let no_leak_1 = !r1_out.contains(V180_COOKIE_SECRET) && !r1_out.contains("bv_auth_tok")
     let shared_jar_file = std.path.join(std.path.join(w.state_dir, "shared-jars"), "auth53.jar.json")
@@ -137,8 +182,9 @@ fn v180_shared_cookie_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.
             && si2.http_status == 200i64
             && si2.title == "Authed User"
             && si2.cookie_jar is .Some(jar2)
-                && jar2.imported_count >= 1u64
+                && jar2.cookie_count >= 1u64
                 && jar2.domains.contains("127.0.0.1")
+            && cookie_jar_receipt_is_strict(r2_out)
     }
     let no_leak_2 = !r2_out.contains(V180_COOKIE_SECRET) && !r2_out.contains("bv_auth_tok")
 
@@ -151,12 +197,30 @@ fn v180_shared_cookie_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.
         r3_isolated = r3_rc == 0u8 && si3.http_status == 401i64 && si3.title == "Anon"
     }
 
-    // 4. Fence blocks secret path for --cookie-jar
+    // 4. Fence blocks secret path AND symlink for --cookie-jar, and leaves ZERO orphan `broken` session!
     let bad_jar = std.path.join(lab.dir, ".env")
     let (fence_rc, fence_out) = w2c_cli(w, [
         "open", "${w.base_url}/login", "--session", "s4", "--cookie-jar", bad_jar, "--settle-ms", "200",
     ])
     let fence_ok = fence_rc == 1u8 && fence_out.contains("cookie_jar_denied")
+
+    let sym_target = std.path.join(lab.dir, "real-sym-target.json")
+    let sym_jar = std.path.join(lab.dir, "symlink.jar.json")
+    let sym_made = (try {
+        std.sys.write_text(sym_target, "{}")?
+        set_file_0600_quiet(sym_target)
+        std.sys.Fs.symlink(sym_target, sym_jar)?
+    }).is_ok()
+    let (sym_rc, sym_out) = w2c_cli(w, [
+        "open", "${w.base_url}/login", "--session", "broken", "--cookie-jar", sym_jar, "--settle-ms", "200",
+    ])
+    let (sess_rc, sess_out) = w2c_cli(w, ["sessions"])
+    let sym_no_orphan = sym_made
+        && sym_rc == 1u8
+        && sym_out.contains("cookie_jar_denied")
+        && sess_rc == 0u8
+        && !sess_out.contains("\"broken\"")
+        && !sess_out.contains("\"s4\"")
 
     // 5. Persisted explicit --cookie-jar --persist-jar survives teardown with mode 0600
     let persist_path = std.path.join(lab.dir, "persisted.jar.json")
@@ -169,7 +233,6 @@ fn v180_shared_cookie_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.
     let _ = w2c_cli(w, ["close", "s1"])
     let _ = w2c_cli(w, ["close", "s2"])
     let _ = w2c_cli(w, ["close", "s3"])
-    let _ = w2c_cli(w, ["close", "s4"])
     let (doc_rc, doc_out) = w2c_cli(w, ["doctor", "--cleanup"])
     let cleanup_ok = false
     if try { std.json.decode<DoctorReport>(doc_out)? } is .Ok(dr) {
@@ -179,21 +242,22 @@ fn v180_shared_cookie_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.
     let persisted_kept = fs_exists_ok(persist_path) && mode_bits(persist_path, .File) == .Some(0o600u32)
 
     v170_verdict([
-        ("req1 sets scoped cookie jar (0600, receipt has domains)", r1_ok && jar_created),
+        ("req1 sets scoped cookie jar (0600, strict {cookie_count,domains} receipt)", r1_ok && jar_created),
         ("zero raw cookie leakage in req1/req2 receipts", no_leak_1 && no_leak_2),
         ("req2 reuses explicit shared cookie session -> 200 Authed User", r2_ok),
         ("unrelated session s3 stays isolated (401 Anon)", r3_isolated),
         ("bsafe.fence blocks .env cookie jar", fence_ok),
+        ("rejected symlink cookie jar exits 1 and leaves 0 orphan sessions", sym_no_orphan),
         ("persisted jar written cleanly and survives teardown", p1_ok && persisted_kept),
         ("teardown removes ephemeral jar and leaves 0 Chrome processes", cleanup_ok && ephemeral_gone),
-    ], "r1=${r1_out} || r2=${r2_out} || r3=${r3_out} || doc=${doc_out}")
+    ], "r1=${r1_out} || r2=${r2_out} || r3=${r3_out} || sym=${sym_out} || sess=${sess_out} || doc=${doc_out}")
 }
 
 fn check_53_v180_shared_cookie_session_and_teardown() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     with_v180_lab("v180_shared_cookie_session_and_teardown", 53u64)
 }
 
-fn v180_timing_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+fn v180_timing_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
     let w = lab.w.clone()
 
     // 1. Approved loopback repeated timing (--runs 5 --warmup 1 --handle)
@@ -239,7 +303,7 @@ fn v180_timing_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pro
     ])
     let ext_refused = ext_rc == 1u8 && ext_out.contains("host_not_allowed")
 
-    // 4. Scoped --cookie-jar works on `bview timing` against /cookie-api (no raw cookie leakage!)
+    // 4. Scoped --cookie-jar works on `bview timing` against /cookie-api (strict receipt, 0 leakage!)
     let jar_path = std.path.join(lab.dir, "timing.jar.json")
     let jar = CookieJarFile {
         persist: true,
@@ -257,17 +321,72 @@ fn v180_timing_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pro
         cj_ok = cj_rc == 0u8
             && crep.ok
             && (crep.status_codes.lookup("200") ?? 0u64) == 3u64
-            && crep.cookie_jar is .Some(jr) && jr.imported_count >= 1u64
+            && crep.cookie_jar is .Some(jr) && jr.cookie_count >= 1u64 && jr.domains.contains("127.0.0.1")
+            && cookie_jar_receipt_is_strict(cj_out)
             && !cj_out.contains(V180_COOKIE_SECRET)
     }
+
+    // 5. Blocker 1 regression: browser timing on guaranteed-closed loopback port MUST exit 1 with succeeded=0, failed=1, status 0
+    let closed_port: u16 = 0u16
+    if try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } is .Ok(probe_fd) {
+        closed_port = match try { std.sys.Net.local_port(probe_fd)? } { .Ok(p) => p, .Err(_) => 0u16 }
+        std.sys.Net.close_quiet(move probe_fd)
+    }
+    let (bt_rc, bt_out) = w2c_cli(w, [
+        "timing", "http://127.0.0.1:${closed_port}/", "--mode", "browser", "--runs", "1", "--warmup", "0",
+    ])
+    let browser_closed_ok = false
+    if closed_port > 0u16 {
+        if try { std.json.decode<TimingReport>(bt_out)? } is .Ok(btrep) {
+            browser_closed_ok = bt_rc == 1u8
+                && !btrep.ok
+                && btrep.succeeded == 0u64
+                && btrep.failed == 1u64
+                && (btrep.status_codes.lookup("0") ?? 0u64) == 1u64
+        }
+    }
+
+    // 6. Blocker 2 regression: --runs 0 exits 2 for both timing and bench-endpoint
+    let (r0_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/fast-api", "--runs", "0"])
+    let (b0_rc, _) = w2c_cli(w, ["bench-endpoint", "${w.base_url}/fast-api", "--runs", "0"])
+    let runs_zero_ok = r0_rc == 2u8 && b0_rc == 2u8
+
+    // 7. Blocker 3 regression: timing URL + --handle scrub home paths and query tokens
+    let (sc_rc, sc_out) = w2c_cli(w, [
+        "timing", "${w.base_url}/Users/alice/proj?token=QA_TOKEN123", "--runs", "1", "--warmup", "0", "--handle",
+    ])
+    let scrub_ok = false
+    if sc_rc == 0u8 && !sc_out.contains("alice") && !sc_out.contains("/Users/alice") && !sc_out.contains("QA_TOKEN123") {
+        if try { std.json.decode<TimingReport>(sc_out)? } is .Ok(srep) {
+            if !srep.handle_envelope.is_empty() {
+                if try { bsafe.handle.decode_envelope(srep.handle_envelope)? } is .Ok(dec_env) {
+                    let blob = "${dec_env.summary}\n${dec_env.payload_json}"
+                    scrub_ok = !blob.contains("alice") && !blob.contains("/Users/alice") && !blob.contains("QA_TOKEN123")
+                }
+            }
+        }
+    }
+
+    // 8. Blocker 7 regression: RFC 6265 default-path (/auth/login -> /auth) & explicit Path=/admin preserved
+    let rfc_jar = std.path.join(lab.dir, "rfc6265.jar.json")
+    let (l_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/auth/login", "--runs", "1", "--warmup", "0", "--cookie-jar", rfc_jar.clone(), "--persist-jar"])
+    let (ap_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/auth/page", "--runs", "1", "--warmup", "0", "--cookie-jar", rfc_jar.clone()])
+    let (ad_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/admin", "--runs", "1", "--warmup", "0", "--cookie-jar", rfc_jar.clone()])
+    let (az_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/authz", "--runs", "1", "--warmup", "0", "--cookie-jar", rfc_jar.clone()])
+    let (ot_rc, _) = w2c_cli(w, ["timing", "${w.base_url}/other", "--runs", "1", "--warmup", "0", "--cookie-jar", rfc_jar])
+    let rfc6265_ok = l_rc == 0u8 && ap_rc == 0u8 && ad_rc == 0u8 && az_rc == 0u8 && ot_rc == 0u8
 
     v170_verdict([
         ("loopback timing --runs 5 --warmup 1 computes p50/p95/min/max/mean + status counts", timing_ok),
         ("--handle emits valid bsafe.handle.HandleEnvelope", handle_ok),
         ("bench-endpoint alias works", alias_ok),
         ("unapproved external host refused with host_not_allowed", ext_refused),
-        ("timing --cookie-jar sends scoped cookie with 0 leakage", jar_saved && cj_ok),
-    ], "t=${t_out} || ext=${ext_out} || cj=${cj_out}")
+        ("timing --cookie-jar sends scoped cookie with strict receipt and 0 leakage", jar_saved && cj_ok),
+        ("browser timing on closed port exits 1 with succeeded=0, failed=1, status 0", browser_closed_ok),
+        ("--runs 0 rejected with exit 2 on timing and bench-endpoint", runs_zero_ok),
+        ("timing URL and --handle envelope scrub /Users/alice and query tokens", scrub_ok),
+        ("HTTP timing preserves RFC 6265 default-path (/auth) and explicit Path=/admin scopes", rfc6265_ok),
+    ], "t=${t_out} || ext=${ext_out} || cj=${cj_out} || bt=${bt_out} || sc=${sc_out} || rfc=${l_rc}/${ap_rc}/${ad_rc}/${az_rc}/${ot_rc}")
 }
 
 fn check_54_v180_approved_endpoint_timing_and_host_allowlist() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
@@ -397,17 +516,58 @@ fn v180_offline_sanitize_and_compare_part(lab: V180Lab) -> (bool, str) needs { s
     let (bad_rc, bad_out, _) = run_offline_cli_timed(w, ["mcp-compare", bad_f, base_f, "--json"])
     let bad_ok = bad_rc == 2u8 && bad_out.contains("malformed_json")
 
-    // 4. Cold offline wall time < 1000ms (and internal elapsed_ms < 30ms verified above)
+    // 4. Blocker 4 regression: object-map cookies redacted with 0 leaked bytes and redacted_fields_count >= 1
+    let obj_ck_in = std.path.join(lab.dir, "obj_cookies.json")
+    let wrote_obj_ck = (try { std.sys.write_text(obj_ck_in, r#"{"cookies":{"app_login":"QA_COOKIE123"}}"#)? }).is_ok()
+    let (ock_rc, ock_out, _) = run_offline_cli_timed(w, ["export-sanitize", obj_ck_in, "--json"])
+    let obj_cookies_ok = false
+    if try { std.json.decode<ExportSanitizeReceipt>(ock_out)? } is .Ok(orec) {
+        obj_cookies_ok = wrote_obj_ck
+            && ock_rc == 0u8
+            && orec.ok
+            && orec.redacted_fields_count >= 1u64
+            && !ock_out.contains("QA_COOKIE123")
+            && !orec.sanitized_json.contains("QA_COOKIE123")
+    }
+
+    // 5. Blocker 8 regression: all 4 exact QA mcp-compare pairs exit 0
+    let p1a = std.path.join(lab.dir, "p1a.json")
+    let p1b = std.path.join(lab.dir, "p1b.json")
+    let p2a = std.path.join(lab.dir, "p2a.json")
+    let p2b = std.path.join(lab.dir, "p2b.json")
+    let p3a = std.path.join(lab.dir, "p3a.json")
+    let p3b = std.path.join(lab.dir, "p3b.json")
+    let p4a = std.path.join(lab.dir, "p4a.json")
+    let p4b = std.path.join(lab.dir, "p4b.json")
+    let wrote_b8 = (try {
+        std.sys.write_text(p1a, r#"{"errors":["oops"]}"#)?
+        std.sys.write_text(p1b, r#"{"errors":[]}"#)?
+        std.sys.write_text(p2a, r#"{"ok":false,"error":"oops"}"#)?
+        std.sys.write_text(p2b, r#"{"ok":true,"error":null}"#)?
+        std.sys.write_text(p3a, r#"{"error":{"timestamp":1}}"#)?
+        std.sys.write_text(p3b, r#"{"error":{"timestamp":2}}"#)?
+        std.sys.write_text(p4a, r#"{"debug":{}}"#)?
+        std.sys.write_text(p4b, r#"{"debug":{"error":"oops"}}"#)?
+    }).is_ok()
+    let (mc1_rc, _, _) = run_offline_cli_timed(w, ["mcp-compare", p1a, p1b, "--json"])
+    let (mc2_rc, _, _) = run_offline_cli_timed(w, ["mcp-compare", p2a, p2b, "--json"])
+    let (mc3_rc, _, _) = run_offline_cli_timed(w, ["mcp-compare", p3a, p3b, "--json"])
+    let (mc4_rc, _, _) = run_offline_cli_timed(w, ["mcp-compare", p4a, p4b, "--ignore-field", "debug", "--json"])
+    let mcp_b8_ok = wrote_b8 && mc1_rc == 0u8 && mc2_rc == 0u8 && mc3_rc == 0u8 && mc4_rc == 0u8
+
+    // 6. Cold offline wall time < 1000ms (and internal elapsed_ms < 30ms verified above)
     let fast_ok = es_wall_ms < 1000u64 && eq_wall_ms < 1000u64
 
     v170_verdict([
         ("export-sanitize produces valid sanitized HAR + audit envelope (<30ms)", wrote_har && es_ok),
         ("export-sanitize leaks 0 secret or home-path bytes", es_zero_leaks),
+        ("export-sanitize redacts object-map cookies with 0 leaks", obj_cookies_ok),
         ("mcp-compare unwraps JSON-RPC and passes equivalent payload (exit 0)", wrote_cmp && eq_ok),
+        ("mcp-compare passes fixed errors, volatile error fields and ignored subtrees (exit 0)", mcp_b8_ok),
         ("mcp-compare catches regression + new errors (exit 1)", reg_ok),
         ("mcp-compare rejects malformed/truncated JSON (exit 2)", bad_ok),
         ("offline cold runs < 1.0s (es=${es_wall_ms}ms, cmp=${eq_wall_ms}ms)", fast_ok),
-    ], "es=${es_out} || eq=${eq_out} || reg=${reg_out} || bad=${bad_out}")
+    ], "es=${es_out} || ock=${ock_out} || eq=${eq_out} || reg=${reg_out} || bad=${bad_out} || b8=${mc1_rc}/${mc2_rc}/${mc3_rc}/${mc4_rc}")
 }
 
 fn check_55_v180_export_sanitize_and_mcp_compare_offline() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {

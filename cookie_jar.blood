@@ -32,16 +32,8 @@ pub struct CookieJarFile {
 
 @derive(std.Json, std.Eq)
 pub struct CookieJarReceipt {
-    pub active: bool = true,
     pub cookie_count: u64 = 0u64,
-    pub imported_count: u64 = 0u64,
-    pub exported_count: u64 = 0u64,
     pub domains: Vec<str> = [],
-    pub persisted: bool = false,
-    @std.Json(omit_empty)
-    pub share_session: str = "",
-    @std.Json(omit_empty)
-    pub owner: str = "",
 }
 
 @derive(std.Json)
@@ -113,6 +105,10 @@ pub fn validate_cookie_jar_path(raw_path: str) -> str needs { std.sys.Fs } fails
         }
         abs = joined
     }
+    // Refuse live AND dangling symlinks before existence checks.
+    if (try { std.sys.Fs.read_link(abs)? }).is_ok() {
+        fail berr("cookie_jar_denied", "cookie jar must be a readable regular file (symlinks refused)")
+    }
     // If the jar already exists, refuse symlinks, non-regular files, and loose permissions (>0600).
     if fs_exists_ok(abs) {
         let fd = try { std.sys.Fs.open(abs, .ReadNonBlockNoFollow)? } catch {
@@ -180,11 +176,32 @@ fn normalize_host_for_cookie(host: str) -> str {
     }
 }
 
-pub fn cookie_matches_url(c: StoredCookie, url: ParsedHttpUrl) -> bool {
-    if c.name.trim().is_empty() {
-        return false
+// RFC 6265 section 5.1.4 default-path calculation:
+// - Empty or not starting with '/': "/"
+// - Contains only one '/' (e.g. "/" or "/a"): "/"
+// - Otherwise: substring up to (but excluding) the rightmost '/' (e.g. "/auth/login" -> "/auth")
+pub fn rfc6265_default_path(request_path: str) -> str {
+    let p = url_path_only(request_path)
+    if p.is_empty() || !p.starts_with("/") {
+        return "/"
     }
-    if c.secure && url.scheme != "https" {
+    let last_slash: u64 = 0u64
+    let i: u64 = 1u64
+    while i < p.len() {
+        if p.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i = i + 1u64
+    }
+    if last_slash == 0u64 {
+        "/"
+    } else {
+        str_slice_copy(p, 0u64, last_slash)
+    }
+}
+
+pub fn cookie_domain_allowed_for_url(c: StoredCookie, url: ParsedHttpUrl) -> bool {
+    if c.name.trim().is_empty() {
         return false
     }
     let req_host = normalize_host_for_cookie(url.host)
@@ -192,13 +209,19 @@ pub fn cookie_matches_url(c: StoredCookie, url: ParsedHttpUrl) -> bool {
     if raw_dom.is_empty() {
         return false
     }
-    let dom_ok = if raw_dom.starts_with(".") {
+    if raw_dom.starts_with(".") {
         let bare = str_slice_copy(raw_dom, 1u64, raw_dom.len())
         req_host == bare || (!is_ip_host(req_host) && req_host.ends_with(raw_dom))
     } else {
         req_host == raw_dom
     }
-    if !dom_ok {
+}
+
+pub fn cookie_matches_url(c: StoredCookie, url: ParsedHttpUrl) -> bool {
+    if !cookie_domain_allowed_for_url(c, url) {
+        return false
+    }
+    if c.secure && url.scheme != "https" {
         return false
     }
     let req_path = url_path_only(url.path)
@@ -357,7 +380,7 @@ pub fn merge_cookie_into_jar(mut jar: CookieJarFile, move cookie: StoredCookie) 
     jar.cookies.push(move cookie)
 }
 
-pub fn cookie_jar_receipt(jar: CookieJarFile, imported: u64, exported: u64) -> CookieJarReceipt {
+pub fn cookie_jar_receipt(jar: CookieJarFile) -> CookieJarReceipt {
     let domains: Vec<str> = Vec.new()
     for c in jar.cookies {
         let d = ascii_lower(c.domain.trim())
@@ -367,14 +390,8 @@ pub fn cookie_jar_receipt(jar: CookieJarFile, imported: u64, exported: u64) -> C
     }
     domains.sort()
     CookieJarReceipt {
-        active: true,
         cookie_count: jar.cookies.len(),
-        imported_count: imported,
-        exported_count: exported,
         domains,
-        persisted: jar.persist,
-        share_session: jar.share_session.clone(),
-        owner: jar.owner.clone(),
     }
 }
 
@@ -429,7 +446,7 @@ pub fn parse_set_cookie_header(header_val: str, default_domain: str, default_pat
             let av = str_slice_copy(attr, aeq + 1u64, attr.len()).trim()
             if ak == "domain" && !av.is_empty() {
                 c.domain = ascii_lower(av)
-            } else if ak == "path" && !av.is_empty() {
+            } else if ak == "path" && !av.is_empty() && av.starts_with("/") {
                 c.path = av
             } else if ak == "samesite" && !av.is_empty() {
                 c.same_site = av
@@ -537,6 +554,45 @@ test "v180 cookie jar scoping, fence validation, owner checks and zero leakage" 
         assert (try validate_share_session_name(".env")).is_err()
         assert validate_share_session_name("auth-flow_1")? == "auth-flow_1"
 
+        // Symlinks (live and dangling) must be refused
+        let real_target = tmp.join("real.jar.json")?
+        std.sys.write_text(real_target, "{}")?
+        set_file_0600_quiet(real_target)
+        let live_link = tmp.join("live-link.jar.json")?
+        std.sys.Fs.symlink(real_target, live_link)?
+        assert (try validate_cookie_jar_path(live_link)) is .Err(sl1) && sl1.code == "cookie_jar_denied"
+        let dangling_link = tmp.join("dangling-link.jar.json")?
+        std.sys.Fs.symlink(tmp.join("does-not-exist.jar.json")?, dangling_link)?
+        assert (try validate_cookie_jar_path(dangling_link)) is .Err(sl2) && sl2.code == "cookie_jar_denied"
+
+        // RFC 6265 section 5.1.4 default-path & explicit Path scoping
+        assert rfc6265_default_path("/auth/login") == "/auth"
+        assert rfc6265_default_path("/auth/v1/login") == "/auth/v1"
+        assert rfc6265_default_path("/") == "/"
+        assert rfc6265_default_path("/a") == "/"
+        assert rfc6265_default_path("") == "/"
+
+        let u_login = parse_http_url("http://127.0.0.1:8080/auth/login")?
+        let u_auth_page = parse_http_url("http://127.0.0.1:8080/auth/page")?
+        let u_authz = parse_http_url("http://127.0.0.1:8080/authz")?
+        let u_admin = parse_http_url("http://127.0.0.1:8080/admin")?
+        let u_other = parse_http_url("http://127.0.0.1:8080/other")?
+        let sc_n1 = parse_set_cookie_header("n1=TEST1", "127.0.0.1", rfc6265_default_path(u_login.path))
+        let sc_n2 = parse_set_cookie_header("n2=TEST2; Path=/admin", "127.0.0.1", rfc6265_default_path(u_login.path))
+        assert sc_n1 is .Some(cn1)
+            && cn1.path == "/auth"
+            && cookie_domain_allowed_for_url(cn1, u_login)
+            && cookie_matches_url(cn1, u_auth_page)
+            && !cookie_matches_url(cn1, u_authz)
+            && !cookie_matches_url(cn1, u_admin)
+            && !cookie_matches_url(cn1, u_other)
+        assert sc_n2 is .Some(cn2)
+            && cn2.path == "/admin"
+            && cookie_domain_allowed_for_url(cn2, u_login)
+            && cookie_matches_url(cn2, u_admin)
+            && !cookie_matches_url(cn2, u_auth_page)
+            && !cookie_matches_url(cn2, u_other)
+
         // Scoped domain/path matching
         let url_ok = parse_http_url("http://127.0.0.1:8080/app/profile")?
         let url_other_path = parse_http_url("http://127.0.0.1:8080/public")?
@@ -547,7 +603,7 @@ test "v180 cookie jar scoping, fence validation, owner checks and zero leakage" 
             && !cookie_matches_url(c, url_other_path)
             && !cookie_matches_url(c, url_other_host)
 
-        // Save 0600, verify owner enforcement, verify receipt leaks 0 raw cookie values
+        // Save 0600, verify owner enforcement, verify receipt strictly matches {cookie_count, domains} with 0 leakage
         let jar_path = tmp.join("session.jar.json")?
         let jar = CookieJarFile { owner: "agent-alpha" }
         if sc is .Some(c2) {
@@ -559,10 +615,13 @@ test "v180 cookie jar scoping, fence validation, owner checks and zero leakage" 
         assert (try load_cookie_jar(jar_path, "agent-beta")) is .Err(oe) && oe.code == "cookie_jar_owner_mismatch"
         assert (try load_cookie_jar(jar_path, "")) is .Err(oe2) && oe2.code == "cookie_jar_owner_mismatch"
 
-        let receipt = cookie_jar_receipt(loaded, 1u64, 1u64)
+        let receipt = cookie_jar_receipt(loaded)
         let rjson = std.json.encode(receipt)
         assert receipt.cookie_count == 1u64 && receipt.domains == ["127.0.0.1"]
         assert !rjson.contains("super_secret_token_999") && !rjson.contains("sid=")
+        let parsed_rec = std.json.Value.parse(rjson)?
+        let has_strict_keys = parsed_rec.get_view("cookie_count").is_some() && parsed_rec.get_view("domains").is_some()
+        assert parsed_rec is .Object { keys, .. } && keys.len() == 2u64 && has_strict_keys
 
         // Ephemeral jar removed on teardown; persisted jar kept
         teardown_cookie_jar_if_ephemeral(jar_path)
