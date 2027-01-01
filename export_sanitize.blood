@@ -180,10 +180,7 @@ fn redact_query_string_secrets(s: str, mut count: u64) -> str {
                 let v_start = k_end + 1u64
                 if is_export_secret_query_key(key) {
                     let already = match_ci_at(lower, v_start, "[redacted]")
-                    let v_end = if already { v_start + 10u64 } else { v_start }
-                    while v_end < n && !is_query_val_end(bytes[v_end]) {
-                        v_end = v_end + 1u64
-                    }
+                    let v_end = find_query_val_end(s, lower, i, v_start)
                     if already && v_end == v_start + 10u64 {
                         i = v_end
                         continue
@@ -673,4 +670,16 @@ test "v180 export-sanitize strips headers, cookies, jwt, query params, sessions 
     assert san_q.contains("\"url\":\"http://127.0.0.1/?token=[REDACTED]&page=2\"")
     assert san_q.contains("\"semi\":\"http://127.0.0.1/?token=[REDACTED]&page=2\"")
     assert san_q.contains("\"safe\":\"page=2, next=ok\"")
+
+    // Cold Stress #3 P0: URL query/fragment secret values containing ')', '\'', ']', '}' redact completely with zero tail leak
+    let q_delim = r#"{"url":"https://example.test/?token=left)CANARY","frag":"https://example.test/#sig=a)b","other":"https://example.test/?token=a'b]c}d&page=2"}"#
+    let (san_d, rec_d) = sanitize_export_json_text(q_delim, "d.json", "", true, 1700000000000u64)?
+    assert rec_d.ok && rec_d.redacted_query_params >= 3u64
+    let d_blob = "${san_d}\n${std.json.encode(rec_d)}"
+    for leak in ["CANARY", "left)", "a)b", "a'b", "]c", "}d"] {
+        assert !d_blob.contains(leak)
+    }
+    assert san_d.contains("\"url\":\"https://example.test/?token=[REDACTED]\"")
+    assert san_d.contains("\"frag\":\"https://example.test/#sig=[REDACTED]\"")
+    assert san_d.contains("\"other\":\"https://example.test/?token=[REDACTED]&page=2\"")
 }

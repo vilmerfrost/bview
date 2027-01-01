@@ -149,7 +149,7 @@ const EVAL_ROLE_ASSERTIONS_JS_PREFIX: str = r#"((specs, scopeSel) => {
     while (cur && cur.nodeType === 1) {
       if (cur.hasAttribute && cur.hasAttribute('hidden')) return false;
       const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) === 0) return false;
+      if (cs.display === 'none' || (cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) || parseFloat(cs.opacity) === 0) return false;
       cur = cur.parentElement;
     }
     const r = el.getBoundingClientRect();
@@ -882,4 +882,11 @@ test "multiset comparison catches distinct ID and extra duplicate regressions pl
         && c3.new_count == 0u64
         && c3.pre_existing_count == 1u64
         && c3.fixed_count == 0u64
+}
+
+test "v0701 compare role/selector isVis scopes visibility hidden/collapse to leaf while keeping ancestor checks" {
+    assert EVAL_ROLE_ASSERTIONS_JS_PREFIX.contains("cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')")
+    assert EVAL_ROLE_ASSERTIONS_JS_PREFIX.contains("cur.hasAttribute('hidden')")
+    assert EVAL_ROLE_ASSERTIONS_JS_PREFIX.contains("cs.display === 'none'")
+    assert EVAL_ROLE_ASSERTIONS_JS_PREFIX.contains("parseFloat(cs.opacity) === 0")
 }

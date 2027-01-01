@@ -250,8 +250,9 @@ pub const EXTRACT_MAP_JS: str = r#"(() => {
   function isHidden(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return true;
       const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      if (cs.display === 'none' || (cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) || parseFloat(cs.opacity) === 0) return true;
       cur = cur.parentElement;
     }
     return false;
@@ -436,8 +437,9 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
   function isHidden(el) {
     let cur = el;
     while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return true;
       const cs = getComputedStyle(cur);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+      if (cs.display === 'none' || (cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')) || parseFloat(cs.opacity) === 0) return true;
       cur = cur.parentElement;
     }
     return false;
@@ -3350,4 +3352,16 @@ test "v0701 parent overflow hidden clipping detects overflowing child and respec
     let bugs_ell = classify_geometry_bugs_opts(snap, "desktop", Vec.new(), Vec.new(), GeomClassifyOpts { flag_ellipsis: true })
     assert bugs_ell.len() == 2u64
     assert bugs_ell[1].kind == "CLIPPED" && bugs_ell[1].selector == "#ell-child" && bugs_ell[1].severity == "low"
+}
+
+test "v0701 map and geom isHidden scope visibility hidden/collapse to leaf while keeping ancestor checks" {
+    let leaf_vis = "cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')"
+    assert EXTRACT_MAP_JS.contains(leaf_vis)
+    assert EXTRACT_MAP_JS.contains("cur.hasAttribute('hidden')")
+    assert EXTRACT_MAP_JS.contains("cs.display === 'none'")
+    assert EXTRACT_MAP_JS.contains("parseFloat(cs.opacity) === 0")
+    assert EXTRACT_GEOM_JS.contains(leaf_vis)
+    assert EXTRACT_GEOM_JS.contains("cur.hasAttribute('hidden')")
+    assert EXTRACT_GEOM_JS.contains("cs.display === 'none'")
+    assert EXTRACT_GEOM_JS.contains("parseFloat(cs.opacity) === 0")
 }

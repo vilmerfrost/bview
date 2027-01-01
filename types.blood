@@ -182,8 +182,95 @@ fn is_query_key_byte(b: u8) -> bool {
 
 fn is_query_val_end(b: u8) -> bool {
     b <= 32u8 || b == 38u8 || b == 35u8
-        || b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 125u8
-        || b == 62u8 || b == 60u8 || b == 92u8 || b == 96u8
+        || b == 34u8 || b == 62u8 || b == 60u8 || b == 92u8 || b == 96u8
+}
+
+fn is_url_scheme_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+fn matching_url_close_delim(open_b: u8) -> u8 {
+    if open_b == 40u8 { 41u8 }
+    else if open_b == 39u8 { 39u8 }
+    else if open_b == 91u8 { 93u8 }
+    else if open_b == 123u8 { 125u8 }
+    else { 0u8 }
+}
+
+fn enclosing_url_close_delim(s: str, delim_at: u64) -> u8 {
+    let tok_start = delim_at
+    while tok_start > 0u64 {
+        let b = s.byte(tok_start - 1u64)
+        if b <= 32u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 96u8 {
+            break
+        }
+        tok_start = tok_start - 1u64
+    }
+    let p = tok_start
+    while p + 3u64 <= delim_at {
+        if s.byte(p) == 58u8 && s.byte(p + 1u64) == 47u8 && s.byte(p + 2u64) == 47u8 {
+            let url_start = p
+            while url_start > tok_start && is_url_scheme_byte(s.byte(url_start - 1u64)) {
+                url_start = url_start - 1u64
+            }
+            if url_start > 0u64 {
+                return matching_url_close_delim(s.byte(url_start - 1u64))
+            }
+            return 0u8
+        }
+        p = p + 1u64
+    }
+    let q_start = tok_start
+    while q_start < delim_at && s.byte(q_start) != 63u8 && s.byte(q_start) != 35u8 {
+        q_start = q_start + 1u64
+    }
+    let r = q_start
+    while r > tok_start {
+        let close = matching_url_close_delim(s.byte(r - 1u64))
+        if close != 0u8 {
+            return close
+        }
+        r = r - 1u64
+    }
+    0u8
+}
+
+fn find_query_val_end(s: str, lower: str, delim_at: u64, v_start: u64) -> u64 {
+    let n = s.len()
+    let min_end = if match_ci_at(lower, v_start, "[redacted]") {
+        v_start + 10u64
+    } else {
+        v_start
+    }
+    let v_end = min_end
+    while v_end < n && !is_query_val_end(s.byte(v_end)) {
+        v_end = v_end + 1u64
+    }
+    let at_url_end = v_end == n || (s.byte(v_end) != 38u8 && s.byte(v_end) != 35u8)
+    let close = enclosing_url_close_delim(s, delim_at)
+    if at_url_end && close != 0u8 && v_end > min_end {
+        if s.byte(v_end - 1u64) == close {
+            return v_end - 1u64
+        }
+        if close == 39u8 {
+            let k = v_end
+            while k > min_end {
+                let b = s.byte(k - 1u64)
+                if b == 41u8 || b == 93u8 || b == 125u8 || b == 44u8 || b == 59u8 {
+                    k = k - 1u64
+                } else {
+                    break
+                }
+            }
+            if k > min_end && s.byte(k - 1u64) == 39u8 {
+                return k - 1u64
+            }
+        }
+    }
+    v_end
 }
 
 pub fn is_secret_text_kv_key(key: str) -> bool {
@@ -364,14 +451,7 @@ pub fn redact_text(s: str) -> str {
                 let key = str_slice_copy(lower, delim_end, k_end)
                 if is_secret_query_key(key) {
                     let v_start = k_end + 1u64
-                    let v_end = if match_ci_at(lower, v_start, "[redacted]") {
-                        v_start + 10u64
-                    } else {
-                        v_start
-                    }
-                    while v_end < n && !is_query_val_end(s.byte(v_end)) {
-                        v_end = v_end + 1u64
-                    }
+                    let v_end = find_query_val_end(s, lower, i, v_start)
                     if v_end > v_start {
                         push_slice_bytes(mut out, s, i, v_start)
                         out.push_str("[REDACTED]")
@@ -1765,4 +1845,23 @@ test "v0701 query secret and userinfo redaction preserves non-secret params and 
     assert redact_text("token=val, next=ok") == "token=[REDACTED], next=ok"
     assert redact_text("token=val; next=ok") == "token=[REDACTED]; next=ok"
     assert redact_text("token=[REDACTED], next=ok") == "token=[REDACTED], next=ok"
+
+    // Cold Stress #3 P0: URL query/fragment secret values containing ')', '\'', ']', '}' do NOT leak tail
+    assert redact_text("https://example.test/?token=left)CANARY") == "https://example.test/?token=[REDACTED]"
+    assert redact_text("https://example.test/?token=left'CANARY") == "https://example.test/?token=[REDACTED]"
+    assert redact_text("https://example.test/?token=left]CANARY") == "https://example.test/?token=[REDACTED]"
+    assert redact_text("https://example.test/?token=left}CANARY") == "https://example.test/?token=[REDACTED]"
+    assert redact_text("https://example.test/?token=left)CANARY&page=2") == "https://example.test/?token=[REDACTED]&page=2"
+    assert redact_text("https://example.test/?token=left)CANARY&amp;page=2") == "https://example.test/?token=[REDACTED]&amp;page=2"
+    assert redact_text("https://example.test/#sig=a)b") == "https://example.test/#sig=[REDACTED]"
+    assert redact_text("https://example.test/?token=a)b#sig=c'd]e}f") == "https://example.test/?token=[REDACTED]#sig=[REDACTED]"
+    assert redact_text("{\"url\":\"https://example.test/?token=left)CANARY\"}") == "{\"url\":\"https://example.test/?token=[REDACTED]\"}"
+    assert redact_text("https://example.test/?token=[REDACTED])CANARY") == "https://example.test/?token=[REDACTED]"
+    // Markdown and single-quoted URL wrappers preserve their closing delimiter with zero leakage
+    assert redact_text("[docs](https://example.test/?token=secret)") == "[docs](https://example.test/?token=[REDACTED])"
+    assert redact_text("[docs](https://example.test/?token=left)CANARY)") == "[docs](https://example.test/?token=[REDACTED])"
+    assert redact_text("[docs](https://example.test/?token=left)CANARY&page=2)") == "[docs](https://example.test/?token=[REDACTED]&page=2)"
+    assert redact_text("[docs](https://example.test/?token=[REDACTED])") == "[docs](https://example.test/?token=[REDACTED])"
+    assert redact_text("'https://example.test/?token=left'CANARY'") == "'https://example.test/?token=[REDACTED]'"
+    assert redact_text("{'url':'https://example.test/?token=secret'}") == "{'url':'https://example.test/?token=[REDACTED]'}"
 }

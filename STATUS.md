@@ -140,7 +140,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `BLOOD_NO_VERDICT_CACHE=1 blood test`: PASS (`59/59` unit tests passing)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test`: PASS (`61/61` unit tests passing)
 - `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
 - `./bview torture-check --all` runs `56/56` real headless Chrome + offline checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)
