@@ -32,10 +32,15 @@ test "cli_contract_bview" {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
+            assert cli_probe(["open", "--help"], 0u8)?.contains("--read-only")
+            assert cli_probe(["map", "--help"], 0u8)?.contains("--full")
+            assert cli_probe(["check", "--help"], 0u8)?.contains("--flag-ellipsis")
             let bad: Vec<(Vec<str>, str)> = [
                 (["check", "--unknown"], "--unknown"),
                 (["check", "--session"], "--session"),
                 (["check"], "target"),
+                (["check", "http://127.0.0.1/", "--viewport", "bad"], "viewport"),
+                (["network", "--status", "oops"], "status"),
                 (["timing", "http://127.0.0.1/", "--runs", "0"], "runs"),
             ]
             for (args, name) in bad {
@@ -50,6 +55,10 @@ test "cli_contract_bview" {
                 (["check", "--json", "--json"], "--json"),
                 (["check", "--session", "a", "--session", "b", "--json"], "--session"),
                 (["check", "--json"], "target"),
+                (["check", "http://127.0.0.1/", "--viewport", "bad", "--json"], "viewport"),
+                (["--json", "check", "http://127.0.0.1/", "--viewport", "bad"], "viewport"),
+                (["network", "--status", "oops", "--json"], "status"),
+                (["--json", "network", "--status", "oops"], "status"),
                 (["timing", "http://127.0.0.1/", "--runs", "0", "--json"], "runs"),
                 (["bench-endpoint", "--json", "http://127.0.0.1/", "--runs", "0"], "runs"),
             ]

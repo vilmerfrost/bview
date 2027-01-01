@@ -121,6 +121,27 @@ console.error('auth failed at https://alice:PASS_666@127.0.0.1/cb?code=OAUTH_777
         send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
         return
     }
+    if path == "/wait-vis-override" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Vis Override</title></head><body><main>
+<div style="visibility:hidden"><span style="visibility:visible">ShownChild</span><span>StillHiddenChild</span></div>
+</main></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
+    if path == "/parent-clip" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Parent Clip</title></head><body><main>
+<div id="clip-box" style="width:100px;height:40px;overflow:hidden"><button id="clip-child-btn" style="width:220px;height:30px">Long title</button></div>
+</main></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
+    if path == "/parent-clip-clean" {
+        let body = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="data:,"><title>Parent Clip Clean</title></head><body><main>
+<div id="clip-box" style="width:260px;height:40px;overflow:hidden"><button id="clip-child-btn" style="width:220px;height:30px">Long title</button></div>
+</main></body></html>"##
+        send_http_response(conn, FixtureResp { status: "200 OK", content_type: "text/html; charset=utf-8", extra_headers: "", body })
+        return
+    }
     send_http_response(conn, FixtureResp { status: "404 Not Found", content_type: "text/plain", extra_headers: "", body: "not found" })
 }
 
@@ -659,8 +680,18 @@ fn v0701_polish_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
         && chk_json.contains("[REDACTED]") && op_rc == 0u8 && chk_rc == 1u8
     let group_fields_ok = chk_json.contains("\"pattern\":") && chk_json.contains("\"sample_selector\":") && chk_json.contains("\"summary\":")
 
+    // Cold Stress #2 P0: comma/semicolon query secret values must NOT leak tail in export-sanitize OR live CLI
+    let comma_in = std.path.join(lab.dir, "comma-secret.json")
+    let comma_written = (try { std.sys.write_text(comma_in, "{\"comma\":\"http://127.0.0.1/?token=foo,TESTTAIL&page=2\",\"semi\":\"http://127.0.0.1/?token=foo;TESTTAIL&page=2\"}")? }).is_ok()
+    let (es_cs_rc, es_cs_out, _) = run_cli_split(w, ["export-sanitize", comma_in, "--json"])
+    let comma_semi_ok = comma_written
+        && es_cs_rc == 0u8
+        && !es_cs_out.contains("TESTTAIL")
+        && !es_cs_out.contains("foo")
+        && es_cs_out.contains("token=[REDACTED]&page=2")
+
     // Part B (P1): --wait-text ignores self opacity:0, ancestor opacity:0, visibility:collapse, [hidden],
-    // and waits until opacity transitions to 1!
+    // allows CSS visibility:visible child inside visibility:hidden parent, and waits until opacity transitions to 1!
     let stuck_url = "${w.base_url}/wait-opacity-stuck"
     let (s1_rc, s1_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Ghost Ready", "--settle-ms", "650"])
     let (s2_rc, s2_out) = w2c_cli(w, ["check", stuck_url.clone(), "--viewports", "desktop", "--wait-text", "Ancestor Ghost", "--settle-ms", "650"])
@@ -670,13 +701,33 @@ fn v0701_polish_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
     let anc_op_blocked = s2_rc == 1u8 && s2_out.contains("\"ready\":false") && s2_out.contains("waiting_for(text=Ancestor Ghost)")
     let extra_hid_blocked = s3_rc == 1u8 && s3_out.contains("\"ready\":false") && s4_rc == 1u8 && s4_out.contains("\"ready\":false")
 
+    let vis_ov_url = "${w.base_url}/wait-vis-override"
+    let (vo_ok_rc, vo_ok_out) = w2c_cli(w, ["check", vis_ov_url.clone(), "--viewports", "desktop", "--wait-text", "ShownChild", "--settle-ms", "1500"])
+    let (vo_hid_rc, vo_hid_out) = w2c_cli(w, ["check", vis_ov_url, "--viewports", "desktop", "--wait-text", "StillHiddenChild", "--settle-ms", "650"])
+    let vis_override_ok = vo_ok_rc == 0u8 && vo_ok_out.contains("\"ready\":true")
+        && vo_hid_rc == 1u8 && vo_hid_out.contains("\"ready\":false")
+
     let rev_t = std.time.Timer.start()
     let (rev_rc, rev_out) = w2c_cli(w, ["open", "${w.base_url}/wait-opacity-reveal", "--session", "wop", "--wait-text", "Now Visible", "--settle-ms", "3000"])
     let rev_ms = rev_t.elapsed_ms()
     let (_, rev_op) = w2c_cli(w, ["eval", "getComputedStyle(document.getElementById('wrap')).opacity", "--session", "wop"])
     let reveal_ok = rev_rc == 0u8 && rev_out.contains("\"ready\":true") && rev_ms >= 220u64 && rev_op.contains("\"1\"")
 
-    // Part C (P1): --json emits valid structured JSON error with exit 2 for invalid/unknown/duplicate/missing-value flags
+    // Cold Stress #2 P1: parent overflow:hidden clipping caught by check --full-bugs AND compare (clean twin passes)
+    let pclip_url = "${w.base_url}/parent-clip"
+    let pclean_url = "${w.base_url}/parent-clip-clean"
+    let (pc_rc, pc_out) = w2c_cli(w, ["check", pclip_url.clone(), "--viewports", "desktop", "--full-bugs", "--settle-ms", "500"])
+    let (pclean_rc, pclean_out) = w2c_cli(w, ["check", pclean_url.clone(), "--viewports", "desktop", "--full-bugs", "--settle-ms", "500"])
+    let (pcmp_rc, pcmp_out) = w2c_cli(w, ["compare", pclean_url, pclip_url.clone(), "--viewports", "desktop", "--full-bugs", "--settle-ms", "500"])
+    let parent_clip_ok = pc_rc == 1u8
+        && pc_out.contains("\"kind\":\"CLIPPED\"")
+        && pc_out.contains("#clip-child-btn")
+        && pc_out.contains("#clip-box")
+        && pclean_rc == 0u8
+        && pcmp_rc == 1u8
+        && pcmp_out.contains("\"kind\":\"CLIPPED\"")
+
+    // Part C (P1): --json emits valid structured JSON error with exit 2 for invalid/unknown/duplicate/missing-value/bad-typed flags
     let json_cases: Vec<(Vec<str>, str)> = [
         (["check", "--bogus", "--json"], "--bogus"),
         (["--json", "check", "--bogus"], "--bogus"),
@@ -686,6 +737,10 @@ fn v0701_polish_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
         (["check", "--json", "--session"], "--session"),
         (["check", "--runs", "0", "--json"], "runs"),
         (["check", "--json"], "target"),
+        (["check", pclip_url.clone(), "--viewport", "bad", "--json"], "viewport"),
+        (["--json", "check", pclip_url.clone(), "--viewport", "bad"], "viewport"),
+        (["network", "--status", "oops", "--json"], "status"),
+        (["--json", "network", "--status", "oops"], "status"),
     ]
     let json_cli_ok = true
     let bad_case_info = ""
@@ -703,18 +758,32 @@ fn v0701_polish_part(lab: V180Lab) -> (bool, str) needs { std.sys.Fs, std.sys.Pr
         }
     }
     let (plain_rc, plain_out, plain_err) = run_cli_split(w, ["check", "--bogus"])
+    let (vp_plain_rc, vp_plain_out, vp_plain_err) = run_cli_split(w, ["check", pclip_url, "--viewport", "bad"])
+    let (st_plain_rc, st_plain_out, st_plain_err) = run_cli_split(w, ["network", "--status", "oops"])
     let plain_cli_ok = plain_rc == 2u8 && plain_out.is_empty() && plain_err.contains("--bogus") && plain_err.contains("Try bview ")
+        && vp_plain_rc == 2u8 && vp_plain_out.is_empty() && vp_plain_err.contains("viewport")
+        && st_plain_rc == 2u8 && st_plain_out.is_empty() && st_plain_err.contains("status")
+
+    let (ho_rc, ho_out, _) = run_cli_split(w, ["open", "--help"])
+    let (hm_rc, hm_out, _) = run_cli_split(w, ["map", "--help"])
+    let (hc_rc, hc_out, _) = run_cli_split(w, ["check", "--help"])
+    let help_flags_ok = ho_rc == 0u8 && ho_out.contains("--read-only")
+        && hm_rc == 0u8 && hm_out.contains("--full")
+        && hc_rc == 0u8 && hc_out.contains("--flag-ellipsis")
 
     v170_verdict([
         ("P0 zero secret leaks across open/check/network/console/audit/text/sidecar", zero_leaks),
         ("P0 preserves non-secret query params and populates grouped fields", preserves_safe && group_fields_ok),
+        ("P0 comma/semicolon query secret values redact full value without tail leak", comma_semi_ok),
         ("P1 --wait-text rejects self opacity:0", self_op_blocked),
         ("P1 --wait-text rejects ancestor opacity:0", anc_op_blocked),
         ("P1 --wait-text rejects visibility:collapse and [hidden]", extra_hid_blocked),
+        ("P1 --wait-text allows visibility:visible child inside visibility:hidden parent", vis_override_ok),
         ("P1 --wait-text waits for opacity 0->1 reveal (${rev_ms}ms)", reveal_ok),
-        ("P1 --json emits structured JSON exit 2 for all bad flag shapes", json_cli_ok),
-        ("P1 non---json keeps stderr diagnostics with exit 2", plain_cli_ok),
-    ], "bad_json=${bad_case_info} s1=${s1_out} s2=${s2_out} rev=${rev_out} op=${rev_op}")
+        ("P1 parent overflow:hidden clipping caught by check & compare (clean twin passes)", parent_clip_ok),
+        ("P1 --json emits structured JSON exit 2 for all bad flag shapes & typed values", json_cli_ok),
+        ("P1 non---json keeps stderr diagnostics with exit 2 and --help documents flags", plain_cli_ok && help_flags_ok),
+    ], "bad_json=${bad_case_info} es=${es_cs_out} vo=${vo_ok_out} pc=${pc_out} pclean=${pclean_out} pcmp=${pcmp_out} rev=${rev_out}")
 }
 
 fn check_56_v0701_polish_redaction_wait_text_and_json_cli_errors() -> TortureCaseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {

@@ -94,7 +94,7 @@ fn wait_condition_js(opts: WaitOptions) -> str {
         while (cur && cur.nodeType === 1) {
           if (cur.hasAttribute && cur.hasAttribute('hidden')) { visCache.set(el, false); return false; }
           const cs = getComputedStyle(cur);
-          if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+          if (!cs || cs.display === 'none' || (cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse'))) {
             visCache.set(el, false);
             return false;
           }
@@ -360,8 +360,7 @@ test "v0701 wait_condition_js checks self and ancestor opacity and visibility" {
     assert js.contains("parseFloat(cs.opacity)")
     assert js.contains("cur.parentElement")
     assert js.contains("cs.display === 'none'")
-    assert js.contains("cs.visibility === 'hidden'")
-    assert js.contains("cs.visibility === 'collapse'")
+    assert js.contains("cur === el && (cs.visibility === 'hidden' || cs.visibility === 'collapse')")
     assert js.contains("hasAttribute('hidden')")
     assert js.contains("checkVisibility")
     assert js.contains("createTreeWalker")

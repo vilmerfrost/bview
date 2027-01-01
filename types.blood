@@ -183,7 +183,7 @@ fn is_query_key_byte(b: u8) -> bool {
 fn is_query_val_end(b: u8) -> bool {
     b <= 32u8 || b == 38u8 || b == 35u8
         || b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 125u8
-        || b == 62u8 || b == 60u8 || b == 44u8 || b == 59u8 || b == 92u8 || b == 96u8
+        || b == 62u8 || b == 60u8 || b == 92u8 || b == 96u8
 }
 
 pub fn is_secret_text_kv_key(key: str) -> bool {
@@ -364,13 +364,11 @@ pub fn redact_text(s: str) -> str {
                 let key = str_slice_copy(lower, delim_end, k_end)
                 if is_secret_query_key(key) {
                     let v_start = k_end + 1u64
-                    if match_ci_at(lower, v_start, "[redacted]") {
-                        push_slice_bytes(mut out, s, i, v_start)
-                        out.push_str("[REDACTED]")
-                        i = v_start + 10u64
-                        continue
+                    let v_end = if match_ci_at(lower, v_start, "[redacted]") {
+                        v_start + 10u64
+                    } else {
+                        v_start
                     }
-                    let v_end = v_start
                     while v_end < n && !is_query_val_end(s.byte(v_end)) {
                         v_end = v_end + 1u64
                     }
@@ -475,13 +473,11 @@ pub fn redact_text(s: str) -> str {
                 let key = str_slice_copy(lower, i, k_end)
                 if is_secret_text_kv_key(key) {
                     let v_start = k_end + 1u64
-                    if match_ci_at(lower, v_start, "[redacted]") {
-                        push_slice_bytes(mut out, s, i, v_start)
-                        out.push_str("[REDACTED]")
-                        i = v_start + 10u64
-                        continue
+                    let v_end = if match_ci_at(lower, v_start, "[redacted]") {
+                        v_start + 10u64
+                    } else {
+                        v_start
                     }
-                    let v_end = v_start
                     while v_end < n && !is_token_delim(s.byte(v_end)) && s.byte(v_end) != 38u8 && s.byte(v_end) != 35u8 {
                         v_end = v_end + 1u64
                     }
@@ -1759,4 +1755,14 @@ test "v0701 query secret and userinfo redaction preserves non-secret params and 
     let path_email = "https://example.com/users/bob@example.com?page=2&q=hello"
     assert redact_text(path_email) == path_email
     assert redact_text("exit code=2 key=Enter pass=5") == "exit code=2 key=Enter pass=5"
+
+    // Cold Stress #2 P0: URL query/fragment secret values containing ',' or ';' do NOT leak tail
+    assert redact_text("http://127.0.0.1/?token=foo,TESTTAIL&page=2") == "http://127.0.0.1/?token=[REDACTED]&page=2"
+    assert redact_text("http://127.0.0.1/?token=foo;TESTTAIL&page=2") == "http://127.0.0.1/?token=[REDACTED]&page=2"
+    assert redact_text("http://127.0.0.1/?token=foo,TESTTAIL&amp;page=2#access_token=a,b;c") == "http://127.0.0.1/?token=[REDACTED]&amp;page=2#access_token=[REDACTED]"
+    assert redact_text("http://127.0.0.1/?token=[REDACTED],TESTTAIL&page=2") == "http://127.0.0.1/?token=[REDACTED]&page=2"
+    // Plain-text comma/semicolon-separated key=val outside URLs still stops at ',' and ';'
+    assert redact_text("token=val, next=ok") == "token=[REDACTED], next=ok"
+    assert redact_text("token=val; next=ok") == "token=[REDACTED]; next=ok"
+    assert redact_text("token=[REDACTED], next=ok") == "token=[REDACTED], next=ok"
 }

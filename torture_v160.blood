@@ -275,7 +275,7 @@ fn v160_network_part(lab: V160Lab) -> (bool, str) needs { std.sys.Env, std.sys.F
     let m_count = match try { std.json.decode<Vec<NetworkEntry>>(m_out)? } { .Ok(v) => v.len(), .Err(_) => 999u64 }
     v160_verdict([
         ("route", api == 3u64), ("status code", missing == 1u64), ("class and method", failed == 1u64), ("named asset is shown", asset == 1u64), ("no match", none == 0u64),
-        ("since", recent == 1u64), ("until", older == 3u64), ("bad status", bad_code == 1u8 && bad.contains("invalid status filter")),
+        ("since", recent == 1u64), ("until", older == 3u64), ("bad status", bad_code == 2u8 && bad.contains("invalid status filter")),
         ("wrong command", misuse_code == 2u8), ("mcp", !m_err && m_count == 2u64),
     ], "api=${api} missing=${missing} failed=${failed} asset=${asset} none=${none} recent=${recent} older=${older} mcp=${m_count} misuse=${misuse_code} ${bad}")
 }

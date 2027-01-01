@@ -179,13 +179,14 @@ fn redact_query_string_secrets(s: str, mut count: u64) -> str {
                 let key = str_slice_copy(s, k_start, k_end)
                 let v_start = k_end + 1u64
                 if is_export_secret_query_key(key) {
-                    if match_ci_at(lower, v_start, "[redacted]") {
-                        i = v_start + 10u64
-                        continue
-                    }
-                    let v_end = v_start
+                    let already = match_ci_at(lower, v_start, "[redacted]")
+                    let v_end = if already { v_start + 10u64 } else { v_start }
                     while v_end < n && !is_query_val_end(bytes[v_end]) {
                         v_end = v_end + 1u64
+                    }
+                    if already && v_end == v_start + 10u64 {
+                        i = v_end
+                        continue
                     }
                     if v_end > v_start {
                         out.push_bytes(bytes[from..v_start])
@@ -662,4 +663,14 @@ test "v180 export-sanitize strips headers, cookies, jwt, query params, sessions 
     }
     assert san_obj.contains("\"safe\":\"ok\"")
     assert (try { std.json.Value.parse(san_obj)? }).is_ok()
+
+    // Cold Stress #2 P0: URL query secret values containing ',' or ';' redact full value without tail leak
+    let q_comma = r#"{"url":"http://127.0.0.1/?token=foo,TESTTAIL&page=2","semi":"http://127.0.0.1/?token=foo;TESTTAIL&page=2","safe":"page=2, next=ok"}"#
+    let (san_q, rec_q) = sanitize_export_json_text(q_comma, "q.json", "", true, 1700000000000u64)?
+    assert rec_q.ok && rec_q.redacted_query_params >= 2u64
+    let q_blob = "${san_q}\n${std.json.encode(rec_q)}"
+    assert !q_blob.contains("TESTTAIL") && !q_blob.contains("foo")
+    assert san_q.contains("\"url\":\"http://127.0.0.1/?token=[REDACTED]&page=2\"")
+    assert san_q.contains("\"semi\":\"http://127.0.0.1/?token=[REDACTED]&page=2\"")
+    assert san_q.contains("\"safe\":\"page=2, next=ok\"")
 }

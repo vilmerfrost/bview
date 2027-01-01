@@ -9,7 +9,7 @@
 - Approved repeated endpoint timings (`bview timing` / `bview bench-endpoint`) with loopback-only default host allowlist (`--allow-host`), warmups + timed runs (`min`/`p50`/`p95`/`max`/`mean` ms, status counts, connect/browser vs app split), scoped `--cookie-jar`, and `bsafe.handle.HandleEnvelope` (`--handle`).
 - Offline `< 30 ms` `bview export-sanitize` for HAR/JSON browser exports stripping headers, cookies, JWTs, query secrets, session IDs, and personal home paths via `bsafe.redact` + `bsafe.handle.audit_export_envelope`.
 - Offline `< 30 ms` `bview mcp-compare` with automatic JSON-RPC `result.content[0].text` unwrapping, volatile + repeatable `--ignore-field` filtering, added/removed/changed + new/fixed error reporting, and exit `2` on malformed/truncated JSON.
-- Torture checks `#53–#56` (`56/56` total) with `bsafe 0.4.0` and `btelemetry 0.4.0`, including P0 secret query-parameter & URL userinfo redaction across all output fields, P1 computed & ancestor `opacity: 0` / visibility checks in `--wait-text`, and P1 structured JSON exit-`2` errors for invalid CLI flags when `--json` is passed.
+- Torture checks `#53–#56` (`56/56` total) with `bsafe 0.4.0` and `btelemetry 0.4.0`, including P0 secret query-parameter (including comma/semicolon values) & URL userinfo redaction across all output fields, P1 computed & ancestor `opacity: 0` / CSS `visibility: visible` override checks in `--wait-text`, P1 parent `overflow: hidden`/`clip` clipping detection in `check`/`compare`, and P1 structured JSON exit-`2` errors for invalid/typed CLI flag values when `--json` is passed.
 
 ### 1.7.0
 
@@ -140,7 +140,7 @@
 
 - `blood check`: PASS (`0` errors)
 - `blood lint`: PASS (`0` findings)
-- `BLOOD_NO_VERDICT_CACHE=1 blood test`: PASS (`58/58` unit tests passing)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test`: PASS (`59/59` unit tests passing)
 - `blood build --release -o ./bview` builds the native binary for the CLI contract tests.
 - `./bview torture-check --all` runs `56/56` real headless Chrome + offline checks.
 - `./bview doctor --cleanup`: PASS (`daemon=false`, `chrome_procs=0`, `0` orphans)

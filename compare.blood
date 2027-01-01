@@ -25,6 +25,20 @@ pub fn build_clipping_explanation(el: GeomElem, vw: f64, vh: f64, axis: str) -> 
     let ch = el.client_h.to_i64()
     let ov_x = if sw > cw { sw - cw } else { 0i64 }
     let ov_y = if sh > ch { sh - ch } else { 0i64 }
+    if el.anc_clip_x && ov_x == 0i64 {
+        ov_x = el.anc_clip_overflow_x.to_i64()
+        if el.clip_parent_w > 0.0 {
+            cw = el.clip_parent_w.to_i64()
+            sw = cw + ov_x
+        }
+    }
+    if el.anc_clip_y && ov_y == 0i64 {
+        ov_y = el.anc_clip_overflow_y.to_i64()
+        if el.clip_parent_h > 0.0 {
+            ch = el.clip_parent_h.to_i64()
+            sh = ch + ov_y
+        }
+    }
     let has_parent = !el.clip_parent_selector.is_empty() && el.clip_parent_w > 0.0 && el.clip_parent_h > 0.0
     let (bkind, bsel, brect) = if has_parent {
         ("parent", el.clip_parent_selector.clone(), make_rect_bounds(el.clip_parent_x, el.clip_parent_y, el.clip_parent_w, el.clip_parent_h))

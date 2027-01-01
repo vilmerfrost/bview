@@ -179,6 +179,11 @@ pub struct GeomElem {
     pub clip_parent_y: f64 = 0.0,
     pub clip_parent_w: f64 = 0.0,
     pub clip_parent_h: f64 = 0.0,
+    pub anc_clip_x: bool = false,
+    pub anc_clip_y: bool = false,
+    pub anc_clip_overflow_x: f64 = 0.0,
+    pub anc_clip_overflow_y: f64 = 0.0,
+    pub anc_clip_text_overflow: str = "",
 }
 
 @derive(std.Json)
@@ -1010,6 +1015,106 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     return fullTxt.slice(0, Math.min(fullTxt.length, estChars)).trim();
   }
 
+  function findAncestorClip(el, r, isInter) {
+    const clipAncs = [];
+    let blockedX = false;
+    let blockedY = false;
+    let anc = el.parentElement;
+    for (let d = 0; d < 8 && anc && anc.nodeType === 1 && anc !== document.body && anc !== document.documentElement; d++, anc = anc.parentElement) {
+      const acs = getComputedStyle(anc);
+      if (!acs) continue;
+      if (acs.overflowX === 'auto' || acs.overflowX === 'scroll') blockedX = true;
+      if (acs.overflowY === 'auto' || acs.overflowY === 'scroll') blockedY = true;
+      if (blockedX && blockedY) break;
+      const clipsX = !blockedX && (acs.overflowX === 'hidden' || acs.overflowX === 'clip');
+      const clipsY = !blockedY && (acs.overflowY === 'hidden' || acs.overflowY === 'clip');
+      if (!clipsX && !clipsY) continue;
+      const ar = anc.getBoundingClientRect();
+      if (ar.width <= 1 || ar.height <= 1 || isSrOnly(anc, acs, ar)) return null;
+      const awlc = (acs.webkitLineClamp || acs.getPropertyValue('-webkit-line-clamp') || acs.getPropertyValue('line-clamp') || '').trim().toLowerCase();
+      const ancLineClamp = !!awlc && awlc !== 'none' && awlc !== '0' && awlc !== 'auto';
+      const effX = clipsX && anc.clientWidth > 0;
+      const effY = clipsY && !ancLineClamp && anc.clientHeight > 0;
+      if (!effX && !effY) continue;
+      const cLeft = ar.left + (anc.clientLeft || 0);
+      const cTop = ar.top + (anc.clientTop || 0);
+      clipAncs.push({
+        anc,
+        cLeft,
+        cTop,
+        cRight: cLeft + anc.clientWidth,
+        cBottom: cTop + anc.clientHeight,
+        cw: anc.clientWidth,
+        ch: anc.clientHeight,
+        effX,
+        effY,
+        textOverflow: acs.textOverflow || 'clip'
+      });
+    }
+    if (clipAncs.length === 0) return null;
+    const selfScrollOv = el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2;
+    let maybeOv = selfScrollOv;
+    if (!maybeOv) {
+      for (const ca of clipAncs) {
+        if ((ca.effX && (r.right > ca.cRight + 2 || r.left < ca.cLeft - 2))
+            || (ca.effY && (r.bottom > ca.cBottom + 2 || r.top < ca.cTop - 2))) {
+          maybeOv = true;
+          break;
+        }
+      }
+    }
+    if (!maybeOv) return null;
+    const tNodes = collectVisibleTextNodes(el);
+    if (tNodes.length === 0) return null;
+    let tLeft = Infinity, tTop = Infinity, tRight = -Infinity, tBottom = -Infinity;
+    let hasTextRect = false;
+    try {
+      const range = document.createRange();
+      for (const tn of tNodes) {
+        range.selectNodeContents(tn);
+        const tr = range.getBoundingClientRect();
+        if (tr.width <= 0 && tr.height <= 0) continue;
+        hasTextRect = true;
+        if (tr.left < tLeft) tLeft = tr.left;
+        if (tr.top < tTop) tTop = tr.top;
+        if (tr.right > tRight) tRight = tr.right;
+        if (tr.bottom > tBottom) tBottom = tr.bottom;
+      }
+    } catch (_) {
+      return null;
+    }
+    if (!hasTextRect) return null;
+    for (const ca of clipAncs) {
+      let ovX = 0;
+      let ovY = 0;
+      if (ca.effX) {
+        const tOvX = Math.max(0, tRight - ca.cRight, ca.cLeft - tLeft);
+        const bOvX = isInter ? Math.max(0, r.right - ca.cRight, ca.cLeft - r.left) : 0;
+        ovX = Math.max(tOvX, bOvX);
+      }
+      if (ca.effY) {
+        const tOvY = Math.max(0, tBottom - ca.cBottom, ca.cTop - tTop);
+        const bOvY = isInter ? Math.max(0, r.bottom - ca.cBottom, ca.cTop - r.top) : 0;
+        ovY = Math.max(tOvY, bOvY);
+      }
+      if (ovX > 2 || ovY > 2) {
+        return {
+          sel: cssPath(ca.anc),
+          x: Math.round(ca.cLeft * 10) / 10,
+          y: Math.round(ca.cTop * 10) / 10,
+          w: Math.round(ca.cw * 10) / 10,
+          h: Math.round(ca.ch * 10) / 10,
+          clipX: ovX > 2,
+          clipY: ovY > 2,
+          ovX: Math.round(ovX * 10) / 10,
+          ovY: Math.round(ovY * 10) / 10,
+          textOverflow: ca.textOverflow
+        };
+      }
+    }
+    return null;
+  }
+
   for (const el of allNodes) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || tag === 'svg' || tag === 'path' || tag === 'g') continue;
@@ -1217,17 +1322,21 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
     const isTextCtrl = isInter || isBadgeLike || (textControlTags.has(tag) && hasDirectText(el));
     const mayClip = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
     const mayOverflow = r.right > vw + 1 || r.left < -1;
+    const ancClip = (isTextCtrl && !srOnly && !clippedOut && r.width > 0 && r.height > 0 && !isCheckboxOrRadio(el)
+      && tag !== 'input' && tag !== 'textarea' && tag !== 'select')
+      ? findAncestorClip(el, r, isInter)
+      : null;
 
-    if (!isInter && !isImg && !isBadgeLike && !mayClip && !mayOverflow && !modalSet.has(el)) continue;
+    if (!isInter && !isImg && !isBadgeLike && !mayClip && !mayOverflow && !ancClip && !modalSet.has(el)) continue;
 
     const idx = kept.length;
     idxMap.set(el, idx);
-    kept.push({ el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs });
+    kept.push({ el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs, ancClip });
   }
 
   const elements = [];
   for (const item of kept) {
-    const { el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs } = item;
+    const { el, idx, tag, role, isInter, isImg, isTextCtrl, hidden, srOnly, clippedOut, r, cs, ancClip } = item;
     let parentIdx = -1;
     let p = el.parentElement;
     while (p) {
@@ -1306,6 +1415,13 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
         cp = cp.parentElement;
       }
     }
+    if (ancClip && !mayNeedTextCheck) {
+      clipParentSel = ancClip.sel;
+      clipParentX = ancClip.x;
+      clipParentY = ancClip.y;
+      clipParentW = ancClip.w;
+      clipParentH = ancClip.h;
+    }
     elements.push({
       idx: idx,
       parent_idx: parentIdx,
@@ -1363,7 +1479,12 @@ pub const EXTRACT_GEOM_JS: str = r#"(() => {
       clip_parent_x: clipParentX,
       clip_parent_y: clipParentY,
       clip_parent_w: clipParentW,
-      clip_parent_h: clipParentH
+      clip_parent_h: clipParentH,
+      anc_clip_x: ancClip ? ancClip.clipX : false,
+      anc_clip_y: ancClip ? ancClip.clipY : false,
+      anc_clip_overflow_x: ancClip ? ancClip.ovX : 0,
+      anc_clip_overflow_y: ancClip ? ancClip.ovY : 0,
+      anc_clip_text_overflow: ancClip ? ancClip.textOverflow : ''
     });
   }
 
@@ -2413,6 +2534,106 @@ fn classify_duplicate_truncated_labels(
     }
 }
 
+fn has_ancestor_clipped_interactive(elems: Vec<GeomElem>, el: GeomElem) -> bool {
+    if el.is_interactive {
+        return false
+    }
+    let cur = el.parent_idx
+    let steps: u64 = 0u64
+    while cur >= 0i64 && steps < 16u64 {
+        let u = cur.to_u64()
+        if u >= elems.len() { break }
+        let p = elems[u]
+        if p.is_interactive && (p.anc_clip_x || p.anc_clip_y) && p.clip_parent_selector == el.clip_parent_selector {
+            return true
+        }
+        cur = p.parent_idx
+        steps = steps + 1u64
+    }
+    false
+}
+
+fn maybe_push_clipped_bug(
+    el: GeomElem,
+    elems: Vec<GeomElem>,
+    vw: f64,
+    vh: f64,
+    viewport_name: str,
+    clean_label: str,
+    flag_ellipsis: bool,
+    mut bugs: Vec<Bug>,
+) {
+    if !(el.w > 0.0 && el.h > 0.0
+        && el.is_text_control
+        && !el.is_checkbox_or_radio
+        && el.has_visible_text
+        && !el.pseudo_only_overflow
+        && !el.is_line_clamp
+        && el.tag != "input" && el.tag != "textarea" && el.tag != "select")
+    {
+        return
+    }
+    let intentional_scroll = is_scroll_overflow(el.overflow_x) || is_scroll_overflow(el.overflow_y)
+    let intentional_ellipsis = el.text_overflow == "ellipsis" && (!flag_ellipsis || el.is_table_or_list_cell)
+    let dx_ov = el.scroll_w - el.client_w
+    let dy_ov = el.scroll_h - el.client_h
+    let tiny_media_overflow = el.is_media_wrapper && dx_ov <= 8.0 && dy_ov <= 8.0 && !el.text_overflows_box
+    if !intentional_scroll && !intentional_ellipsis && !tiny_media_overflow {
+        let horiz_clip = el.client_w > 0.0 && el.scroll_w > el.client_w + 2.0
+            && (is_clip_overflow(el.overflow_x) || el.text_overflow == "ellipsis" || el.is_interactive)
+        let vert_clip = el.client_h > 0.0 && el.scroll_h > el.client_h + 2.0
+            && is_clip_overflow(el.overflow_y)
+        if horiz_clip || vert_clip {
+            let sw = el.scroll_w.to_i64()
+            let cw = el.client_w.to_i64()
+            let sh = el.scroll_h.to_i64()
+            let ch = el.client_h.to_i64()
+            let axis = if horiz_clip && vert_clip { "xy" } else if horiz_clip { "x" } else { "y" }
+            let clip_exp = build_clipping_explanation(el, vw, vh, axis)
+            let clip_suffix = format_clipping_detail_suffix(clip_exp)
+            let sev = if el.text_overflow == "ellipsis" { "low" } else { "high" }
+            bugs.push(Bug {
+                kind: "CLIPPED",
+                severity: sev,
+                viewport: viewport_name.clone(),
+                selector: el.selector.clone(),
+                label: clean_label.clone(),
+                detail: "content clipped (scroll=${sw}x${sh} > client=${cw}x${ch}; ${clip_suffix})",
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+                clipping: .Some(move clip_exp),
+            })
+            return
+        }
+    }
+    if (el.anc_clip_x || el.anc_clip_y) && !has_ancestor_clipped_interactive(elems, el) {
+        let anc_ellipsis = el.anc_clip_text_overflow == "ellipsis" && (!flag_ellipsis || el.is_table_or_list_cell)
+        if !anc_ellipsis && !intentional_ellipsis {
+            let axis = if el.anc_clip_x && el.anc_clip_y { "xy" } else if el.anc_clip_x { "x" } else { "y" }
+            let clip_exp = build_clipping_explanation(el, vw, vh, axis)
+            let clip_suffix = format_clipping_detail_suffix(clip_exp)
+            let ox = el.anc_clip_overflow_x.to_i64()
+            let oy = el.anc_clip_overflow_y.to_i64()
+            let sev = if el.anc_clip_text_overflow == "ellipsis" { "low" } else { "high" }
+            bugs.push(Bug {
+                kind: "CLIPPED",
+                severity: sev,
+                viewport: viewport_name.clone(),
+                selector: el.selector.clone(),
+                label: clean_label.clone(),
+                detail: "content clipped by ancestor ${el.clip_parent_selector} (overflow=${ox}x${oy}px; ${clip_suffix})",
+                x: el.x,
+                y: el.y,
+                w: el.w,
+                h: el.h,
+                clipping: .Some(move clip_exp),
+            })
+        }
+    }
+}
+
 @derive(Copy)
 pub struct GeomClassifyOpts {
     pub detect_placeholders: bool = false,
@@ -2600,53 +2821,8 @@ pub fn classify_geometry_bugs_opts(
             continue
         }
 
-        // 3. CLIPPED text / pill / button / heading
-        // Zero-FP: never flag checkboxes/switches/radios, elements with NO visible text,
-        // empty ::before/::after click-area expanders, deliberate CSS line-clamp,
-        // text-overflow: ellipsis (opt-in via --flag-ellipsis), or thumbnail/media wrappers with <=8px non-text overflow!
-        if el.w > 0.0 && el.h > 0.0
-            && el.is_text_control
-            && !el.is_checkbox_or_radio
-            && el.has_visible_text
-            && !el.pseudo_only_overflow
-            && !el.is_line_clamp
-            && el.tag != "input" && el.tag != "textarea" && el.tag != "select"
-        {
-            let intentional_scroll = is_scroll_overflow(el.overflow_x) || is_scroll_overflow(el.overflow_y)
-            let intentional_ellipsis = el.text_overflow == "ellipsis" && (!flag_ellipsis || el.is_table_or_list_cell)
-            let dx_ov = el.scroll_w - el.client_w
-            let dy_ov = el.scroll_h - el.client_h
-            let tiny_media_overflow = el.is_media_wrapper && dx_ov <= 8.0 && dy_ov <= 8.0 && !el.text_overflows_box
-            if !intentional_scroll && !intentional_ellipsis && !tiny_media_overflow {
-                let horiz_clip = el.client_w > 0.0 && el.scroll_w > el.client_w + 2.0
-                    && (is_clip_overflow(el.overflow_x) || el.text_overflow == "ellipsis" || el.is_interactive)
-                let vert_clip = el.client_h > 0.0 && el.scroll_h > el.client_h + 2.0
-                    && is_clip_overflow(el.overflow_y)
-                if horiz_clip || vert_clip {
-                    let sw = el.scroll_w.to_i64()
-                    let cw = el.client_w.to_i64()
-                    let sh = el.scroll_h.to_i64()
-                    let ch = el.client_h.to_i64()
-                    let axis = if horiz_clip && vert_clip { "xy" } else if horiz_clip { "x" } else { "y" }
-                    let clip_exp = build_clipping_explanation(el, snap.vw, snap.vh, axis)
-                    let clip_suffix = format_clipping_detail_suffix(clip_exp)
-                    let sev = if el.text_overflow == "ellipsis" { "low" } else { "high" }
-                    bugs.push(Bug {
-                        kind: "CLIPPED",
-                        severity: sev,
-                        viewport: viewport_name.clone(),
-                        selector: el.selector.clone(),
-                        label: clean_label.clone(),
-                        detail: "content clipped (scroll=${sw}x${sh} > client=${cw}x${ch}; ${clip_suffix})",
-                        x: el.x,
-                        y: el.y,
-                        w: el.w,
-                        h: el.h,
-                        clipping: .Some(move clip_exp),
-                    })
-                }
-            }
-        }
+        // 3. CLIPPED text / pill / button / heading (self-clipped OR clipped by overflow:hidden/clip ancestor)
+        maybe_push_clipped_bug(el, elems, snap.vw, snap.vh, viewport_name, clean_label, flag_ellipsis, mut bugs)
 
         // 4. HORIZONTAL_OVERFLOW (element extends beyond viewport width, excluding intentional overflow-x: auto|scroll containers)
         let is_scroller = is_scroll_overflow(el.overflow_x)
@@ -3121,4 +3297,57 @@ test "v0701 group_bugs redacts secrets across pattern, selector, summary, and de
     }
     assert encoded.contains("page=2") && encoded.contains("sort=asc") && encoded.contains("q=hello")
     assert encoded.contains("[REDACTED]")
+}
+
+test "v0701 parent overflow hidden clipping detects overflowing child and respects exemptions" {
+    let clipped_child_btn = GeomElem {
+        idx: 0i64, parent_idx: -1i64, tag: "button", role: "", selector: "#clip-child-btn", label: "Long title",
+        x: 8.0, y: 8.0, w: 220.0, h: 30.0, scroll_w: 216.0, scroll_h: 26.0, client_w: 216.0, client_h: 26.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: true, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: 0i64, hit_top_selector: "#clip-child-btn",
+        hit_top_is_modal: false, hit_top_is_related: true,
+        clip_parent_selector: "#clip-box", clip_parent_x: 8.0, clip_parent_y: 8.0, clip_parent_w: 100.0, clip_parent_h: 40.0,
+        anc_clip_x: true, anc_clip_y: false, anc_clip_overflow_x: 120.0, anc_clip_overflow_y: 0.0, anc_clip_text_overflow: "clip",
+    }
+    let inner_span = GeomElem {
+        idx: 1i64, parent_idx: 0i64, tag: "span", role: "", selector: "#clip-child-btn>span", label: "Long title",
+        x: 91.0, y: 14.0, w: 54.0, h: 16.0, scroll_w: 54.0, scroll_h: 16.0, client_w: 54.0, client_h: 16.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: false, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+        clip_parent_selector: "#clip-box", clip_parent_x: 8.0, clip_parent_y: 8.0, clip_parent_w: 100.0, clip_parent_h: 40.0,
+        anc_clip_x: true, anc_clip_y: false, anc_clip_overflow_x: 37.0, anc_clip_overflow_y: 0.0, anc_clip_text_overflow: "clip",
+    }
+    let ellipsis_child = GeomElem {
+        idx: 2i64, parent_idx: -1i64, tag: "span", role: "", selector: "#ell-child", label: "Ellipsis label",
+        x: 8.0, y: 60.0, w: 180.0, h: 20.0, scroll_w: 180.0, scroll_h: 20.0, client_w: 180.0, client_h: 20.0,
+        overflow_x: "visible", overflow_y: "visible", text_overflow: "clip", position: "static", z_index: 0i64,
+        is_interactive: false, is_text_control: true, is_table_or_list_cell: false, in_scroll_container: false,
+        in_modal: false, is_modal_or_backdrop: false, is_img: false, img_complete: false, img_natural_w: 0i64,
+        hidden: false, has_own_text: true, hit_top_idx: -1i64, hit_top_selector: "",
+        hit_top_is_modal: false, hit_top_is_related: true,
+        clip_parent_selector: "#ell-box", clip_parent_x: 8.0, clip_parent_y: 60.0, clip_parent_w: 80.0, clip_parent_h: 24.0,
+        anc_clip_x: true, anc_clip_y: false, anc_clip_overflow_x: 100.0, anc_clip_overflow_y: 0.0, anc_clip_text_overflow: "ellipsis",
+    }
+    let snap = GeomSnapshot {
+        url: "http://127.0.0.1/clip", vw: 1440.0, vh: 900.0, doc_scroll_w: 1440.0, doc_scroll_h: 900.0,
+        raw_dom_bytes: 500u64, has_open_modal: false, elements: [clipped_child_btn, inner_span, ellipsis_child],
+    }
+    let bugs_def = classify_geometry_bugs_opts(snap.clone(), "desktop", Vec.new(), Vec.new(), GeomClassifyOpts {})
+    assert bugs_def.len() == 1u64
+    assert bugs_def[0].kind == "CLIPPED" && bugs_def[0].selector == "#clip-child-btn" && bugs_def[0].severity == "high"
+    assert bugs_def[0].clipping is .Some(ce)
+        && ce.clipped_axis == "x"
+        && ce.bound_kind == "parent"
+        && ce.bound_selector == "#clip-box"
+        && ce.overflow_x_px == 120i64
+        && ce.scroll_width > ce.client_width
+
+    let bugs_ell = classify_geometry_bugs_opts(snap, "desktop", Vec.new(), Vec.new(), GeomClassifyOpts { flag_ellipsis: true })
+    assert bugs_ell.len() == 2u64
+    assert bugs_ell[1].kind == "CLIPPED" && bugs_ell[1].selector == "#ell-child" && bugs_ell[1].severity == "low"
 }
