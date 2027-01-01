@@ -4,16 +4,16 @@ Lock {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
       version: "0.4.0"
-      commit: "5909e486fe6172e4fce9e4db148a1c7afb95220c"
-      hash: "blake3:f57363d691ae0ca1df7b59bd1100419fa2ec0463ef15cafc710ad6960cc08ef4"
+      commit: "66326db0a7387d1e6336007b6783b87f23225165"
+      hash: "blake3:f15f9d199e7451070e769a6c7936575f58d79445dd0c744ceecb1f0398d4fc8c"
       caps: [.Fs]
     }
     LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
       version: "0.4.0"
-      commit: "550f76d80d85b262344aac10eccbf5ebeb0be5d8"
-      hash: "blake3:849290a009883154425b259bc42121c2f6d36664f8ae74accd2ce5dd51d37033"
+      commit: "f826017df245b5faca62a52fab8d761d337dd74c"
+      hash: "blake3:3f5fd7c0bc87483677f5ff1f67df8ab7dee414d6f0b024aeca9faec442dee1e4"
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
     }
